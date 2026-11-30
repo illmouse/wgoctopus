@@ -9,11 +9,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 
 from .agent_client import AgentClient
 from .agent_metrics import extract_peer_stats, parse_agent_metrics
-from .models import Event, Instance, Node, Peer, Probe
+from .device_stats import mark_node_stats_stale, record_peer_scrape
+from .health import record_connectivity_event
+from .models import Event, Instance, Node, NodeObserved, Peer, Probe, now_utc
 from .probe_status import ProbeState, ProbeStatusTracker
 from .push import PushOutcome, PushStatus, push_node
 from .renderer import probe_iface_name
@@ -27,6 +30,7 @@ class NodeState(StrEnum):
     UNREACHABLE = "UNREACHABLE"
     BLOCKED_DANGEROUS = "BLOCKED_DANGEROUS"
     BLOCKED_REVISION_AHEAD = "BLOCKED_REVISION_AHEAD"
+    BLOCKED_PINNED = "BLOCKED_PINNED"
     BLOCKED_INVALID = "BLOCKED_INVALID"
     BLOCKED_AUTH = "BLOCKED_AUTH"
     DISABLED = "DISABLED"
@@ -65,11 +69,23 @@ class Reconciler:
         self.clock, self.sleep, self.random_fn = clock, sleep, random_fn
         self.crypto = crypto
         self._status, self._next = {}, {}
+        try:
+            with self.session_factory() as session:
+                if sa_inspect(session.get_bind()).has_table(NodeObserved.__tablename__):
+                    for ident, state in session.execute(select(NodeObserved.node_id, NodeObserved.state)):
+                        if state:
+                            self._status[ident] = NodeStatus(state=NodeState(state))
+        except (TypeError, AttributeError):
+            pass
         self._locks: dict[int, threading.Lock] = {}
         self._locks_lock = threading.Lock()
         self._forced, self._kicks = set(), set()
         self._outcomes = {}
         self._scrapes = {}
+        self._loop = None
+        self._loop_thread_id = None
+        self._stats_refresh_at = {}
+        self._stats_refresh_lock = threading.Lock()
         self._probe_tracker = ProbeStatusTracker(getattr(settings, "probe_stale_seconds", 180), getattr(settings, "probe_grace_seconds", 60))
         self._probe_statuses, self._last_probe_states = {}, {}
         self._kick = asyncio.Event()
@@ -90,6 +106,15 @@ class Reconciler:
         for ident, enabled in records:
             if ident in requested and not enabled:
                 self._status[ident] = NodeStatus(state=NodeState.DISABLED)
+                with self.session_factory() as session:
+                    observed = session.get(NodeObserved, ident)
+                    if observed is None:
+                        observed = NodeObserved(node_id=ident)
+                        session.add(observed)
+                    if observed.state != NodeState.DISABLED.value:
+                        observed.state = NodeState.DISABLED.value
+                        observed.state_changed_at = now_utc()
+                    session.commit()
         ids = [ident for ident, enabled in records if enabled and ident in requested]
         semaphore = asyncio.Semaphore(self.settings.reconcile_concurrency)
 
@@ -140,6 +165,7 @@ class Reconciler:
         states = {
             PushStatus.OK: NodeState.IN_SYNC, PushStatus.UP_TO_DATE: NodeState.IN_SYNC,
             PushStatus.SKIPPED_DISABLED: NodeState.DISABLED,
+            PushStatus.PINNED: NodeState.BLOCKED_PINNED,
             PushStatus.BLOCKED_DANGEROUS: NodeState.BLOCKED_DANGEROUS,
             PushStatus.REVISION_AHEAD: NodeState.BLOCKED_REVISION_AHEAD,
             PushStatus.INVALID: NodeState.BLOCKED_INVALID, PushStatus.UNAUTHORIZED: NodeState.BLOCKED_AUTH,
@@ -168,7 +194,18 @@ class Reconciler:
             failures = 0
         self._status[ident] = NodeStatus(state, started, None, failures, outcome,
                                          outcome.error if outcome.error in {"unauthorized", "agent unreachable", "agent request timed out", "agent request failed"} else None,
-                                          duration)
+                                           duration)
+        with self.session_factory() as session:
+            observed = session.get(NodeObserved, ident)
+            if observed is None:
+                observed = NodeObserved(node_id=ident)
+                session.add(observed)
+            if observed.state != state.value:
+                observed.state = state.value
+                observed.state_changed_at = now_utc()
+            if outcome.status in {PushStatus.OK, PushStatus.UP_TO_DATE, PushStatus.REVISION_AHEAD}:
+                observed.last_seen_at = now_utc()
+            session.commit()
         if state == NodeState.IN_SYNC:
             await self._scrape(ident)
         self._evaluate_probes(ident)
@@ -189,15 +226,37 @@ class Reconciler:
                     async with transport.open(node) as conn:
                         text = await AgentClient(conn, timeout=getattr(
                             self.settings, "scrape_timeout", 10)).metrics_text()
-                    samples = parse_agent_metrics(text)
-                    if not samples:
-                        raise ValueError("metrics response contains no valid samples")
+                        samples = parse_agent_metrics(text)
+                        if not samples:
+                            raise ValueError("metrics response contains no valid samples")
+                    with self.session_factory() as seen_session:
+                        observed = seen_session.get(NodeObserved, ident)
+                        if observed is None:
+                            observed = NodeObserved(node_id=ident)
+                            seen_session.add(observed)
+                        observed.last_seen_at = now_utc()
+                        seen_session.commit()
                     return extract_peer_stats(samples)
-                interfaces, peers = await asyncio.wait_for(
+            interfaces, peers = await asyncio.wait_for(
                     fetch(), timeout=getattr(self.settings, "scrape_timeout", 10))
+            with self.session_factory() as session:
+                record_peer_scrape(
+                    session,
+                    ident,
+                    peers,
+                    at=at,
+                    retention_days=getattr(self.settings, "stats_retention_days", 30),
+                )
+                session.commit()
             self._scrapes[ident] = Scrape(at, True, interfaces, peers)
         except Exception as exc:  # noqa: BLE001 - scraping cannot affect reconciliation.
             log.debug("Metrics scrape failed for node %s (%s)", ident, type(exc).__name__)
+            try:
+                with self.session_factory() as session:
+                    mark_node_stats_stale(session, ident)
+                    session.commit()
+            except Exception:  # noqa: BLE001 - stale markers are best-effort.
+                log.debug("Could not mark peer stats stale for node %s", ident)
             previous = self._scrapes.get(ident)
             self._scrapes[ident] = Scrape(at, False,
                                           previous.interfaces if previous else {},
@@ -248,7 +307,10 @@ class Reconciler:
 
     def _event(self, ident, kind, data):
         with self.session_factory() as session:
-            session.add(Event(kind=kind, subject=str(ident), data=data))
+            if kind in {"node.unreachable", "node.recovered"}:
+                record_connectivity_event(session, ident, kind)
+            else:
+                session.add(Event(kind=kind, subject=str(ident), data=data))
             session.commit()
 
     def status(self):
@@ -264,8 +326,38 @@ class Reconciler:
         outcome = await self._one(node_id, allow_dangerous=True)
         self._event(node_id, "reconcile.dangerous_override", {})
         return outcome
+    def refresh_stats_sync(self, node_ids, timeout=2.5):
+        """Request a rate-limited scrape from a synchronous read endpoint."""
+        loop = self._loop
+        if loop is None or loop.is_closed() or threading.get_ident() == self._loop_thread_id:
+            return False
+        if isinstance(node_ids, int):
+            node_ids = (node_ids,)
+        now = time.monotonic()
+        with self._stats_refresh_lock:
+            selected = [
+                node_id for node_id in set(node_ids)
+                if now - self._stats_refresh_at.get(node_id, float("-inf")) >= 15
+            ]
+            for node_id in selected:
+                self._stats_refresh_at[node_id] = now
+        if not selected:
+            return False
+
+        async def refresh():
+            await asyncio.gather(*(self._scrape(node_id) for node_id in selected))
+
+        future = asyncio.run_coroutine_threadsafe(refresh(), loop)
+        try:
+            future.result(timeout=max(0.1, min(timeout, 3)))
+            return True
+        except Exception:  # noqa: BLE001 - read refresh must not fail the request.
+            future.cancel()
+            return False
 
     async def run(self, stop_event):
+        self._loop = asyncio.get_running_loop()
+        self._loop_thread_id = threading.get_ident()
         while not stop_event.is_set():
             await self.reconcile_once()
             self._kick.clear()

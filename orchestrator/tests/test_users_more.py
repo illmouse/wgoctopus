@@ -15,6 +15,7 @@ from wgoctopus_orch.service_users import (
     enable_user,
     ensure_admin,
     ensure_user,
+    grant_instance_access,
     rename_device,
     set_role,
 )
@@ -23,12 +24,14 @@ from wgoctopus_orch.service_users import (
 def test_admin_role_guards_and_peer_delete_revision(session, crypto):
     _, _, _, server, _ = setup(session, crypto)
     ensure_admin(session, "root")
-    with pytest.raises(UserError, match="last admin"):
-        set_role(session, "root", "user")
+    assert set_role(session, "root", "user").role == "user"
     second = ensure_user(session, "second", tg_id=2)
     set_role(session, second.username, "admin")
-    assert set_role(session, "root", "user").role == "user"
+    set_role(session, second.username, "user")
+    with pytest.raises(UserError, match="last admin"):
+        set_role(session, "admin", "user")
     user = ensure_user(session, "alice")
+    grant_instance_access(session, user.username, 1, -1)
     peers = [create_device(session, "alice", f"p{i}", 1, crypto=crypto) for i in range(2)]
     before = session.get(NodeRevision, server.id).desired_revision
     delete_user(session, user.username, crypto=crypto)
@@ -39,6 +42,7 @@ def test_admin_role_guards_and_peer_delete_revision(session, crypto):
 def test_disable_enable_peer_revisions(session, crypto):
     instance, _, _, server, _ = setup(session, crypto)
     ensure_user(session, "alice")
+    grant_instance_access(session, "alice", instance.id)
     peer = create_device(session, "alice", "phone", instance.id, crypto=crypto)
     before = session.get(NodeRevision, server.id).desired_revision
     disable_user(session, "alice", "root", crypto=crypto)
@@ -53,6 +57,7 @@ def test_disable_enable_peer_revisions(session, crypto):
 def test_rename_device_validation_conflict_and_missing(session, crypto):
     instance, *_ = setup(session, crypto)
     ensure_user(session, "alice")
+    grant_instance_access(session, "alice", instance.id, -1)
     one = create_device(session, "alice", "phone", instance.id, crypto=crypto)
     two = create_device(session, "alice", "tablet", instance.id, crypto=crypto)
     assert rename_device(session, one.id, "new-name").name == "new-name"
@@ -97,6 +102,7 @@ def test_request_limit_and_decision_branches(session):
 def test_create_device_branches(session, crypto):
     instance, *_ = setup(session, crypto)
     user = ensure_user(session, "alice", config_limit=1)
+    grant_instance_access(session, "alice", instance.id, 1)
     with pytest.raises(UserError) as exc:
         create_device(session, "missing", "phone", instance.id, crypto=crypto)
     assert exc.value.code == "not_found"
@@ -115,9 +121,10 @@ def test_create_device_branches(session, crypto):
     assert exc.value.code == "conflict"
     with pytest.raises(UserError) as exc:
         create_device(session, "alice", "tablet", instance.id, crypto=crypto)
-    assert exc.value.code == "forbidden"
+    assert exc.value.code == "device_limit_reached"
     bypass = create_device(session, "alice", "tablet", instance.id, crypto=crypto, admin_bypass=True)
     unlimited = ensure_user(session, "unlimited", config_limit=-1)
+    grant_instance_access(session, "unlimited", instance.id)
     assert create_device(session, unlimited.username, "tab2", instance.id, crypto=crypto)
     auto = create_device(session, "unlimited", None, instance.id, crypto=crypto)
     assert re.fullmatch(r"[0-9a-f]{8}", auto.name)

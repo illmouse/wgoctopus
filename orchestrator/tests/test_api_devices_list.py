@@ -1,8 +1,7 @@
 import time
-from datetime import UTC, datetime
 
 from wgoctopus_orch.agent_metrics import PeerStat
-from wgoctopus_orch.reconciler import Scrape
+from wgoctopus_orch.device_stats import record_peer_scrape
 
 
 def _devices(client):
@@ -12,6 +11,9 @@ def _devices(client):
     result = {}
     for owner in ("alice", "bob"):
         client.put(f"/v1/users/{owner}", json={})
+        assert client.put(
+            f"/v1/users/{owner}/instances/{instance['id']}/access", json={"device_limit": -1}
+        ).status_code == 200
         result[owner] = []
         for index in range(2):
             response = client.post(f"/v1/users/{owner}/devices", json={"instance_id": instance["id"], "name": f"{owner}{index}", "admin_bypass": True})
@@ -22,9 +24,13 @@ def _devices(client):
 
 
 def test_list_devices_filters_pagination_and_auth(api):
-    client, _, reconciler, _ = api
+    client, sessions, _, _ = api
     instance, node, devices = _devices(client)
-    reconciler.scrapes_data = {node["id"]: Scrape(datetime.now(UTC), True, {}, {(instance["name"], devices["alice"][0]["public_key"]): PeerStat(time.time() - 20, 42, 84)})}
+    with sessions.begin() as session:
+        record_peer_scrape(
+            session, node["id"],
+            {(instance["name"], devices["alice"][0]["public_key"]): PeerStat(time.time() - 20, 42, 84)},
+        )
 
     response = client.get("/v1/devices")
     assert response.status_code == 200

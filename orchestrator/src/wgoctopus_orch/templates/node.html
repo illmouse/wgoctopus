@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, modal, data_table, form_actions, badge %}
+{% from "_components.html" import page_header, modal, data_table, form_actions, form_field, badge %}
 {% block title %}{{ node.name }} - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(node.name) %}
@@ -8,6 +8,7 @@
 {% endcall %}
 <p><a href="/ui/nodes">{{ t("nodes.title") }}</a> / {{ node.name }}</p>
 {% if node.protected %}{{ badge("protected", "warn") }}{% endif %}{% if not node.enabled %}{{ badge("disabled") }}{% endif %}
+{% if node.pinned %}{{ badge(t("node.pinned"), "warn") }}{% if can_provision %}<form method="post" action="/ui/nodes/{{ node.id }}/unpin" class="d-inline"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn">{{ t("node.unpin") }}</button></form>{% endif %}{% endif %}
 {% if can_provision %}
 {% call modal("delete-node", t("node.delete_title", name=node.name)) %}
 <p>{{ t("node.delete_warning") }}</p>
@@ -22,20 +23,54 @@
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.management") }}</div><div class="datagrid-content">{{ node.mgmt_mode }}{% if node.mgmt_mode != "pull" %} ({{ node.ssh_user }}@{{ node.ssh_host }}:{{ node.ssh_port }}){% endif %}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.agent_port") }}</div><div class="datagrid-content">{{ node.agent_port }}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.egress_interface") }}</div><div class="datagrid-content">{{ node.egress_interface or "-" }}</div></div>
-    <div class="datagrid-item"><div class="datagrid-title">{{ t("node.reconciler") }}</div><div class="datagrid-content">{% if node.reconciler %}{{ badge(node.reconciler.state, state_class.get(node.reconciler.state, 'bad')) }} {{ t("node.failures") }}: {{ node.reconciler.consecutive_failures }}{% else %}-{% endif %}</div></div>
+    <div class="datagrid-item"><div class="datagrid-title">{{ t("nodes.connection") }}</div><div class="datagrid-content"><span title="{{ node.status_labels.connection_help }}">{{ badge(node.status_labels.connection) }}</span></div></div>
+    <div class="datagrid-item"><div class="datagrid-title">{{ t("nodes.configuration") }}</div><div class="datagrid-content"><span title="{{ node.status_labels.config_help }}">{{ badge(node.status_labels.config) }}</span>{% if node.pinned %} {{ badge(t("node.pinned"), "warn") }}{% endif %}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.revision") }}</div><div class="datagrid-content">{{ node.observed.applied_revision if node.observed else "-" }} / {{ node.desired_revision if node.desired_revision is not none else "-" }}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_seen") }}</div><div class="datagrid-content">{% if node.observed and node.observed.last_seen_at %}<time data-relative-time="{{ node.observed.last_seen_at.isoformat() }}" title="{{ node.observed.last_seen_at|ts }}">{{ node.observed.last_seen_at|ts }}</time>{% else %}—{% endif %}</div></div>
     {% if node.observed and node.observed.last_error %}<div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_error") }}</div><div class="datagrid-content text-danger">{{ node.observed.last_error }}</div></div>{% endif %}
-  </div></div></div>
+</div></div></div>
+<h2 class="mb-3">{{ t("node.revisions") }}</h2>
+{% call data_table([t("node.revision"), t("node.revision_time"), t("node.revision_actor"), t("node.revision_reason"), t("node.revision_summary"), t("common.actions")]) %}
+{% for revision in revisions %}
+<tr>
+  <td data-label="{{ t('node.revision') }}">{{ revision.revision }}</td>
+  <td data-label="{{ t('node.revision_time') }}"><time title="{{ revision.created_at|ts }}">{{ revision.created_at|ts }}</time></td>
+  <td data-label="{{ t('node.revision_actor') }}">{{ revision.actor }}</td>
+  <td data-label="{{ t('node.revision_reason') }}">{{ revision.reason }}</td>
+  <td data-label="{{ t('node.revision_summary') }}">{{ revision.summary|length }} {{ t("node.changes") }}</td>
+  <td data-label="{{ t('common.actions') }}">
+    {% if revision.revision > 0 %}<a class="btn" href="/ui/nodes/{{ node.id }}?diff={{ revision.revision }}">{{ t("node.diff_previous") }}</a>{% endif %}
+    {% if can_provision %}<form method="post" action="/ui/nodes/{{ node.id }}/revisions/{{ revision.revision }}/restore" class="d-inline"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-warning">{{ t("node.restore") }}</button></form>{% endif %}
+  </td>
+</tr>
+{% else %}<tr><td colspan="6">{{ t("node.no_revisions") }}</td></tr>{% endfor %}
+{% endcall %}
+{% if diff_revision is not none %}
+<h3>{{ t("node.diff_title", revision=diff_revision) }}</h3>
+{% if diff_changes is none %}<p>{{ t("node.revision_missing") }}</p>{% elif diff_changes %}
+{% call data_table([t("node.diff_path"), t("node.diff_before"), t("node.diff_after")]) %}
+{% for change in diff_changes %}<tr><td>{{ change.path }}</td><td><code>{{ change.before|tojson }}</code></td><td><code>{{ change.after|tojson }}</code></td></tr>{% endfor %}
+{% endcall %}
+{% else %}<p>{{ t("node.no_changes") }}</p>{% endif %}
+{% endif %}
 <h2 class="mb-3">{{ t("node.provisioning") }}</h2>
-{% if can_provision and node.mgmt_mode != "pull" %}
-<div class="btn-list mb-3">
-  {% if node.protected %}
-  <button type="button" class="btn btn-danger" hx-post="/ui/nodes/{{ node.id }}/provision?confirm=true" hx-target="#action-result" hx-confirm="{{ t('node.provision_protected_confirm') }}">{{ t("node.provision_protected") }}</button>
-  {% else %}
-  <button type="button" class="btn btn-primary" hx-post="/ui/nodes/{{ node.id }}/provision" hx-target="#action-result">{{ t("node.provision") }}</button>
-  {% endif %}
-</div>
+<p>{{ t("node.agent_version") }}: {{ node.agent_version or t("node.agent_version_unknown") }}{% if node.agent_image_id %} <code>{{ node.agent_image_id }}</code>{% endif %}</p>
+{% if can_provision %}
+<div class="card mb-3"><div class="card-body">
+<form hx-post="/ui/nodes/{{ node.id }}/provision{% if node.protected %}?confirm=true{% endif %}" hx-target="#action-result" {% if node.protected %}hx-confirm="{{ t('node.provision_protected_confirm') }}"{% endif %}>
+<input type="hidden" name="_csrf" value="{{ info.csrf }}">
+{% call form_field(t("node.delivery_mode"), "delivery_mode") %}<select class="form-select" name="delivery_mode"><option value="pull" {% if (node.provision or {}).get('delivery_mode', agent_delivery_default) == 'pull' %}selected{% endif %}>Pull</option><option value="push" {% if (node.provision or {}).get('delivery_mode', agent_delivery_default) == 'push' %}selected{% endif %}>Push</option></select>{% endcall %}
+{% call form_field(t("node.agent_image"), "agent_image_id") %}<select class="form-select" name="agent_image_id"><option value="">{{ t("node.agent_image_active") }}</option>{% for image in agent_images %}<option value="{{ image.id }}" {% if (node.provision or {}).get('agent_image_id') == image.id %}selected{% endif %}>{{ image.version }} · {{ image.image_ref }}{% if image.active %} (active){% endif %}</option>{% endfor %}</select>{% endcall %}
+<div class="dialog-actions"><button class="btn btn-primary" type="submit">{{ t("node.provision") }}</button></div>
+</form>
+<form class="mt-3" hx-post="/ui/nodes/{{ node.id }}/agent-update{% if node.protected %}?confirm=true{% endif %}" hx-target="#action-result" {% if node.protected %}hx-confirm="{{ t('node.provision_protected_confirm') }}"{% endif %}>
+<input type="hidden" name="_csrf" value="{{ info.csrf }}">
+<input type="hidden" name="delivery_mode" value="{{ (node.provision or {}).get('delivery_mode', agent_delivery_default) }}">
+<input type="hidden" name="agent_image_id" value="{{ (node.provision or {}).get('agent_image_id', '') }}">
+<div class="dialog-actions"><button class="btn" type="submit">{{ t("node.update_agent") }}</button></div>
+</form>
+<p class="text-secondary">{{ t("node.agent_images_manage") }} <a href="/ui/agent-images">{{ t("node.agent_images_link") }}</a></p>
+</div></div>
 <div id="action-result"></div>
 {% endif %}
 {% call data_table([t("node.job"), t("node.state"), t("node.started"), t("node.finished"), t("node.error")]) %}

@@ -23,6 +23,8 @@ class FakeHost:
         self.files, self.cmds, self.stdins = {}, [], []
         self.packages_missing = "curl openssh-client"
         self.docker_ok, self.image_ok, self.container = False, False, None
+        self.image_id = "sha256:" + "1" * 64
+        self.repo_digests = ["ghcr.io/illmouse/wgoctopus-agent@sha256:" + "2" * 64]
         self.health = True
         self.sudo_ok = True
         self.verify_fail = False
@@ -81,6 +83,10 @@ class FakeHost:
             self.files["nodekey"] = "x"
         elif cmd.startswith("docker image inspect"):
             rc = 0 if self.image_ok else 1
+            if "--format '{{.Id}}'" in cmd and self.image_ok:
+                out = self.image_id
+            elif "RepoDigests" in cmd and self.image_ok:
+                out = " ".join(self.repo_digests)
         elif cmd == "docker load" or cmd.startswith("docker pull"):
             self.image_ok = True
         elif cmd.startswith("docker inspect"):
@@ -347,3 +353,59 @@ async def test_container_recreated_when_spec_changes_and_unhealthy_fails(session
     host.health = False
     view = await run(runner, node.id, health_attempts=2)
     assert view["state"] == "failed" and "healthy" in view["error"]
+
+
+@pytest.mark.asyncio
+async def test_agent_update_forces_container_recreation_and_records_image(session, crypto):
+    node = create_node(session, "update-agent", "127.0.0.1", "root", crypto=crypto)
+    host = FakeHost()
+    runner = make_runner(session, crypto, host)
+    first = await run(runner, node.id, agent_version="1.0")
+    assert first["state"] == "succeeded"
+    old_removals = sum(cmd.startswith("docker rm -f") for cmd in host.cmds)
+    updated = await run(runner, node.id, force_image=True, agent_update=True, agent_version="2.0")
+    assert updated["state"] == "succeeded"
+    assert sum(cmd.startswith("docker rm -f") for cmd in host.cmds) == old_removals + 1
+    session.refresh(node)
+    assert node.agent_version == "2.0" and node.agent_image_id == host.image_id
+
+
+@pytest.mark.asyncio
+async def test_image_digest_id_verification_and_skip(session, crypto, tmp_path):
+    node = create_node(session, "digest-agent", "127.0.0.1", "root", crypto=crypto)
+    host = FakeHost()
+    digest_ref = "ghcr.io/illmouse/wgoctopus-agent@sha256:" + "2" * 64
+    view = await run(make_runner(session, crypto, host), node.id, image_digest=digest_ref)
+    assert view["state"] == "succeeded"
+    host.cmds.clear()
+    view = await run(make_runner(session, crypto, host), node.id, image_digest=digest_ref)
+    assert view["state"] == "succeeded" and any(cmd.startswith("docker pull ") for cmd in host.cmds)
+
+    mismatch = FakeHost()
+    mismatch.image_id = "sha256:" + "3" * 64
+    archive = tmp_path / "image.tar"
+    archive.write_bytes(b"docker-save-bytes")
+    view = await run(make_runner(session, crypto, mismatch), node.id,
+                     delivery_mode="push", image_archive=str(archive),
+                     expected_image_id="sha256:" + "4" * 64)
+    assert view["state"] == "failed" and "image ID mismatch" in view["error"]
+
+    digest_mismatch = FakeHost()
+    digest_mismatch.repo_digests = ["ghcr.io/illmouse/wgoctopus-agent@sha256:" + "9" * 64]
+    view = await run(make_runner(session, crypto, digest_mismatch), node.id,
+                     image_digest=digest_ref)
+    assert view["state"] == "failed" and "digest mismatch" in view["error"]
+
+
+@pytest.mark.asyncio
+async def test_image_rerun_skips_matching_expected_id(session, crypto, tmp_path):
+    node = create_node(session, "skip-agent", "127.0.0.1", "root", crypto=crypto)
+    archive = tmp_path / "image.tar"
+    archive.write_bytes(b"docker-save-bytes")
+    host = FakeHost()
+    options = {"delivery_mode": "push", "image_archive": str(archive),
+               "expected_image_id": host.image_id, "agent_version": "1.0"}
+    assert (await run(make_runner(session, crypto, host), node.id, **options))["state"] == "succeeded"
+    host.cmds.clear()
+    assert (await run(make_runner(session, crypto, host), node.id, **options))["state"] == "succeeded"
+    assert "docker load" not in host.cmds and "docker pull" not in host.cmds

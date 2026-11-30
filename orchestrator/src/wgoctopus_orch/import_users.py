@@ -112,9 +112,9 @@ def run_import(source, *, dry_run=False, db_url=None, out=None):
                 if conflict:
                     problems += 1
                     raise ValueError("TG_ID_CONFLICT")
-                session.add(BotUser(username=username, tg_id=tg_id, role=role, config_limit=limit,
-                                    status=status, created_at=created, disabled_at=disabled_at,
-                                    disabled_by=disabled_by))
+                session.add(BotUser(username=username, tg_username=username if tg_id is not None else None,
+                                    tg_id=tg_id, role=role, config_limit=limit,
+                                    status=status, created_at=created))
                 counts["users_created"] += 1
             session.flush()
             for item in parsed_requests:

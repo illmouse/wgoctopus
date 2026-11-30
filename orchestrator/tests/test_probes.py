@@ -155,11 +155,54 @@ def test_bot_user_migration_preserves_data_and_is_idempotent(tmp_path):
     engine = make_engine(url)
     with engine.begin() as connection:
         assert connection.execute(text("SELECT name FROM instances WHERE id=1")).scalar_one() == "wg0"
-        assert connection.execute(text("SELECT count(*) FROM bot_users")).scalar_one() == 0
+        assert connection.execute(text("SELECT count(*) FROM users")).scalar_one() == 2
     engine.dispose()
     upgrade_to_head(url)
     engine = make_engine(url)
     with engine.begin() as connection:
         assert connection.execute(text("SELECT name FROM instances WHERE id=1")).scalar_one() == "wg0"
-        assert connection.execute(text("SELECT count(*) FROM bot_users")).scalar_one() == 0
+        assert connection.execute(text("SELECT count(*) FROM users")).scalar_one() == 2
+    engine.dispose()
+
+
+def test_unified_users_migration_merges_accounts_and_assigns_peers(tmp_path):
+    url = f"sqlite:///{tmp_path / 'unified-users.db'}"
+    here = Path(__file__).resolve().parents[1]
+    config = Config(str(here / "alembic.ini"))
+    config.set_main_option("script_location", str(here / "migrations"))
+    config.set_main_option("sqlalchemy.url", url)
+    command.upgrade(config, "0016_node_health_state")
+    engine = make_engine(url)
+    with engine.begin() as connection:
+        connection.execute(text("""INSERT INTO instances
+            (id,name,listen_port,address,private_key_enc,public_key,obfuscation,created_at)
+            VALUES (1,'wg0',51820,'192.0.2.2/24','key','public','{}','2024-01-01')"""))
+        connection.execute(text("""INSERT INTO bot_users
+            (id,username,tg_id,role,config_limit,status,created_at,language)
+            VALUES (1,'alice',100,'user',7,'enabled','2024-01-01','en'),
+                   (2,'root',200,'admin',-1,'enabled','2024-01-01','ru')"""))
+        connection.execute(text("""INSERT INTO web_accounts
+            (id,username,password_hash,role,source,enabled,created_at,last_login_at)
+            VALUES (1,'ALICE','hash','operator','local',1,'2024-01-01','2024-02-01')"""))
+        connection.execute(text("""INSERT INTO web_sessions
+            (id,account_id,csrf_token,created_at,expires_at,last_seen_at)
+            VALUES ('session',1,'csrf','2024-01-01','2025-01-01','2024-01-01')"""))
+        for peer_id, owner in [(1, '__probe__'), (2, None), (3, 'missing')]:
+            connection.execute(text("""INSERT INTO peers
+                (id,instance_id,name,public_key,allowed_ip,enabled,owner,created_at,updated_at)
+                VALUES (:id,1,:name,:key,:ip,1,:owner,'2024-01-01','2024-01-01')"""),
+                               {"id": peer_id, "name": f"peer{peer_id}", "key": f"key{peer_id}",
+                                "ip": f"192.0.2.{peer_id+2}", "owner": owner})
+    engine.dispose()
+    upgrade_to_head(url)
+    engine = make_engine(url)
+    with engine.begin() as connection:
+        alice = connection.execute(text("SELECT id,role,config_limit,tg_id,web_enabled FROM users WHERE username='alice'")).one()
+        assert alice[1:] == ("operator", 7, 100, 1)
+        assert connection.execute(text("SELECT account_id FROM web_sessions WHERE id='session'")).scalar_one() == alice[0]
+        assert connection.execute(text("SELECT username FROM users WHERE id=(SELECT user_id FROM peers WHERE id=1)")).scalar_one() == "system"
+        assert connection.execute(text("SELECT username FROM users WHERE id=(SELECT user_id FROM peers WHERE id=2)")).scalar_one() == "root"
+        assert connection.execute(text("SELECT username FROM users WHERE id=(SELECT user_id FROM peers WHERE id=3)")).scalar_one() == "missing"
+        assert connection.execute(text("SELECT owner FROM peers WHERE id=2")).scalar_one() == "root"
+        assert "bot_users" not in set(__import__("sqlalchemy").inspect(connection).get_table_names())
     engine.dispose()

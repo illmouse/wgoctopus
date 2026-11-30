@@ -14,6 +14,12 @@ from test_provision_steps import FakeHost
 
 from wgoctopus_orch import service, service_users, webauth, webui
 from wgoctopus_orch.failover import FailoverError
+from wgoctopus_orch.i18n.en.fleet import (
+    EVENT_DESCRIPTION_KEYS,
+    NODE_CONFIG_LABEL_KEYS,
+    NODE_CONNECTION_LABEL_KEYS,
+)
+from wgoctopus_orch.i18n.en.fleet import S as FLEET_STRINGS
 from wgoctopus_orch.models import (
     BotUser,
     Event,
@@ -84,7 +90,9 @@ def test_dashboard_after_login(ui):
     assert page.status_code == 200
     csrf = client.get("/auth/me").json()["csrf_token"]
     assert f'name="csrf-token" content="{csrf}"' in page.text
-    assert "admin" in page.text and "Dashboard" in page.text and "instances" in page.text and "IN_SYNC" in page.text
+    assert "admin" in page.text and "Dashboard" in page.text and "instances" in page.text
+    assert "Applied" in page.text and "Connection" not in page.text
+    assert ">Description<" in page.text and "Unrecognized event" in page.text
     assert "demo.event" in page.text
     assert "<script>alert(1)</script>" not in page.text and "&lt;script&gt;alert(1)&lt;/script&gt;" in page.text
     fragment = client.get("/ui/fragments/status")
@@ -95,6 +103,42 @@ def test_viewer_may_read_dashboard(ui):
     client, _ = ui
     login(client, "view")
     assert client.get("/ui/").status_code == 200
+
+
+def test_agent_image_library_is_admin_only_and_csrf_protected(ui):
+    client, _ = ui
+    assert client.get("/ui/agent-images").status_code == 303
+    login(client, "ops")
+    assert client.get("/ui/agent-images").status_code == 403
+    login(client)
+    assert client.get("/ui/agent-images").status_code == 200
+    assert client.post("/ui/agent-images", data={}).status_code == 403
+
+
+def test_user_pages_are_scoped_to_granted_instances_and_owned_devices(ui, crypto):
+    client, sessions = ui
+    with sessions.begin() as s:
+        alice = service_users.ensure_user(s, "alice")
+        bob = service_users.ensure_user(s, "bob")
+        one = service.create_instance(s, "alice-net", 51830, "10.30.0.1/24", crypto=crypto)
+        two = service.create_instance(s, "bob-net", 51831, "10.31.0.1/24", crypto=crypto)
+        service_users.grant_instance_access(s, alice.username, one.id, -1)
+        service_users.grant_instance_access(s, bob.username, one.id, -1)
+        service_users.grant_instance_access(s, bob.username, two.id, -1)
+        service.add_peer(s, one.id, "alice-phone", owner="alice", crypto=crypto)
+        service.add_peer(s, one.id, "bob-phone", owner="bob", crypto=crypto)
+        service.add_peer(s, two.id, "bob-tablet", owner="bob", crypto=crypto)
+        webauth.create_account(s, "alice", PW, "user")
+        one_id, two_id = one.id, two.id
+    login(client, "alice")
+    listing = client.get("/ui/instances")
+    assert "alice-net" in listing.text and "bob-net" not in listing.text
+    devices = client.get("/ui/devices")
+    assert "alice-phone" in devices.text and "bob-phone" not in devices.text
+    assert "Actions" in devices.text and "/ui/peers/" in devices.text
+    detail = client.get(f"/ui/instances/{one_id}")
+    assert "alice-phone" in detail.text and "bob-phone" not in detail.text
+    assert client.get(f"/ui/instances/{two_id}").status_code == 404
 
 
 def test_empty_events_row(ui):
@@ -142,14 +186,16 @@ def test_ui_absent_when_web_disabled(tmp_path, crypto, monkeypatch):
 
 def test_management_pages_role_access_and_csrf(ui):
     client, _ = ui
-    paths = ("/ui/users", "/ui/accounts", "/ui/devices")
+    paths = ("/ui/users", "/ui/devices")
     for path in paths:
         assert client.get(path).status_code == 303
+    assert client.get("/ui/accounts").status_code == 303
     for username in ("view", "ops"):
         client.cookies.clear()
         login(client, username)
-        expected = [403, 403, 403] if username == "view" else [200, 200, 200]
+        expected = [403, 403] if username == "view" else [200, 200]
         assert [client.get(path).status_code for path in paths] == expected
+        assert client.get("/ui/accounts").status_code == (403 if username == "view" else 303)
         assert client.post("/ui/users/create", data={"username": "blocked"}).status_code == 403
     client.cookies.clear()
     login(client)
@@ -157,6 +203,56 @@ def test_management_pages_role_access_and_csrf(ui):
     assert client.post("/ui/users/create", data={"username": "blocked"}).status_code == 403
     assert client.post("/ui/accounts/create", data={"username": "blocked"}).status_code == 403
     assert client.post("/ui/devices/create", data={"owner": "blocked"}).status_code == 403
+
+
+def test_unified_users_page_and_web_access(ui, crypto):
+    client, sessions = ui
+    login(client)
+    headers = csrf_of(client)
+    response = client.post("/ui/users/create", data={
+        "username": "linked_user", "role": "viewer", "status": "enabled",
+        "language": "en", "config_limit": "4", "tg_username": "@TeLeUser",
+        "web_enabled": "on", "password": "a-long-test-password",
+    }, headers=headers)
+    assert response.status_code == 303
+    with sessions() as s:
+        user = service_users.get_user(s, "linked_user")
+        assert user and user.role == "viewer" and user.web_enabled
+        assert user.password_hash and user.tg_username == "teleuser"
+        assert user.language == "en" and user.config_limit == 4
+        instance = service.create_instance(s, "wg0", 51820, "10.0.0.1/29", crypto=crypto)
+        service_users.grant_instance_access(s, user.username, instance.id, -1)
+        service_users.create_device(s, user.username, "phone", instance.id, crypto=crypto)
+        device_count = s.query(func.count(Peer.id)).filter_by(user_id=user.id).scalar()
+        assert device_count == 1
+    page = client.get("/ui/users")
+    assert page.status_code == 200
+    assert "Telegram link" in page.text and "Last login" in page.text
+    assert "teleuser" in page.text and "linked_user" in page.text
+    assert "system" not in page.text
+    assert client.get("/ui/accounts").status_code == 303
+    assert client.get("/ui/accounts").headers["location"] == "/ui/users"
+
+
+def test_users_ui_disabling_oidc_access_preserves_identity(ui):
+    client, sessions = ui
+    with sessions.begin() as s:
+        user = service_users.ensure_user(s, "oidcuser")
+        user.role = "viewer"
+        user.source = "oidc"
+        user.subject = "idp-subject"
+        user.web_enabled = True
+    login(client)
+    response = client.post("/ui/users/oidcuser/update", data={
+        "_csrf": csrf_of(client)["X-CSRF-Token"], "username": "oidcuser",
+        "role": "viewer", "status": "enabled", "config_limit": "3",
+        "language": "", "tg_username": "",
+    })
+    assert response.status_code == 303
+    with sessions() as s:
+        user = service_users.get_user(s, "oidcuser")
+        assert user.source == "oidc" and user.subject == "idp-subject"
+        assert not user.web_enabled
 
 
 def test_user_admin_creation_requires_telegram_id(ui):
@@ -181,12 +277,13 @@ def test_user_rename_and_promote_in_one_update(ui):
     response = client.post(
         "/ui/users/botuser/update",
         data={"_csrf": csrf_of(client)["X-CSRF-Token"], "username": "renamed", "tg_id": "456",
-              "role": "admin", "config_limit": "-1", "status": "enabled"},
+              "tg_username": "@TelegramNew", "role": "admin", "config_limit": "-1", "status": "enabled"},
     )
     assert response.status_code == 303
     with sessions() as s:
         user = service_users.get_user(s, "renamed")
-        assert user and user.tg_id == 456 and user.role == "admin" and user.config_limit == -1
+        assert user and user.tg_id == 456 and user.tg_username == "telegramnew"
+        assert user.role == "admin" and user.config_limit == -1
 
 
 def test_accounts_create_password_reset_and_safeguards(ui):
@@ -200,7 +297,8 @@ def test_accounts_create_password_reset_and_safeguards(ui):
     }, headers={**headers, "HX-Request": "true"})
     assert invalid_htmx.status_code == 400 and "Invalid account details" in invalid_htmx.text
     assert client.post("/ui/accounts/create", data={"username": "newui", "password": PW, "role": "viewer"}, headers=headers).status_code == 303
-    assert "newui" in client.get("/ui/accounts").text
+    assert client.get("/ui/accounts").headers["location"] == "/ui/users"
+    assert "newui" in client.get("/ui/users").text
     with sessions() as s:
         new_id = s.query(WebAccount).filter_by(username="newui").one().id
     assert client.post(f"/ui/accounts/{new_id}/password", data={"password": "reset-password-123"}, headers=headers).status_code == 303
@@ -225,7 +323,9 @@ def test_devices_create_reassign_revoke_and_probe_protection(ui):
     instance, _, _ = make_instance(client)
     with sessions.begin() as s:
         service_users.ensure_user(s, "device_owner")
-        probe = Peer(instance_id=instance["id"], name="probe", public_key="A" * 43 + "=", allowed_ip="10.255.255.1", owner="__probe__")
+        service_users.grant_instance_access(s, "device_owner", instance["id"], -1)
+        system_id = s.query(BotUser).filter_by(username="system").one().id
+        probe = Peer(instance_id=instance["id"], name="probe", public_key="A" * 43 + "=", allowed_ip="10.255.255.1", owner="__probe__", user_id=system_id)
         s.add(probe)
         s.flush()
         probe_id = probe.id
@@ -278,21 +378,55 @@ def test_nodes_pages_render_without_secrets(ui):
     login(client)
     page = client.get("/ui/nodes")
     assert page.status_code == 200 and "n1" in page.text and f"/ui/nodes/{node['id']}" in page.text
+    assert "Connection" in page.text and "Configuration" in page.text and "Not checked yet" in page.text
     assert "No nodes yet" not in client.get("/ui/fragments/nodes").text and "<html" not in client.get("/ui/fragments/nodes").text
     detail = client.get(f"/ui/nodes/{node['id']}")
     assert detail.status_code == 200 and "root@127.0.0.1:22" in detail.text and "Never provisioned" in detail.text
+    assert "Connection" in detail.text and "Configuration" in detail.text
+    assert "Agent version" in detail.text and "Update agent" in detail.text
     assert TOKEN not in detail.text and TOKEN not in page.text
     missing = client.get("/ui/nodes/999")
     assert missing.status_code == 404 and "Node not found" in missing.text
 
 
-def test_empty_nodes_and_pull_node_has_no_provision_button(ui):
+def test_node_revision_controls_require_admin_and_csrf(ui):
+    client, _ = ui
+    node = add_node(client, "revision-ui")
+    login(client)
+    detail = client.get(f"/ui/nodes/{node['id']}")
+    assert "Revisions" in detail.text and "Restore" in detail.text
+
+    login(client, "ops")
+    assert client.post(
+        f"/ui/nodes/{node['id']}/revisions/0/restore",
+        data={"_csrf": "invalid"},
+    ).status_code == 403
+
+    login(client)
+    assert client.post(
+        f"/ui/nodes/{node['id']}/revisions/0/restore",
+        data={"_csrf": "invalid"},
+    ).status_code == 403
+    restored = client.post(
+        f"/ui/nodes/{node['id']}/revisions/0/restore",
+        data={"_csrf": client.get("/auth/me").json()["csrf_token"]},
+    )
+    assert restored.status_code == 303
+    assert "Pinned" in client.get(f"/ui/nodes/{node['id']}").text
+    unpinned = client.post(
+        f"/ui/nodes/{node['id']}/unpin",
+        data={"_csrf": client.get("/auth/me").json()["csrf_token"]},
+    )
+    assert unpinned.status_code == 303
+
+
+def test_empty_nodes_and_pull_node_has_provision_controls(ui):
     client, _ = ui
     login(client)
     assert "No nodes yet" in client.get("/ui/nodes").text
     node = add_node(client, "pulled", mgmt_mode="pull", ssh_host=None, ssh_user=None)
     detail = client.get(f"/ui/nodes/{node['id']}")
-    assert detail.status_code == 200 and "hx-post" not in detail.text
+    assert detail.status_code == 200 and "/provision" in detail.text and "Update agent" in detail.text
 
 
 def test_node_new_page_and_inline_validation(ui):
@@ -504,6 +638,9 @@ def test_operator_manages_peers(ui):
     client, sessions = ui
     instance, _, _ = make_instance(client)
     iid = instance["id"]
+    with sessions.begin() as s:
+        service_users.ensure_user(s, "alice")
+        service_users.grant_instance_access(s, "alice", iid, -1)
     login(client, "ops")
     headers = csrf_of(client)
     detail = client.get(f"/ui/instances/{iid}")
@@ -946,3 +1083,12 @@ def test_bootstrap_ui_reports_invalid_and_missing_file(tmp_path, crypto, monkeyp
         path.unlink()
         assert "not readable" in client.post("/ui/bootstrap/apply", headers=headers).text
     engine.dispose()
+
+
+def test_ui_status_and_event_catalogs_are_complete():
+    from wgoctopus_orch.reconciler import NodeState
+
+    assert set(NODE_CONFIG_LABEL_KEYS) == {state.value for state in NodeState}
+    assert set(NODE_CONNECTION_LABEL_KEYS) == {"online", "offline", "auth_failed", "unknown"}
+    for kind, key in EVENT_DESCRIPTION_KEYS.items():
+        assert key in FLEET_STRINGS, kind

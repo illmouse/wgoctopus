@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, form_field, form_actions, modal, badge, empty_state %}
+{% from "_components.html" import page_header, data_table, form_field, modal, badge, empty_state %}
 {% block title %}Users - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(t("users.header"), t("users.subtitle")) %}{% if editable %}<button type="button" class="btn btn-primary" data-open-dialog="create-user">{{ t("users.add") }}</button>{% endif %}{% endcall %}
@@ -7,29 +7,63 @@
 {% call modal("create-user", t("users.create_title")) %}
 <form method="post" action="/ui/users/create" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("users.created") }}">
   <div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}">
-    {% call form_field(t("users.username"), "username") %}<input class="form-control" name="username" required>{% endcall %}
-    {% call form_field(t("users.telegram_id"), "tg_id") %}<input class="form-control" name="tg_id" type="number">{% endcall %}
-    {% call form_field(t("users.role"), "role") %}<select class="form-select" name="role"><option>user</option><option>admin</option></select>{% endcall %}
-    {% call form_field(t("users.config_limit"), "config_limit") %}<input class="form-control" name="config_limit" type="number" min="-1" value="3">{% endcall %}
+  {% call form_field(t("users.username"), "username") %}<input class="form-control" name="username" required maxlength="64">{% endcall %}
+  {% call form_field(t("users.role"), "role") %}<select class="form-select" name="role">{% for role in ['admin','operator','viewer','user'] %}<option>{{ role }}</option>{% endfor %}</select>{% endcall %}
+  {% call form_field(t("users.status"), "status") %}<select class="form-select" name="status"><option>enabled</option><option>disabled</option></select>{% endcall %}
+  {% call form_field(t("users.language"), "language") %}<input class="form-control" name="language" maxlength="8">{% endcall %}
+  {% call form_field(t("users.config_limit"), "config_limit") %}<input class="form-control" name="config_limit" type="number" min="-1" value="3">{% endcall %}
+  {% call form_field(t("users.tg_username"), "tg_username") %}<input class="form-control" name="tg_username" placeholder="@username">{% endcall %}
+  {% call form_field(t("users.telegram_id"), "tg_id") %}<input class="form-control" name="tg_id" type="number">{% endcall %}
+  {% call form_field(t("users.web_access"), "web_enabled") %}<label class="form-check"><input class="form-check-input" type="checkbox" name="web_enabled"><span class="form-check-label">{{ t("users.web_access") }}</span></label>{% endcall %}
+  {% call form_field(t("users.password"), "password") %}<input class="form-control" type="password" name="password" minlength="12" autocomplete="new-password">{% endcall %}
   <div class="dialog-actions"><button type="submit" class="btn btn-primary">{{ t("users.create") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div>
 </form>
 {% endcall %}
 {% endif %}
 <div class="mb-3">{% call form_field(t("users.search_label"), "user-search") %}<input class="form-control" id="user-search" type="search" placeholder="{{ t("users.search_placeholder") }}" data-table-search="#user-rows tr" aria-label="{{ t("users.search_label") }}">{% endcall %}</div>
-{% call data_table([t("users.username"), t("users.telegram_id"), t("users.role"), t("users.limit"), t("users.status")] + ([t("users.actions")] if editable else []), "user-rows") %}
-{% for u in users %}<tr><td data-label="{{ t("users.username") }}">{{ u.username }}</td><td data-label="{{ t("users.telegram_id") }}">{{ u.tg_id or "—" }}</td><td data-label="{{ t("users.role") }}">{{ badge(u.role) }}</td><td data-label="{{ t("users.limit") }}">{{ u.config_limit }}</td><td data-label="{{ t("users.status") }}">{{ badge(u.status, 'ok' if u.status == 'enabled' else 'muted') }}</td>
-{% if editable %}<td data-label="{{ t("users.actions") }}"><div class="btn-list"><button type="button" class="btn btn-ghost-secondary btn-sm" data-open-dialog="user-{{ u.username }}">{{ t("users.edit") }}</button></div>
+{% call data_table([t("users.username"), t("users.role"), t("users.status"), t("users.web_access"), t("users.telegram_link"), t("users.device_count"), t("users.last_login")] + ([t("users.actions")] if editable else []), "user-rows") %}
+{% for u in users %}<tr>
+<td data-label="{{ t("users.username") }}">{{ u.username }}</td>
+<td data-label="{{ t("users.role") }}">{{ badge(u.role) }}</td>
+<td data-label="{{ t("users.status") }}">{{ badge(u.status, 'ok' if u.status == 'enabled' else 'muted') }}</td>
+<td data-label="{{ t("users.web_access") }}">{{ badge(t("users.on") if u.web_enabled else t("users.off"), 'ok' if u.web_enabled else 'muted') }}</td>
+<td data-label="{{ t("users.telegram_link") }}">{{ ("@" ~ u.tg_username) if u.tg_username else (t("users.bound_by_id") if u.tg_id else "—") }}</td>
+<td data-label="{{ t("users.device_count") }}">{{ u.device_count }}</td>
+<td data-label="{{ t("users.last_login") }}">{{ u.last_login_at|ts }}</td>
+{% if editable %}<td data-label="{{ t("users.actions") }}"><button type="button" class="btn btn-ghost-secondary btn-sm" data-open-dialog="user-{{ u.username }}">{{ t("users.edit") }}</button>
 {% call modal("user-" ~ u.username, t("users.edit_title", name=u.username)) %}
 <form method="post" action="/ui/users/{{ u.username }}/update" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("users.updated") }}">
   <div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}">
-    {% call form_field(t("users.username"), "username") %}<input class="form-control" name="username" value="{{ u.username }}" required>{% endcall %}
-    {% call form_field(t("users.telegram_id"), "tg_id") %}<input class="form-control" name="tg_id" type="number" value="{{ u.tg_id or '' }}">{% endcall %}
-    {% call form_field(t("users.role"), "role") %}<select class="form-select" name="role"><option value="user" {% if u.role == 'user' %}selected{% endif %}>user</option><option value="admin" {% if u.role == 'admin' %}selected{% endif %}>admin</option></select>{% endcall %}
-    {% call form_field(t("users.config_limit"), "config_limit") %}<input class="form-control" name="config_limit" type="number" min="-1" value="{{ u.config_limit }}">{% endcall %}
-    {% call form_field(t("users.status"), "status") %}<select class="form-select" name="status"><option value="enabled" {% if u.status == 'enabled' %}selected{% endif %}>enabled</option><option value="disabled" {% if u.status == 'disabled' %}selected{% endif %}>disabled</option></select>{% endcall %}
+  {% call form_field(t("users.username"), "username") %}<input class="form-control" name="username" value="{{ u.username }}" required maxlength="64">{% endcall %}
+  {% call form_field(t("users.role"), "role") %}<select class="form-select" name="role">{% for role in ['admin','operator','viewer','user'] %}<option value="{{ role }}" {% if u.role == role %}selected{% endif %}>{{ role }}</option>{% endfor %}</select>{% endcall %}
+  {% call form_field(t("users.status"), "status") %}<select class="form-select" name="status"><option value="enabled" {% if u.status == 'enabled' %}selected{% endif %}>enabled</option><option value="disabled" {% if u.status == 'disabled' %}selected{% endif %}>disabled</option></select>{% endcall %}
+  {% call form_field(t("users.language"), "language") %}<input class="form-control" name="language" maxlength="8" value="{{ u.language or '' }}">{% endcall %}
+  {% call form_field(t("users.config_limit"), "config_limit") %}<input class="form-control" name="config_limit" type="number" min="-1" value="{{ u.config_limit }}">{% endcall %}
+  {% call form_field(t("users.tg_username"), "tg_username") %}<input class="form-control" name="tg_username" value="{{ u.tg_username or '' }}" placeholder="@username">{% endcall %}
+  {% call form_field(t("users.telegram_id"), "tg_id") %}<input class="form-control" name="tg_id" type="number" value="{{ u.tg_id or '' }}">{% endcall %}
+  {% call form_field(t("users.web_access"), "web_enabled") %}<label class="form-check"><input class="form-check-input" type="checkbox" name="web_enabled" {% if u.web_enabled %}checked{% endif %}><span class="form-check-label">{{ t("users.web_access") }} ({{ u.source }})</span></label>{% endcall %}
+  {% if u.source == 'local' %}{% call form_field(t("users.password"), "password") %}<input class="form-control" type="password" name="password" minlength="12" autocomplete="new-password">{% endcall %}{% endif %}
   <div class="dialog-actions"><button type="submit" form="delete-user-{{ u.username }}" class="btn btn-outline-danger me-auto">{{ t("users.delete_user") }}</button><button type="submit" class="btn btn-primary">{{ t("users.save_changes") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div>
 </form>
 <form id="delete-user-{{ u.username }}" method="post" action="/ui/users/{{ u.username }}/delete" data-confirm-form="{{ t('users.delete_confirm', name=u.username) }}" data-toast-success="{{ t("users.deleted") }}" hx-boost="true" hx-target="body" hx-swap="innerHTML"><div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}"></form>
-{% endcall %}</td>{% endif %}</tr>{% else %}<tr><td data-label="{{ t("users.username") }}" colspan="{{ 6 if editable else 5 }}">{{ empty_state(t("users.empty"), t("users.title_will_appear_as_they_are_added")) }}</td></tr>{% endfor %}
+<section class="mt-3"><h3 class="h4">{{ t("users.instance_access") }}</h3>
+  {% call data_table([t("users.instance"), t("users.device_limit"), t("common.actions")]) %}
+  {% for access, instance in u.instance_access %}<tr><td>{{ instance.name }}</td><td>
+    <form class="d-flex gap-2" method="post" action="/ui/instance-access/{{ u.username }}/{{ instance.id }}/update">
+      <input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="return_to" value="users">
+      <input class="form-control form-control-sm" type="number" name="device_limit" min="-1" value="{{ access.device_limit if access.device_limit is not none else '' }}" placeholder="{{ t('users.inherit_limit') }}">
+      <button class="btn btn-sm btn-primary">{{ t("common.save") }}</button>
+    </form></td><td><form method="post" action="/ui/instance-access/{{ u.username }}/{{ instance.id }}/delete">
+      <input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="return_to" value="users">
+      <button class="btn btn-sm btn-outline-danger">{{ t("common.delete") }}</button>
+    </form></td></tr>{% endfor %}{% endcall %}
+  <form class="row g-2 mt-2" method="post" action="/ui/users/{{ u.username }}/access-grant">
+    <div class="col-md-5"><select class="form-select" name="instance_id" required>{% for i in available_instances %}<option value="{{ i.id }}">{{ i.name }}</option>{% endfor %}</select></div>
+    <div class="col-md-3"><input class="form-control" type="number" name="device_limit" min="-1" placeholder="{{ t('users.inherit_limit') }}"></div>
+    <input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-primary col-md-3">{{ t("users.grant_access") }}</button>
+  </form>
+</section>
+{% endcall %}</td>{% endif %}
+</tr>{% else %}<tr><td colspan="{{ 8 if editable else 7 }}">{{ empty_state(t("users.empty"), t("users.empty_hint")) }}</td></tr>{% endfor %}
 {% endcall %}
 {% endblock %}

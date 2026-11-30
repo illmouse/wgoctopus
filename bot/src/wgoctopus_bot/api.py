@@ -114,6 +114,9 @@ class OrchApi:
     async def instances(self) -> list[dict[str, Any]]:
         return await self._request("GET", "/v1/instances")
 
+    async def user_instances(self, username: str) -> list[dict[str, Any]]:
+        return await self._request("GET", f"/v1/users/{username}/instances")
+
     async def instance_id(self, name: str) -> int:
         if name not in self._instances:
             self._instances.update({i["name"]: i["id"] for i in await self.instances()})

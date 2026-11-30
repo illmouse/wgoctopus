@@ -2,7 +2,7 @@
 {% from "_components.html" import page_header %}
 {% block title %}{{ t("dashboard.page_title") }}{% endblock %}
 {% block body %}
-{% call page_header(t("dashboard.header"), t("dashboard.subtitle")) %}<a class="btn" href="/ui/nodes">{{ t("dashboard.view_nodes") }}</a><a class="btn btn-primary" href="/ui/instances">{{ t("dashboard.manage_instances") }}</a>{% endcall %}
+{% call page_header(t("dashboard.header"), t("dashboard.subtitle")) %}{% if info.role != 'user' %}<a class="btn" href="/ui/nodes">{{ t("dashboard.view_nodes") }}</a>{% endif %}<a class="btn btn-primary" href="/ui/instances">{{ t("dashboard.manage_instances") }}</a>{% endcall %}
 <div id="status" hx-get="/ui/fragments/status" hx-trigger="every 10s" hx-swap="innerHTML">
 {% include "_status.html" %}
 </div>

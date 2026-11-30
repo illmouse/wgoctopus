@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import time
 
 import pytest
@@ -48,7 +49,7 @@ def test_provision_flow_and_views(api_client):
     assert r.status_code == 202
     job = wait_state(client, r.json()["job_id"], {"succeeded", "failed"})
     assert job["state"] == "succeeded", job
-    assert job["options"] == {"health_interval": 0, "image": "agent:t"}
+    assert job["options"] == {"health_interval": 0, "image": "agent:t", "delivery_mode": "pull"}
     assert [s["state"] for s in job["steps"]][-1] == "ok"
     assert "tok-0123456789abcdef" not in str(job)
     assert client.get("/v1/provision/jobs").json()[0]["id"] == job["id"]
@@ -147,3 +148,29 @@ def test_validate_options():
     for bad in ([], {"image": 1}, {"health_attempts": True}, {"zzz": 1}):
         with pytest.raises(ProvisionError):
             validate_options(bad)
+
+
+def test_agent_image_upload_validation_and_management(api_client):
+    client, *_ = api_client
+    body = {
+        "version": "1.2.3",
+        "image_ref": "ghcr.io/example/agent:1.2.3",
+        "expected_image_id": "sha256:" + "a" * 64,
+    }
+    invalid = client.post(
+        "/v1/agent-images", data=body,
+        files={"archive": ("../../bad.tar.gz", b"not gzip", "application/gzip")},
+    )
+    assert invalid.status_code == 422
+    created = client.post(
+        "/v1/agent-images", data=body,
+        files={"archive": ("../../ignored-name.tar.gz", gzip.compress(b"image-tar"), "application/gzip")},
+    )
+    assert created.status_code == 201, created.text
+    row = created.json()
+    assert row["version"] == "1.2.3" and row["active"] and row["sha256"]
+    assert client.get("/v1/agent-images").json()[0]["id"] == row["id"]
+    assert client.post(f"/v1/agent-images/{row['id']}/activate").status_code == 200
+    assert client.delete(f"/v1/agent-images/{row['id']}").status_code == 204
+    client.headers.pop("Authorization")
+    assert client.get("/v1/agent-images").status_code == 401

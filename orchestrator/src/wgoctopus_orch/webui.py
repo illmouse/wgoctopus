@@ -15,13 +15,35 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from qrcode.image.svg import SvgPathImage
-from sqlalchemy import or_, select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from . import awgcps, awgparams, service, service_users, webauth
+from . import agent_images, awgcps, awgparams, service, service_users, webauth
+from .device_stats import format_bytes, handshake_age
 from .i18n import pick_language, set_language, t
-from .models import Event, HopLink, Instance, Node, Peer, Placement, Probe, UserRequest, WebAccount
-from .provision import ProvisionError
+from .i18n.en.fleet import (
+    EVENT_DESCRIPTION_KEYS,
+    NODE_CONFIG_HELP_KEYS,
+    NODE_CONFIG_LABEL_KEYS,
+    NODE_CONFIG_REASON_KEYS,
+    NODE_CONNECTION_HELP_KEYS,
+    NODE_CONNECTION_LABEL_KEYS,
+)
+from .models import (
+    AgentImage,
+    Event,
+    FailoverProposal,
+    HopLink,
+    Instance,
+    Node,
+    Peer,
+    Placement,
+    Probe,
+    UserInstanceAccess,
+    UserRequest,
+    WebAccount,
+)
+from .provision import ProvisionError, validate_options
 
 HERE = Path(__file__).parent
 SECURITY_HEADERS = {
@@ -41,19 +63,25 @@ def failover_error(error):
     return known[error]() if error in known else error
 
 
-def nav_items(operator):
+def nav_items(role):
+    if role == "user":
+        return [("/ui/", t("py.nav_dashboard")), ("/ui/instances", t("py.nav_instances")),
+                ("/ui/devices", t("py.nav_devices"))]
     items = [("/ui/", t("py.nav_dashboard")), ("/ui/nodes", t("py.nav_nodes")), ("/ui/instances", t("py.nav_instances")),
              ("/ui/failover", t("py.nav_failover")), ("/ui/requests", t("py.nav_requests")),
              ("/ui/bootstrap", t("py.nav_bootstrap"))]
-    if operator:
-        items += [("/ui/users", t("py.nav_users")), ("/ui/accounts", t("py.nav_accounts")), ("/ui/devices", t("py.nav_devices"))]
+    if webauth.has_role(role, "operator"):
+        items += [("/ui/users", t("py.nav_users")), ("/ui/devices", t("py.nav_devices"))]
+    if role == "admin":
+        items.append(("/ui/agent-images", t("agent_images.title")))
     return items
 
 
 LIST_PAGE = 50
 FAILOVER_STATES = ("pending", "executed", "rejected", "expired", "cancelled", "failed")
 REQUEST_STATES = ("pending", "approved", "declined")
-STATE_CLASS = {"IN_SYNC": "ok", "SYNCING": "warn", "DISABLED": "muted", "UNKNOWN": "muted",
+STATE_CLASS = {"IN_SYNC": "ok", "SYNCING": "warn", "BLOCKED_PINNED": "warn",
+               "DISABLED": "muted", "UNKNOWN": "muted",
                "succeeded": "ok", "running": "warn", "queued": "warn", "failed": "bad", "cancelled": "muted",
                "ok": "ok", "pending": "muted", "skipped": "muted",
                "executed": "ok", "rejected": "muted", "expired": "muted", "approved": "ok", "declined": "muted"}
@@ -67,13 +95,163 @@ def fmt_ts(value):
 def build_env():
     env = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
     env.filters["ts"] = fmt_ts
+    env.filters["age"] = handshake_age
+    env.filters["bytes"] = format_bytes
     env.globals["t"] = t
     return env
 
 
+def node_status_labels(node):
+    observed = node.get("observed") or {}
+    reconciler = node.get("reconciler") or {}
+    connection = node.get("connection") or "unknown"
+    connection = connection if connection in NODE_CONNECTION_LABEL_KEYS else "unknown"
+    state = reconciler.get("state") or observed.get("state") or "UNKNOWN"
+    if state not in NODE_CONFIG_LABEL_KEYS:
+        state = "UNKNOWN"
+    reason = None
+    outcome = reconciler.get("last_outcome")
+    if isinstance(outcome, dict) and outcome.get("reasons"):
+        reason = "; ".join(outcome["reasons"])
+    reason = reason or observed.get("last_error")
+    if not reason and state in NODE_CONFIG_REASON_KEYS:
+        reason = t(NODE_CONFIG_REASON_KEYS[state])
+    reason = reason or t("node.config.reason.unknown")
+    config_key = NODE_CONFIG_LABEL_KEYS[state]
+    return {
+        "connection": t(NODE_CONNECTION_LABEL_KEYS[connection]),
+        "connection_help": t(NODE_CONNECTION_HELP_KEYS[connection]),
+        "connection_key": connection,
+        "config": t(config_key, reason=reason) if config_key == "node.config.blocked" else t(config_key),
+        "config_help": t(
+            NODE_CONFIG_HELP_KEYS[state], reason=reason
+        ) if config_key == "node.config.blocked" else t(NODE_CONFIG_HELP_KEYS[state]),
+        "config_key": config_key,
+        "config_reason": reason,
+    }
+
+
+def _id_name(session, model, ident, *, href=None):
+    try:
+        ident = int(ident)
+    except (TypeError, ValueError):
+        return None
+    item = session.get(model, ident)
+    if item is None:
+        return None
+    if model is Peer:
+        return {"name": item.name, "url": f"/ui/instances/{item.instance_id}"}
+    if model is Node:
+        return {"name": item.name, "url": f"/ui/nodes/{item.id}"}
+    if model is Instance:
+        return {"name": item.name, "url": f"/ui/instances/{item.id}"}
+    return {"name": str(item.id), "url": href}
+
+
+def event_view(session, event):
+    data = event.data or {}
+    kind = event.kind
+    subject = str(event.subject or "")
+    resolved = None
+    url = None
+
+    if kind.startswith("failover."):
+        proposal_id = data.get("proposal_id", subject)
+        try:
+            proposal = session.get(FailoverProposal, int(proposal_id))
+        except (TypeError, ValueError):
+            proposal = None
+        if proposal:
+            instance = session.get(Instance, proposal.instance_id)
+            old_node = session.get(Node, proposal.from_node_id)
+            new_node = session.get(Node, proposal.to_node_id)
+            resolved = instance.name if instance else subject
+            if kind == "failover.executed":
+                data = {**data, "from_node_name": old_node.name if old_node else "—",
+                        "to_node_name": new_node.name if new_node else "—"}
+            url = "/ui/failover"
+        elif data.get("instance_id"):
+            found = _id_name(session, Instance, data["instance_id"])
+            if found:
+                resolved, url = found["name"], found["url"]
+    elif kind.startswith("request.") or kind in {"web.request_approve", "web.request_decline"}:
+        request_id = data.get("request_id", subject)
+        try:
+            request = session.get(UserRequest, int(request_id))
+        except (TypeError, ValueError):
+            request = None
+        resolved = request.username or str(request.tg_id) if request else subject
+        url = "/ui/requests"
+    elif kind in {"placement.created", "hop_link.created", "hop_link.deleted"}:
+        try:
+            left, right = (int(value) for value in subject.split(":", 1))
+        except (TypeError, ValueError):
+            left = right = None
+        if left is not None:
+            if kind.startswith("hop_link."):
+                first = _id_name(session, Node, left)
+                second = _id_name(session, Instance, right)
+                resolved = f"{second['name']} via {first['name']}" if first and second else subject
+                url = second["url"] if second else None
+            else:
+                first = _id_name(session, Instance, left)
+                second = _id_name(session, Node, right)
+                resolved = f"{first['name']} on {second['name']}" if first and second else subject
+                url = first["url"] if first else None
+    elif kind.startswith("probe."):
+        try:
+            probe = session.get(Probe, int(subject))
+        except (TypeError, ValueError):
+            probe = None
+        if probe:
+            instance = session.get(Instance, probe.instance_id)
+            hop = session.get(Node, probe.hop_id)
+            resolved = f"{instance.name} via {hop.name}" if instance and hop else subject
+            url = f"/ui/instances/{probe.instance_id}"
+
+    # Audit events often carry the affected object separately from the actor subject.
+    for key, model in (("peer_id", Peer), ("node_id", Node), ("instance_id", Instance)):
+        if data.get(key) is not None and not kind.startswith(("failover.", "probe.")):
+            found = _id_name(session, model, data[key])
+            if found:
+                resolved, url = found["name"], found["url"]
+                break
+    if resolved is None and kind.startswith(("node.", "push.", "reconcile.", "agent.")):
+        found = _id_name(session, Node, subject)
+        if found:
+            resolved, url = found["name"], found["url"]
+    if resolved is None and kind.startswith(("instance.", "peer.", "device.")):
+        model = Instance if kind.startswith("instance.") else Peer
+        found = _id_name(session, model, subject)
+        if found:
+            resolved, url = found["name"], found["url"]
+    if resolved is None and kind in {"node.created", "instance.created"}:
+        resolved = data.get("name")
+    if resolved is None:
+        resolved = subject if subject and subject != "-" else t("dashboard.subject_system")
+
+    values = {
+        "subject": resolved,
+        "reason": data.get("error_kind", data.get("reason", "unknown")),
+        "state": "enabled" if data.get("enabled") else "disabled",
+        "mode": data.get("mode", "unknown"),
+        "revision": data.get("revision", "?"),
+        "username": data.get("username", "—"),
+        "instance": resolved,
+        "from_node": data.get("from_node_name", data.get("from", "—")),
+        "to_node": data.get("to_node_name", data.get("to", "—")),
+        "version": data.get("version", "unknown"),
+    }
+    key = EVENT_DESCRIPTION_KEYS.get(kind)
+    description = t(key, **values) if key else t("events.unknown", kind=kind)
+    return {"ts": event.ts, "kind": kind, "description": description,
+            "subject": resolved, "subject_url": url}
+
+
 def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instances, instance_view, peers_page, ops,
           failovers, failover_info, requests, bootstrap_info, save_failover_settings=None, crypto=None, kick=None,
-          revoke_account=None):
+          revoke_account=None, refresh_peer_stats=None, peer_stats=None, node_revisions=None,
+          node_revision_diff=None, restore_node_revision=None, unpin_node=None):
     """Register UI routes.
 
     `lookup(cookie)` returns a session info or None; `status(session)` is the fleet summary;
@@ -93,7 +271,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         return await call_next(request)
 
     def render(template, request, info=None, status_code=200, **ctx):
-        nav = nav_items(bool(info and webauth.has_role(info.role, "operator")))
+        nav = nav_items(info.role if info else "")
         body = env.get_template(template).render(info=info, nav=nav, path=request.url.path, state_class=STATE_CLASS, **ctx)
         return HTMLResponse(body, status_code=status_code, headers=SECURITY_HEADERS)
 
@@ -104,8 +282,18 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
     def users_page(request: Request):
         info, denied = check(request, "operator")
         if denied: return denied
-        with sessions() as s: users = service_users.list_users(s)
-        return render("users.html", request, info, users=users, editable=info.role == "admin")
+        with sessions() as s:
+            users = service_users.list_users(s)
+            for user in users:
+                user.instance_access = service_users.list_instance_access(s, user.username)
+            available_instances = instances(s)
+            counts = dict(s.execute(
+                select(Peer.user_id, func.count(Peer.id)).group_by(Peer.user_id)
+            ).all())
+            for user in users:
+                user.device_count = counts.get(user.id, 0)
+        return render("users.html", request, info, users=users, available_instances=available_instances,
+                      editable=info.role == "admin")
 
     @app.post("/ui/users/create", include_in_schema=False)
     async def users_create(request: Request):
@@ -116,21 +304,38 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         try:
             with sessions.begin() as s:
                 role = form.get("role", "user")
-                if role not in {"admin", "user"}:
+                if role not in {"admin", "operator", "viewer", "user"}:
                     raise service_users.UserError("invalid", "invalid role")
-                if service_users.get_user(s, form.get("username", "")):
-                    raise service_users.UserError("conflict", "user already exists")
+                username = service_users.normalize_username(form.get("username", ""))
                 tg_id = int(form["tg_id"]) if form.get("tg_id") else None
-                if role == "admin" and not tg_id:
-                    raise service_users.UserError("invalid", "admin requires Telegram id")
-                user = service_users.ensure_user(s, form.get("username", ""), role="user",
-                                                 tg_id=tg_id, config_limit=int(form.get("config_limit", "3")))
-                if tg_id is not None:
-                    user.tg_id = tg_id
-                if role == "admin" and user.role != "admin":
-                    service_users.set_role(s, user.username, "admin")
+                web_enabled = form.get("web_enabled") == "on"
+                if role == "admin" and tg_id is None and not web_enabled:
+                    raise service_users.UserError("invalid", "admin requires a linked identity")
+                user = service_users.ensure_user(
+                    s, username, role="user", tg_id=tg_id,
+                    config_limit=int(form.get("config_limit", "3")),
+                )
+                user.language = form.get("language") or None
+                service_users.link_telegram_username(s, user, form.get("tg_username"))
+                status = form.get("status", "enabled")
+                if status not in {"enabled", "disabled"}:
+                    raise service_users.UserError("invalid", "invalid status")
+                user.status = status
+                if status == "disabled":
+                    service._event(s, "user.disabled", user.username)
+                if web_enabled:
+                    password = form.get("password", "")
+                    if password:
+                        webauth.create_account(s, username, password, role)
+                    elif user.source == "oidc":
+                        user.web_enabled = True
+                        webauth._event(s, "web_account.updated", user.username, {"source": "oidc"})
+                    else:
+                        raise webauth.WebAuthError("weak_password")
+                if role != user.role:
+                    service_users.set_role(s, username, role)
             return RedirectResponse("/ui/users", status_code=303, headers=SECURITY_HEADERS)
-        except (ValueError, service_users.UserError, IntegrityError):
+        except (ValueError, service_users.UserError, webauth.WebAuthError, IntegrityError):
             return message(request, info, 400, t("py.invalid_user_details"))
 
     @app.post("/ui/users/{username}/update", include_in_schema=False)
@@ -141,35 +346,59 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         if not webauth.check_csrf(info, request.headers.get("x-csrf-token") or form.get("_csrf")): return Response(status_code=403, headers=SECURITY_HEADERS)
         try:
             kick_ids = []
+            revoke_web = False
             with sessions.begin() as s:
                 user = service_users.get_user(s, username)
                 if not user: return message(request, info, 404, t("py.user_not_found"))
                 if form.get("tg_id", ""):
                     user.tg_id = int(form["tg_id"])
+                service_users.link_telegram_username(s, user, form.get("tg_username"))
+                user.language = form.get("language") or None
                 new_username = service_users.normalize_username(form.get("username", user.username))
                 if new_username != user.username:
                     old_username = user.username
-                    if user.tg_id is not None:
-                        service_users.resolve_user(s, user.tg_id, new_username)
-                    else:
-                        if service_users.get_user(s, new_username):
-                            raise service_users.UserError("conflict", "username already exists")
-                        user.username = new_username
-                        s.query(Peer).filter(Peer.owner == old_username).update({Peer.owner: new_username})
-                        s.query(UserRequest).filter(UserRequest.username == old_username).update({UserRequest.username: new_username})
-                        service._event(s, "user.renamed", old_username, {"username": new_username})
+                    if service_users.get_user(s, new_username):
+                        raise service_users.UserError("conflict", "username already exists")
+                    user.username = new_username
+                    s.query(Peer).filter(Peer.user_id == user.id).update({Peer.owner: new_username})
+                    s.query(UserRequest).filter(UserRequest.username == old_username).update({UserRequest.username: new_username})
+                    service._event(s, "user.renamed", old_username, {"username": new_username})
                 role = form.get("role", user.role)
-                if role != user.role: service_users.set_role(s, user.username, role)
-                service_users.set_limit(s, user.username, int(form.get("config_limit", str(user.config_limit))))
                 status = form.get("status", user.status)
+                web_enabled = form.get("web_enabled") == "on"
+                if user.id == info.account_id and (
+                    role != "admin" or status != "enabled" or not web_enabled
+                ):
+                    return message(request, info, 400, t("py.you_cannot_disable_or_demote"))
+                if role != user.role:
+                    if user.web_enabled:
+                        webauth.set_role(s, user, role)
+                    service_users.set_role(s, user.username, role)
+                password = form.get("password", "")
+                if password:
+                    webauth.set_password(s, user, password)
+                    revoke_web = True
+                if web_enabled != user.web_enabled:
+                    if web_enabled and user.source == "local" and not user.password_hash and not password:
+                        raise webauth.WebAuthError("weak_password")
+                    if user.source == "oidc":
+                        user.web_enabled = web_enabled
+                        webauth._event(s, "web_account.updated", user.username, {"source": "oidc"})
+                    else:
+                        webauth.set_enabled(s, user, web_enabled)
+                    revoke_web = revoke_web or not web_enabled
+                service_users.set_limit(s, user.username, int(form.get("config_limit", str(user.config_limit))))
                 if status != user.status:
-                    kick_ids = s.scalars(select(Peer.instance_id).where(Peer.owner == user.username)).all()
+                    kick_ids = s.scalars(select(Peer.instance_id).where(Peer.user_id == user.id)).all()
                     if status == "disabled": service_users.disable_user(s, user.username, info.username, crypto=crypto)
                     elif status == "enabled": service_users.enable_user(s, user.username, crypto=crypto)
                     else: raise service_users.UserError("invalid", "invalid status")
+                    revoke_web = revoke_web or status == "disabled"
+                account_id = user.id
+            if revoke_account and revoke_web: revoke_account(account_id)
             if kick and kick_ids: kick(list(set(kick_ids)))
             return RedirectResponse("/ui/users", status_code=303, headers=SECURITY_HEADERS)
-        except (ValueError, service_users.UserError, IntegrityError):
+        except (ValueError, service_users.UserError, webauth.WebAuthError, IntegrityError):
             return message(request, info, 400, t("py.invalid_user_details"))
 
     @app.post("/ui/users/{username}/delete", include_in_schema=False)
@@ -182,19 +411,77 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             with sessions.begin() as s:
                 user = service_users.get_user(s, username)
                 if not user: raise service_users.UserError("not_found", "user not found")
-                kick_ids = s.scalars(select(Peer.instance_id).where(Peer.owner == user.username)).all()
+                if user.id == info.account_id:
+                    return message(request, info, 400, t("py.you_cannot_delete_your_own"))
+                kick_ids = s.scalars(select(Peer.instance_id).where(Peer.user_id == user.id)).all()
+                account_id, had_web_access = user.id, user.web_enabled
                 service_users.delete_user(s, username, crypto=crypto)
+            if revoke_account and had_web_access: revoke_account(account_id)
             if kick and kick_ids: kick(list(set(kick_ids)))
             return RedirectResponse("/ui/users", status_code=303, headers=SECURITY_HEADERS)
         except service_users.UserError:
             return message(request, info, 400, t("py.user_cannot_be_deleted"))
 
+    @app.post("/ui/instance-access/{username}/{instance_id}/{action}", include_in_schema=False)
+    async def instance_access_change(username: str, instance_id: int, action: str, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied: return denied
+        form = {k: v[0] for k, v in parse_qs((await request.body()).decode()).items()}
+        if not webauth.check_csrf(info, request.headers.get("x-csrf-token") or form.get("_csrf")):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            with sessions.begin() as s:
+                if action == "delete":
+                    service_users.revoke_instance_access(s, username, instance_id)
+                elif action in {"grant", "update"}:
+                    raw_limit = form.get("device_limit", "").strip()
+                    limit = int(raw_limit) if raw_limit else None
+                    service_users.grant_instance_access(s, username, instance_id, limit)
+                else:
+                    return message(request, info, 404, t("py.invalid_instance_access"))
+            if form.get("return_to") == "instance":
+                return RedirectResponse(f"/ui/instances/{instance_id}", status_code=303, headers=SECURITY_HEADERS)
+            return RedirectResponse("/ui/users", status_code=303, headers=SECURITY_HEADERS)
+        except (ValueError, service_users.UserError, IntegrityError):
+            return message(request, info, 400, t("py.invalid_instance_access"))
+
+    @app.post("/ui/instances/{instance_id}/access-grant", include_in_schema=False)
+    async def instance_access_grant(instance_id: int, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied: return denied
+        form = {k: v[0] for k, v in parse_qs((await request.body()).decode()).items()}
+        if not webauth.check_csrf(info, request.headers.get("x-csrf-token") or form.get("_csrf")):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            raw_limit = form.get("device_limit", "").strip()
+            limit = int(raw_limit) if raw_limit else None
+            with sessions.begin() as s:
+                service_users.grant_instance_access(s, form.get("username", ""), instance_id, limit)
+            return RedirectResponse(f"/ui/instances/{instance_id}", status_code=303, headers=SECURITY_HEADERS)
+        except (ValueError, service_users.UserError, IntegrityError):
+            return message(request, info, 400, t("py.invalid_instance_access"))
+
+    @app.post("/ui/users/{username}/access-grant", include_in_schema=False)
+    async def user_access_grant(username: str, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied: return denied
+        form = {k: v[0] for k, v in parse_qs((await request.body()).decode()).items()}
+        if not webauth.check_csrf(info, request.headers.get("x-csrf-token") or form.get("_csrf")):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            raw_limit = form.get("device_limit", "").strip()
+            limit = int(raw_limit) if raw_limit else None
+            with sessions.begin() as s:
+                service_users.grant_instance_access(s, username, int(form.get("instance_id", "")), limit)
+            return RedirectResponse("/ui/users", status_code=303, headers=SECURITY_HEADERS)
+        except (ValueError, service_users.UserError, IntegrityError):
+            return message(request, info, 400, t("py.invalid_instance_access"))
+
     @app.get("/ui/accounts", include_in_schema=False)
     def accounts_page(request: Request):
-        info, denied = check(request, "operator")
+        _info, denied = check(request, "operator")
         if denied: return denied
-        with sessions() as s: accounts = webauth.list_accounts(s)
-        return render("accounts.html", request, info, accounts=accounts, editable=info.role == "admin")
+        return RedirectResponse("/ui/users", status_code=303, headers=SECURITY_HEADERS)
 
     @app.post("/ui/accounts/{account_id}/update", include_in_schema=False)
     async def account_update(account_id: int, request: Request):
@@ -212,7 +499,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 webauth.set_enabled(s, account, form.get("enabled") == "on")
             if revoke_account and form.get("enabled") != "on":
                 revoke_account(account_id)
-            return RedirectResponse("/ui/accounts", status_code=303, headers=SECURITY_HEADERS)
+            return RedirectResponse("/ui/users", status_code=303, headers=SECURITY_HEADERS)
         except webauth.WebAuthError:
             return message(request, info, 400, t("py.account_change_denied"))
     @app.post("/ui/accounts/create", include_in_schema=False)
@@ -225,7 +512,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             with sessions.begin() as s:
                 webauth.create_account(s, form.get("username", ""), form.get("password", ""),
                                        form.get("role", "viewer"))
-            return RedirectResponse("/ui/accounts", status_code=303, headers=SECURITY_HEADERS)
+            return RedirectResponse("/ui/users", status_code=303, headers=SECURITY_HEADERS)
         except webauth.WebAuthError:
             return message(request, info, 400, t("py.invalid_account_details"))
     @app.post("/ui/accounts/{account_id}/password", include_in_schema=False)
@@ -240,7 +527,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 if not account: return message(request, info, 404, t("py.account_not_found"))
                 webauth.set_password(s, account, form.get("password", ""))
             if revoke_account: revoke_account(account_id)
-            return RedirectResponse("/ui/accounts", status_code=303, headers=SECURITY_HEADERS)
+            return RedirectResponse("/ui/users", status_code=303, headers=SECURITY_HEADERS)
         except webauth.WebAuthError:
             return message(request, info, 400, t("py.password_reset_denied"))
 
@@ -257,21 +544,43 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 if not account: return message(request, info, 404, t("py.account_not_found"))
                 webauth.delete_account(s, account)
             if revoke_account: revoke_account(account_id)
-            return RedirectResponse("/ui/accounts", status_code=303, headers=SECURITY_HEADERS)
+            return RedirectResponse("/ui/users", status_code=303, headers=SECURITY_HEADERS)
         except webauth.WebAuthError:
             return message(request, info, 400, t("py.account_deletion_denied"))
 
     @app.get("/ui/devices", include_in_schema=False)
     def devices_page(request: Request):
-        info, denied = check(request, "operator")
+        info, denied = check(request, "user")
         if denied: return denied
+        if info.role == "viewer":
+            return message(request, info, 403, t("py.role_cannot_open_page", role=info.role))
         with sessions() as s:
-            devices = s.execute(select(Peer, Instance.name).join(Instance, Peer.instance_id == Instance.id)
-                                 .where(or_(Peer.owner.is_(None), Peer.owner != service.PROBE_OWNER))
-                                 .order_by(Peer.id).limit(500)).all()
-            users = service_users.list_users(s)
-            available_instances = instances(s)
-        return render("devices.html", request, info, devices=devices, users=users, instances=available_instances)
+            query = select(Peer, Instance.name).join(Instance, Peer.instance_id == Instance.id).where(
+                Peer.user_id != select(WebAccount.id).where(WebAccount.username == "system").scalar_subquery()
+            )
+            if info.role == "user":
+                user = service_users.get_user(s, info.username)
+                instance_ids = [i.id for i, _ in service_users.accessible_instances(s, info.username)]
+                query = query.where(Peer.user_id == user.id, Peer.instance_id.in_(instance_ids))
+                users = [user]
+                available_instances = [item for item in instances(s) if item["id"] in instance_ids]
+                for item in available_instances:
+                    item["peer_count"] = s.scalar(select(func.count(Peer.id)).where(
+                        Peer.user_id == user.id, Peer.instance_id == item["id"]
+                    ))
+            else:
+                users = service_users.list_users(s)
+                available_instances = instances(s)
+            devices = s.execute(query.order_by(Peer.id).limit(500)).all()
+            if refresh_peer_stats:
+                refresh_peer_stats(s, [peer for peer, _name in devices])
+            stats_by_peer = {
+                peer.id: peer_stats(s, peer.id) if peer_stats else {}
+                for peer, _name in devices
+            }
+        return render("devices.html", request, info, devices=devices, users=users,
+                      instances=available_instances, stats_by_peer=stats_by_peer,
+                      can_operate=webauth.has_role(info.role, "operator"))
 
     @app.post("/ui/devices/{peer_id}/owner", include_in_schema=False)
     async def device_owner(peer_id: int, request: Request):
@@ -288,7 +597,10 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 user = service_users.get_user(s, owner) if owner else None
                 if owner and not user: raise service_users.UserError("not_found", "owner not found")
                 old_owner = peer.owner
-                peer.owner = user.username if user else None
+                if user is None:
+                    user = s.scalar(select(WebAccount).where(WebAccount.role == "admin").order_by(WebAccount.id))
+                peer.owner = user.username
+                peer.user_id = user.id
                 s.add(Event(kind="device.owner_changed", subject=str(peer.id),
                             data={"from": old_owner, "to": peer.owner, "actor": info.username}))
                 instance_id = peer.instance_id
@@ -348,28 +660,61 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         return render("login.html", request, oidc=app.state.oidc is not None)
 
     # dashboard
-    def dashboard_data():
+    def dashboard_data(info):
         with sessions() as s:
-            events = [{"ts": e.ts, "kind": e.kind, "subject": e.subject} for e in s.scalars(select(Event).order_by(Event.id.desc()).limit(10))]
+            if info.role == "user":
+                user = service_users.get_user(s, info.username)
+                instance_ids = [instance.id for instance, _ in service_users.accessible_instances(s, info.username)]
+                summary = {
+                    "instances": len(instance_ids),
+                    "peers": s.scalar(select(func.count(Peer.id)).where(
+                        Peer.user_id == user.id, Peer.instance_id.in_(instance_ids)
+                    )),
+                    "nodes_unhealthy": 0,
+                    "nodes_by_state": {},
+                    "pending_requests": 0,
+                    "pending_proposals": 0,
+                }
+                return {"summary": summary, "events": []}
+            events = [event_view(s, e) for e in s.scalars(
+                select(Event).order_by(Event.id.desc()).limit(10)
+            )]
             summary = status(s)
             summary["pending_requests"] = len(s.scalars(select(UserRequest.id).where(UserRequest.status == "pending")).all())
             summary["pending_proposals"] = failovers(s, "pending", 100, 0)[1]
+            node_states = summary.get("nodes_by_state", {})
+            summary["node_state_labels"] = {
+                state: {
+                    "label": t(NODE_CONFIG_LABEL_KEYS[state], reason=t(
+                        NODE_CONFIG_REASON_KEYS.get(state, "node.config.reason.unknown")
+                    )) if NODE_CONFIG_LABEL_KEYS[state] == "node.config.blocked"
+                    else t(NODE_CONFIG_LABEL_KEYS[state]),
+                    "help": t(NODE_CONFIG_HELP_KEYS[state], reason=t(
+                        NODE_CONFIG_REASON_KEYS.get(state, "node.config.reason.unknown")
+                    )) if NODE_CONFIG_LABEL_KEYS[state] == "node.config.blocked"
+                    else t(NODE_CONFIG_HELP_KEYS[state]),
+                }
+                for state in node_states if state in NODE_CONFIG_LABEL_KEYS
+            }
             return {"summary": summary, "events": events}
 
     @app.get("/ui/", include_in_schema=False)
     def dashboard(request: Request):
-        info, denied = check(request)
-        return denied or render("dashboard.html", request, info, **dashboard_data())
+        info, denied = check(request, "user")
+        return denied or render("dashboard.html", request, info, **dashboard_data(info))
 
     @app.get("/ui/fragments/status", include_in_schema=False)
     def status_fragment(request: Request):
-        info, denied = check(request, page=False)
-        return denied or render("_status.html", request, info, **dashboard_data())
+        info, denied = check(request, "user", page=False)
+        return denied or render("_status.html", request, info, **dashboard_data(info))
 
     # nodes
     def nodes_data():
         with sessions() as s:
-            return {"nodes": nodes(s)}
+            items = nodes(s)
+            for item in items:
+                item["status_labels"] = node_status_labels(item)
+            return {"nodes": items}
 
     @app.get("/ui/nodes", include_in_schema=False)
     def nodes_page(request: Request):
@@ -423,16 +768,61 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         return denied or render("_nodes.html", request, info, **nodes_data())
 
     @app.get("/ui/nodes/{node_id}", include_in_schema=False)
-    def node_page(node_id: int, request: Request):
+    def node_page(node_id: int, request: Request, diff: int | None = None):
         info, denied = check(request)
         if denied:
             return denied
-        with sessions() as s:
+        with sessions.begin() as s:
             node = node_view(s, node_id)
+            revisions = node_revisions(s, node_id) if node and node_revisions else []
+            diff_changes = None
+            if diff is not None and node_revision_diff and revisions:
+                before = diff - 1
+                diff_changes = node_revision_diff(s, node_id, before, diff)
         if node is None:
             return message(request, info, 404, t("py.node_not_found"))
+        node["status_labels"] = node_status_labels(node)
         jobs = provision().list_jobs(node_id, 10)
-        return render("node.html", request, info, node=node, jobs=jobs, can_provision=webauth.has_role(info.role, "admin"))
+        with sessions() as s:
+            images = [agent_images.image_json(item) for item in s.scalars(
+                select(AgentImage).order_by(AgentImage.created_at.desc())
+            )]
+        return render(
+            "node.html", request, info, node=node, jobs=jobs, revisions=revisions,
+            diff_revision=diff, diff_changes=diff_changes,
+            agent_images=images, agent_delivery_default=provision().settings.agent_delivery_mode,
+            can_provision=webauth.has_role(info.role, "admin"),
+        )
+
+    @app.post("/ui/nodes/{node_id}/revisions/{revision}/restore", include_in_schema=False)
+    async def node_revision_restore(node_id: int, revision: int, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            with sessions.begin() as s:
+                restore_node_revision(s, node_id, revision, info.username)
+        except ValueError:
+            return message(request, info, 404, t("node.revision_missing"))
+        return RedirectResponse(f"/ui/nodes/{node_id}", status_code=303, headers=SECURITY_HEADERS)
+
+    @app.post("/ui/nodes/{node_id}/unpin", include_in_schema=False)
+    async def node_unpin(node_id: int, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            with sessions.begin() as s:
+                unpin_node(s, node_id, info.username)
+        except ValueError:
+            return message(request, info, 404, t("py.node_not_found"))
+        return RedirectResponse(f"/ui/nodes/{node_id}", status_code=303, headers=SECURITY_HEADERS)
 
     @app.post("/ui/nodes/{node_id}/delete", include_in_schema=False)
     async def node_delete(node_id: int, request: Request):
@@ -455,11 +845,28 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         info, denied = check(request, "admin", write=True, page=False)
         if denied:
             return denied
+        form = await form_data(request)
         with sessions() as s:
             node = node_view(s, node_id)
         if node is None:
             return Response(status_code=404, headers=SECURITY_HEADERS)
         options = {k: v for k, v in (node["provision"] or {}).items() if k != "auto"}
+        if form.get("delivery_mode"):
+            options["delivery_mode"] = form["delivery_mode"]
+        if form.get("agent_image_id"):
+            options["agent_image_id"] = form["agent_image_id"]
+        try:
+            options = validate_options(options)
+            with sessions.begin() as s:
+                options = agent_images.resolve_delivery_options(s, options, provision().settings)
+                row = s.get(Node, node_id)
+                row.provision_options = {
+                    **(row.provision_options or {}),
+                    **{key: value for key, value in options.items()
+                       if key in {"delivery_mode", "agent_image_id"}},
+                }
+        except (ProvisionError, ValueError) as exc:
+            return render("_error.html", request, info, text=str(exc))
         runner = provision()
         try:
             job_id = runner.create_job(node_id, options, confirm_protected=confirm)
@@ -468,6 +875,39 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         runner.run_in_background(job_id)
         with sessions.begin() as s:
             service._event(s, "web.provision_start", info.username, {"node_id": node_id, "job_id": job_id})
+        return Response(status_code=204, headers={**SECURITY_HEADERS, "HX-Redirect": f"/ui/jobs/{job_id}"})
+
+    @app.post("/ui/nodes/{node_id}/agent-update", include_in_schema=False)
+    async def agent_update(node_id: int, request: Request, confirm: bool = False):
+        info, denied = check(request, "admin", write=True, page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        try:
+            with sessions.begin() as s:
+                node = s.get(Node, node_id)
+                if node is None:
+                    return Response(status_code=404, headers=SECURITY_HEADERS)
+                options = {key: value for key, value in (node.provision_options or {}).items()
+                           if key != "auto"}
+                if form.get("agent_image_id"):
+                    options["agent_image_id"] = form["agent_image_id"]
+                    node.provision_options = {**(node.provision_options or {}),
+                                              "agent_image_id": form["agent_image_id"]}
+                if form.get("delivery_mode"):
+                    options["delivery_mode"] = form["delivery_mode"]
+                    node.provision_options = {**(node.provision_options or {}),
+                                              "delivery_mode": form["delivery_mode"]}
+                options.update(force_image=True, agent_update=True)
+                options = agent_images.resolve_delivery_options(s, options, provision().settings)
+                protected = node.protected
+            job_id = provision().create_job(node_id, options,
+                                            confirm_protected=confirm or not protected)
+        except ProvisionError as exc:
+            return render("_error.html", request, info, text=str(exc))
+        with sessions.begin() as s:
+            service._event(s, "agent.update_started", str(node_id), {"job_id": job_id})
+        provision().run_in_background(job_id)
         return Response(status_code=204, headers={**SECURITY_HEADERS, "HX-Redirect": f"/ui/jobs/{job_id}"})
 
     # provisioning jobs (logs are admin-only)
@@ -532,11 +972,23 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
 
     @app.get("/ui/instances", include_in_schema=False)
     def instances_page(request: Request):
-        info, denied = check(request)
+        info, denied = check(request, "user")
         if denied:
             return denied
         with sessions() as s:
-            return render("instances.html", request, info, instances=instances(s), node_names={n["id"]: n["name"] for n in nodes(s)},
+            available = instances(s)
+            if info.role == "user":
+                user = service_users.get_user(s, info.username)
+                instance_ids = [i.id for i, _ in service_users.accessible_instances(s, info.username)]
+                available = [i for i in available if i["id"] in instance_ids]
+                for item in available:
+                    item["peer_count"] = s.scalar(select(func.count(Peer.id)).where(
+                        Peer.user_id == user.id, Peer.instance_id == item["id"]
+                    ))
+                node_names = {}
+            else:
+                node_names = {n["id"]: n["name"] for n in nodes(s)}
+            return render("instances.html", request, info, instances=available, node_names=node_names,
                           can_create=webauth.has_role(info.role, "admin"), new_only=False)
     @app.get("/ui/instances/new", include_in_schema=False)
     def instance_new_page(request: Request):
@@ -794,20 +1246,39 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
 
     @app.get("/ui/instances/{instance_id}", include_in_schema=False)
     def instance_page(instance_id: int, request: Request, offset: int = 0):
-        info, denied = check(request)
+        info, denied = check(request, "user")
         if denied:
             return denied
         offset = max(offset, 0)
         with sessions() as s:
+            if info.role == "user":
+                user = service_users.get_user(s, info.username)
+                if not s.scalar(select(UserInstanceAccess.id).where(
+                    UserInstanceAccess.user_id == user.id,
+                    UserInstanceAccess.instance_id == instance_id,
+                )):
+                    return message(request, info, 404, t("py.instance_not_found"))
             instance = instance_view(s, instance_id)
             if instance is None:
                 return message(request, info, 404, t("py.instance_not_found"))
-            peers, total = peers_page(s, instance_id, PEER_PAGE, offset)
-            all_nodes = nodes(s)
-            node_names = {n["id"]: n["name"] for n in all_nodes}
+            peers, total = peers_page(
+                s, instance_id, PEER_PAGE, offset,
+                info.username if info.role == "user" else None,
+            )
+            if info.role == "user":
+                instance["peer_count"] = total
+                all_nodes, node_names = [], {}
+                access_users = []
+                access_candidates = []
+            else:
+                all_nodes = nodes(s)
+                node_names = {n["id"]: n["name"] for n in all_nodes}
+                access_users = service_users.list_instance_access_users(s, instance_id)
+                access_candidates = service_users.list_users(s)
         return render("instance.html", request, info, instance=instance, peers=peers, total=total, offset=offset, page_size=PEER_PAGE,
                       node_names=node_names, can_operate=webauth.has_role(info.role, "operator"),
                       can_create=webauth.has_role(info.role, "admin"), available_nodes=all_nodes,
+                      access_users=access_users, access_candidates=access_candidates,
                       obfuscation_json=json.dumps({k: v for k, v in instance["obfuscation"].items()
                                                    if k != "header_protection_key_set"}, indent=2))
 
@@ -856,9 +1327,97 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                                  "HX-Trigger": "peerAdded"})
         return response
 
+    def peer_permission(request, peer_id, *, write=False, page=False):
+        info, denied = check(request, "user", write=write, page=page)
+        if denied:
+            return info, denied
+        if info.role == "viewer":
+            return info, message(request, info, 403, t("py.role_cannot_open_page", role=info.role)) if page else Response(status_code=403, headers=SECURITY_HEADERS)
+        if info.role == "user":
+            with sessions() as s:
+                user = service_users.get_user(s, info.username)
+                peer = s.get(Peer, peer_id)
+                if not peer or peer.user_id != user.id:
+                    return info, Response(status_code=404, headers=SECURITY_HEADERS)
+        return info, None
+
+    @app.get("/ui/agent-images", include_in_schema=False)
+    def agent_images_page(request: Request):
+        info, denied = check(request, "admin")
+        if denied:
+            return denied
+        with sessions() as s:
+            images = [agent_images.image_json(item) for item in s.scalars(
+                select(AgentImage).order_by(AgentImage.created_at.desc())
+            )]
+        return render("agent_images.html", request, info, images=images)
+
+    @app.post("/ui/agent-images", include_in_schema=False)
+    async def agent_image_upload(request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await request.form()
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            with sessions.begin() as s:
+                await agent_images.save_upload(
+                    s, form["archive"], provision().settings,
+                    version=str(form.get("version", "")),
+                    image_ref=str(form.get("image_ref", "")),
+                    expected_image_id=str(form.get("expected_image_id", "")),
+                )
+        except (KeyError, ValueError) as exc:
+            return message(request, info, 422, str(exc))
+        return RedirectResponse("/ui/agent-images", status_code=303, headers=SECURITY_HEADERS)
+
+    @app.post("/ui/agent-images/{ident}/activate", include_in_schema=False)
+    async def agent_image_activate(ident: str, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        with sessions.begin() as s:
+            items = s.scalars(select(AgentImage)).all()
+            if not any(item.id == ident for item in items):
+                return message(request, info, 404, t("py.agent_image_not_found"))
+            for item in items:
+                item.active = item.id == ident
+        return RedirectResponse("/ui/agent-images", status_code=303, headers=SECURITY_HEADERS)
+
+    @app.post("/ui/agent-images/{ident}/delete", include_in_schema=False)
+    async def agent_image_delete(ident: str, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        with sessions.begin() as s:
+            item = s.get(AgentImage, ident)
+            if item is None:
+                return message(request, info, 404, t("py.agent_image_not_found"))
+            if agent_images.is_in_use(s, ident):
+                return message(request, info, 409, t("agent_images.in_use"))
+            path = agent_images.image_path(item, provision().settings)
+            was_active = item.active
+            s.delete(item)
+            s.flush()
+            if was_active:
+                next_item = s.scalar(select(AgentImage).order_by(AgentImage.created_at.desc()).limit(1))
+                if next_item:
+                    next_item.active = True
+            path.unlink(missing_ok=True)
+        return RedirectResponse("/ui/agent-images", status_code=303, headers=SECURITY_HEADERS)
+
     @app.post("/ui/peers/{peer_id}/enabled", include_in_schema=False)
     def peer_enabled(peer_id: int, value: bool, request: Request):
-        info, denied = check(request, "operator", write=True, page=False)
+        info, denied = peer_permission(request, peer_id, write=True)
+        if not denied and not webauth.has_role(info.role, "operator") and info.role != "user":
+            denied = Response(status_code=403, headers=SECURITY_HEADERS)
         if denied:
             return denied
         _, error = run(ops.set_enabled, peer_id, value)
@@ -868,7 +1427,9 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
 
     @app.post("/ui/peers/{peer_id}/delete", include_in_schema=False)
     def peer_delete(peer_id: int, request: Request):
-        info, denied = check(request, "operator", write=True, page=False)
+        info, denied = peer_permission(request, peer_id, write=True)
+        if not denied and not webauth.has_role(info.role, "operator") and info.role != "user":
+            denied = Response(status_code=403, headers=SECURITY_HEADERS)
         if denied:
             return denied
         _, error = run(ops.remove_peer, peer_id)
@@ -879,7 +1440,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
 
     @app.get("/ui/peers/{peer_id}/config", include_in_schema=False)
     def peer_config(peer_id: int, request: Request):
-        info, denied = check(request, "operator")
+        info, denied = peer_permission(request, peer_id, page=True)
         if denied:
             return denied
         text, error = run(ops.config, peer_id, actor=info.username)
@@ -889,7 +1450,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
 
     @app.get("/ui/peers/{peer_id}/qr", include_in_schema=False)
     def peer_qr(peer_id: int, request: Request):
-        info, denied = check(request, "operator", page=False)
+        info, denied = peer_permission(request, peer_id)
         if denied:
             return denied
         text, error = run(ops.config, peer_id, actor=info.username)

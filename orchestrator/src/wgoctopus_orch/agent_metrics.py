@@ -49,10 +49,11 @@ class PeerStat:
     handshake_ts: float
     rx: int
     tx: int
+    endpoint: str | None = None
 
 
 def extract_peer_stats(samples):
-    interfaces, grouped = {}, {}
+    interfaces, grouped, labels_by_peer = {}, {}, {}
     for sample in samples:
         interface = sample.labels.get("interface")
         key = sample.labels.get("public_key")
@@ -61,9 +62,16 @@ def extract_peer_stats(samples):
         if sample.name == "wg_interface_up":
             interfaces[interface] = {"up": bool(sample.value)}
         if key:
-            grouped.setdefault((interface, key), {})[sample.name] = sample.value
-    peers = {identity: PeerStat(values.get("wg_peer_last_handshake_timestamp_seconds", 0.0),
-                                int(values.get("wg_peer_rx_bytes_total", 0)),
-                                int(values.get("wg_peer_tx_bytes_total", 0)))
-             for identity, values in grouped.items()}
+            identity = (interface, key)
+            grouped.setdefault(identity, {})[sample.name] = sample.value
+            labels_by_peer[identity] = sample.labels
+    peers = {
+        identity: PeerStat(
+            values.get("wg_peer_last_handshake_timestamp_seconds", 0.0),
+            int(values.get("wg_peer_rx_bytes_total", 0)),
+            int(values.get("wg_peer_tx_bytes_total", 0)),
+            labels_by_peer[identity].get("endpoint"),
+        )
+        for identity, values in grouped.items()
+    }
     return interfaces, peers

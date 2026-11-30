@@ -8,13 +8,14 @@ import httpx
 from .agent_client import AgentClient, ErrorKind
 from .crypto import Crypto
 from .models import Event, Node, NodeObserved, now_utc
-from .renderer import render_node_state
+from .revision_history import current_state
 
 
 class PushStatus(StrEnum):
     OK = "ok"
     UP_TO_DATE = "up_to_date"
     SKIPPED_DISABLED = "skipped_disabled"
+    PINNED = "pinned"
     REVISION_AHEAD = "revision_ahead"
     BLOCKED_DANGEROUS = "blocked_dangerous"
     UNAUTHORIZED = "unauthorized"
@@ -37,7 +38,9 @@ async def push_node(session, node_id, *, transport, allow_dangerous=False, crypt
         raise ValueError(f"unknown node {node_id}")
     if not node.enabled:
         return PushOutcome(PushStatus.SKIPPED_DISABLED)
-    desired = render_node_state(session, node_id, crypto)
+    if node.pinned:
+        return PushOutcome(PushStatus.PINNED)
+    desired = current_state(session, node_id, crypto)
     desired_revision = desired["revision"]
     observed = session.get(NodeObserved, node_id)
     async with transport.open(node) as connection:

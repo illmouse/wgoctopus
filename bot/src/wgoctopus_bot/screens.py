@@ -81,6 +81,12 @@ def main_menu(lang: str, role: str) -> Screen:
     return Screen(t(lang, "menu"), rows)
 
 
+def instance_picker_screen(lang: str, instances: list[dict[str, Any]], name: str | None = None) -> Screen:
+    rows = [[_button(item["name"], f"cinst:{item['id']}:{name or ''}")] for item in instances]
+    rows.append([_button(t(lang, "back"), "menu"), _button(t(lang, "close"), "close")])
+    return Screen(t(lang, "choose_instance"), rows)
+
+
 REQUEST_ICONS = {"pending": "⏳", "approved": "✅", "declined": "❌"}
 
 

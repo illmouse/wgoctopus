@@ -13,7 +13,19 @@ from types import SimpleNamespace
 
 import asyncssh
 import httpx
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import (
+    Body,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -22,17 +34,23 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import bootstrap, service, webauth, webui
+from . import agent_images, bootstrap, service, webauth, webui
 from . import oidc as oidc_mod
 from . import service_users as users
 from .alerts import AlertDispatcher, NotifyError, TelegramNotifier
 from .config import Settings, database_url
 from .crypto import Crypto
 from .db import make_engine, make_session_factory, upgrade_to_head
-from .device_stats import device_stats
+from .device_stats import (
+    device_stats,  # noqa: F401 - compatibility import for existing callers
+    peer_snapshot_is_stale,
+    stored_peer_stats,
+)
 from .failover import FailoverError, build_failover
+from .health import HealthChecker
 from .metrics import render_metrics
 from .models import (
+    AgentImage,
     Event,
     FailoverProposal,
     FailoverSettings,
@@ -41,9 +59,12 @@ from .models import (
     Node,
     NodeObserved,
     NodeRevision,
+    NodeRevisionHistory,
     Peer,
     Placement,
     Probe,
+    User,
+    UserInstanceAccess,
     UserRequest,
     WebAccount,
 )
@@ -51,6 +72,13 @@ from .provision import ProvisionError, ProvisionRunner, validate_options
 from .pull_server import PullServer
 from .reconciler import build_reconciler
 from .renderer import active_placement, probe_iface_name
+from .revision_history import (
+    ensure_revision_snapshot,
+    load_state,
+    mask_state,
+    restore_revision,
+    state_diff,
+)
 
 log = logging.getLogger(__name__)
 
@@ -79,8 +107,12 @@ class UserEnsureIn(Strict):
     config_limit: int = Field(default=3, ge=-1)
 
 class UserPatchIn(Strict):
-    role: str | None = Field(default=None, pattern="^(admin|user)$")
+    role: str | None = Field(default=None, pattern="^(admin|operator|viewer|user)$")
     config_limit: int | None = Field(default=None, ge=-1)
+    tg_username: str | None = None
+
+class InstanceAccessIn(Strict):
+    device_limit: int | None = Field(default=None, ge=-1)
 
 class DisableIn(Strict):
     by: str
@@ -444,6 +476,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     @asynccontextmanager
     async def lifespan(app):
         owned_pull_server = None
+        health_task = None
         try:
             if migrate if migrate is not None else os.getenv("WGOCTOPUS_AUTO_MIGRATE", "true").lower() == "true":
                 try:
@@ -453,8 +486,16 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                     raise
             if alert_settings.web_enabled and alert_settings.web_admin_password:
                 with sessions.begin() as session:
-                    if session.scalar(select(WebAccount.id).limit(1)) is None:
+                    account = session.scalar(select(WebAccount).where(
+                        WebAccount.username == alert_settings.web_admin_username.lower()
+                    ))
+                    if account is None:
                         webauth.create_account(session, alert_settings.web_admin_username, alert_settings.web_admin_password, "admin")
+                    elif not account.web_enabled:
+                        account.web_enabled = True
+                        account.role = "admin"
+                        account.source = "local"
+                        account.password_hash = webauth.hash_password(alert_settings.web_admin_password)
             app.state.bootstrap_last_apply = None
             if alert_settings.bootstrap_file and alert_settings.bootstrap_apply:
                 try:
@@ -496,6 +537,11 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 app.state.alerts = None
             stop = asyncio.Event()
             task = asyncio.create_task(app.state.reconciler.run(stop)) if app.state.reconciler else None
+            transport_factory = getattr(app.state.reconciler, "transport_factory", None)
+            health_checker = (HealthChecker(sessions, transport_factory, alert_settings)
+                              if transport_factory else None)
+            app.state.health_checker = health_checker
+            health_task = asyncio.create_task(health_checker.run(stop)) if health_checker else None
             alert_task = asyncio.create_task(app.state.alerts.run(stop)) if app.state.alerts else None
             app.state.failover = failover
             if app.state.failover is None and app.state.reconciler:
@@ -545,6 +591,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             if 'task' in locals() and task:
                 app.state.reconciler._kick.set()
                 await task
+            if health_task:
+                await health_task
             if 'alert_task' in locals() and alert_task:
                 await alert_task
             if owned_pull_server:
@@ -611,7 +659,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
         def account_json(a):
             return {"username": a.username, "role": a.role, "source": a.source, "enabled": a.enabled,
-                    "created_at": a.created_at, "last_login_at": a.last_login_at}
+                    "web_enabled": a.web_enabled, "created_at": a.created_at, "last_login_at": a.last_login_at}
 
         @app.post("/auth/login")
         def web_login(body: dict, request: Request, response: Response, s: Session = Depends(db)):
@@ -728,7 +776,9 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             if not account: raise HTTPException(404, detail={"error": "not_found"})
             if info is not None and account.id == info.account_id:
                 raise HTTPException(403, detail={"error": "self_account"})
-            try: webauth.delete_account(s, account)
+            try:
+                webauth.delete_account(s, account)
+                app_web_sessions.revoke_account(account.id)
             except webauth.WebAuthError as exc: web_error(exc)
 
     else:
@@ -875,7 +925,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         return session.scalars(select(Placement.node_id).where(Placement.instance_id == instance_id)).all()
 
     def inst(i, session):
-        peers = session.scalar(select(__import__("sqlalchemy").func.count(Peer.id)).where(Peer.instance_id == i.id, or_(Peer.owner.is_(None), Peer.owner != service.PROBE_OWNER)))
+        system_id = select(User.id).where(User.username == "system").scalar_subquery()
+        peers = session.scalar(select(func.count(Peer.id)).where(Peer.instance_id == i.id, Peer.user_id != system_id))
         placements = session.scalars(select(Placement).where(Placement.instance_id == i.id)).all()
         return dict(id=i.id, name=i.name, listen_port=i.listen_port, address=i.address, public_key=i.public_key,
                     obfuscation={**{k:v for k,v in i.obfuscation.items() if k != "header_protection_key"},
@@ -895,9 +946,15 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                     ssh_private_key_set=bool(n.ssh_private_key_enc), ssh_password_set=bool(n.ssh_password_enc),
                     mgmt_mode=n.mgmt_mode,agent_port=n.agent_port,egress_interface=n.egress_interface,snat_ip=n.snat_ip,
                     protected=n.protected, provision=n.provision_options,
+                    agent_version=n.agent_version, agent_image_id=n.agent_image_id,
                     pull_public_key=n.pull_public_key, pull_connected=bool(app.state.pull_server and app.state.pull_server.is_connected(n.id)),
-                    enabled=n.enabled,kind=n.kind,wan_interface=n.wan_interface,hop_ip=n.hop_ip,backend_ip=n.backend_ip,
+                     enabled=n.enabled,kind=n.kind,wan_interface=n.wan_interface,hop_ip=n.hop_ip,backend_ip=n.backend_ip,
                     desired_revision=rev.desired_revision if rev else None,
+                    pinned=n.pinned,
+                     connection=("auth_failed" if obs and obs.last_error == "unauthorized" else
+                                 "online" if obs and obs.healthy is True else
+                                 "offline" if obs and obs.healthy is False else "unknown"),
+                     last_seen_at=obs.last_seen_at if obs else None,
                     observed=dict(last_seen_at=obs.last_seen_at,applied_revision=obs.applied_revision,healthy=obs.healthy,last_error=obs.last_error) if obs else None,
                     reconciler=dict(state=status.state.value,last_attempt_at=status.last_attempt_at,next_attempt_at=status.next_attempt_at,
                                     consecutive_failures=status.consecutive_failures,last_outcome=status.last_outcome.status.value if status.last_outcome else None) if status else None)
@@ -1215,6 +1272,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             n.ssh_password_enc = cipher.encrypt(body.ssh_password) if body.ssh_password else None
         options.pop("auto",None)
         try:
+            options = agent_images.resolve_delivery_options(s, options, alert_settings)
             job_id=app.state.provision.create_job(ident,options,confirm_protected=body.confirm_protected)
         except ProvisionError as exc:
             message=str(exc)
@@ -1222,6 +1280,58 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             raise HTTPException(409,{"error":code,"detail":message}) from None
         app.state.provision.run_in_background(job_id)
         return {"job_id":job_id}
+
+    @app.get("/v1/agent-images", dependencies=[Depends(auth)])
+    def list_agent_images(s: Session = Depends(db)):
+        return [agent_images.image_json(item) for item in s.scalars(
+            select(AgentImage).order_by(AgentImage.created_at.desc())
+        )]
+
+    @app.post("/v1/agent-images", dependencies=[Depends(auth)], status_code=201)
+    async def upload_agent_image(
+        archive: UploadFile = File(...), version: str = Form(...),
+        image_ref: str = Form(...), expected_image_id: str = Form(...),
+        s: Session = Depends(db),
+    ):
+        try:
+            with sessions.begin() as session:
+                item = await agent_images.save_upload(
+                    session, archive, alert_settings, version=version,
+                    image_ref=image_ref, expected_image_id=expected_image_id,
+                )
+                session.flush()
+                result = agent_images.image_json(item)
+        except ValueError as exc:
+            raise HTTPException(422, {"error": "validation_error", "detail": str(exc)}) from None
+        return result
+
+    @app.post("/v1/agent-images/{ident}/activate", dependencies=[Depends(auth)])
+    def activate_agent_image(ident: str, s: Session = Depends(db)):
+        items = s.scalars(select(AgentImage)).all()
+        selected = next((item for item in items if item.id == ident), None)
+        if selected is None:
+            raise HTTPException(404, "unknown agent image")
+        for item in items:
+            item.active = item.id == ident
+        return agent_images.image_json(selected)
+
+    @app.delete("/v1/agent-images/{ident}", dependencies=[Depends(auth)], status_code=204)
+    def delete_agent_image(ident: str, s: Session = Depends(db)):
+        item = s.get(AgentImage, ident)
+        if item is None:
+            raise HTTPException(404, "unknown agent image")
+        if agent_images.is_in_use(s, ident):
+            raise HTTPException(409, {"error": "conflict", "detail": "agent image is used by a running provision job"})
+        path = agent_images.image_path(item, alert_settings)
+        active = item.active
+        s.delete(item)
+        s.flush()
+        if active:
+            replacement = s.scalar(select(AgentImage).order_by(AgentImage.created_at.desc()).limit(1))
+            if replacement:
+                replacement.active = True
+        path.unlink(missing_ok=True)
+        return Response(status_code=204)
 
     @app.get("/v1/provision/jobs",dependencies=[Depends(auth)])
     def list_provision_jobs(node_id:int|None=None,limit:int=Query(default=50,ge=1,le=500)):
@@ -1249,6 +1359,88 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         n=s.get(Node,ident)
         if not n: raise HTTPException(404,"unknown node")
         return node(n,s)
+    @app.get("/v1/nodes/{ident}/revisions", dependencies=[Depends(auth)])
+    def list_node_revisions(ident: int, s: Session = Depends(db)):
+        if not s.get(Node, ident):
+            raise HTTPException(404, "unknown node")
+        ensure_revision_snapshot(s, ident, cipher, keep=alert_settings.revision_history_keep)
+        entries = s.scalars(
+            select(NodeRevisionHistory)
+            .where(NodeRevisionHistory.node_id == ident)
+            .order_by(NodeRevisionHistory.revision.desc())
+        ).all()
+        return [{
+            "revision": item.revision, "checksum": item.checksum,
+            "created_at": item.created_at, "actor": item.actor,
+            "reason": item.reason, "summary": item.summary,
+        } for item in entries]
+
+    @app.get("/v1/nodes/{ident}/revisions/diff", dependencies=[Depends(auth)])
+    def diff_node_revisions(
+        ident: int, before: int = Query(ge=0), after: int = Query(ge=0),
+        s: Session = Depends(db),
+    ):
+        if not s.get(Node, ident):
+            raise HTTPException(404, "unknown node")
+        ensure_revision_snapshot(s, ident, cipher, keep=alert_settings.revision_history_keep)
+        revisions = s.scalars(select(NodeRevisionHistory).where(
+            NodeRevisionHistory.node_id == ident,
+            NodeRevisionHistory.revision.in_((before, after)),
+        )).all()
+        by_revision = {item.revision: item for item in revisions}
+        if len(by_revision) != 2:
+            raise HTTPException(404, "unknown revision")
+        return {"before": before, "after": after, "changes": state_diff(
+            load_state(by_revision[before], cipher), load_state(by_revision[after], cipher)
+        )}
+
+    @app.get("/v1/nodes/{ident}/revisions/{revision}", dependencies=[Depends(auth)])
+    def get_node_revision(ident: int, revision: int, s: Session = Depends(db)):
+        if not s.get(Node, ident):
+            raise HTTPException(404, "unknown node")
+        ensure_revision_snapshot(s, ident, cipher, keep=alert_settings.revision_history_keep)
+        item = s.scalar(select(NodeRevisionHistory).where(
+            NodeRevisionHistory.node_id == ident,
+            NodeRevisionHistory.revision == revision,
+        ))
+        if item is None:
+            raise HTTPException(404, "unknown revision")
+        return {
+            "revision": item.revision, "checksum": item.checksum,
+            "created_at": item.created_at, "actor": item.actor,
+            "reason": item.reason, "summary": item.summary,
+            "state": mask_state(load_state(item, cipher)),
+        }
+
+    @app.post("/v1/nodes/{ident}/revisions/{revision}/restore", dependencies=[Depends(auth)])
+    def restore_node_revision(ident: int, revision: int, s: Session = Depends(db)):
+        try:
+            ensure_revision_snapshot(
+                s, ident, cipher, keep=alert_settings.revision_history_keep
+            )
+            item = restore_revision(
+                s, ident, revision, cipher, actor="api",
+                keep=alert_settings.revision_history_keep,
+            )
+        except ValueError as exc:
+            code = 404 if str(exc) in {"unknown node", "unknown revision"} else 422
+            raise HTTPException(code, str(exc)) from None
+        kick(s, [ident])
+        return {"revision": item.revision, "pinned": True}
+
+    @app.post("/v1/nodes/{ident}/unpin", dependencies=[Depends(auth)])
+    def unpin_node(ident: int, s: Session = Depends(db)):
+        n = s.get(Node, ident)
+        if n is None:
+            raise HTTPException(404, "unknown node")
+        if n.pinned:
+            n.pinned = False
+            service._event(s, "node.unpinned", str(ident), {"actor": "api"})
+            service.bump_revision(
+                s, ident, cipher, actor="api", reason="unpin"
+            )
+            kick(s, [ident])
+        return {"id": ident, "pinned": False}
 
     @app.patch("/v1/nodes/{ident}",dependencies=[Depends(auth)])
     def patch_node(ident:int,body:NodePatch,s:Session=Depends(db)):
@@ -1352,7 +1544,15 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if owner == service.PROBE_OWNER:
             raise HTTPException(422, "owner is reserved")
         try:
+            if owner:
+                user = s.scalar(select(User).where(User.username == users.normalize_username(owner)))
+                if user:
+                    user_call(users.check_instance_access, s, user, ident)
             p=service.add_peer(s,ident,name,owner=owner,crypto=cipher)
+        except users.UserError as exc:
+            raise HTTPException(
+                403, detail={"error": exc.code, "detail": str(exc)}
+            ) from None
         except ValueError as exc:
             if "no free peer IPs" in str(exc):
                 raise HTTPException(409, "instance subnet has no free peer address") from exc
@@ -1365,16 +1565,22 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @app.get("/v1/instances/{ident}/peers",dependencies=[Depends(auth)])
     def list_peers(ident:int,owner:str|None=None,enabled:bool|None=None,limit:int=Query(100,ge=1,le=1000),offset:int=Query(0,ge=0),s:Session=Depends(db)):
-        q=select(Peer).where(Peer.instance_id==ident, or_(Peer.owner.is_(None), Peer.owner != service.PROBE_OWNER))
-        if owner is not None:q=q.where(Peer.owner==owner)
+        system_id = select(User.id).where(User.username == "system").scalar_subquery()
+        q=select(Peer).where(Peer.instance_id==ident, Peer.user_id != system_id)
+        if owner is not None:
+            user = s.scalar(select(User).where(User.username == users.normalize_username(owner)))
+            q = q.where(Peer.user_id == user.id) if user else q.where(False)
         if enabled is not None:q=q.where(Peer.enabled==enabled)
-        return [peer(p) for p in s.scalars(q.offset(offset).limit(limit)).all()]
+        records = list(s.scalars(q.offset(offset).limit(limit)).all())
+        refresh_stats_for_peers(s, records)
+        return [{**peer(p), **stored_peer_stats(s, p.id)} for p in records]
 
     @app.get("/v1/peers/{ident}",dependencies=[Depends(auth)])
     def get_peer(ident:int,s:Session=Depends(db)):
         p=s.get(Peer,ident)
         if not p or p.owner == service.PROBE_OWNER: raise HTTPException(404,"unknown peer")
-        return peer(p)
+        refresh_stats_for_peers(s, [p])
+        return {**peer(p), **stored_peer_stats(s, p.id)}
 
     @app.patch("/v1/peers/{ident}",dependencies=[Depends(auth)])
     def patch_peer(ident:int,body:PeerPatch,s:Session=Depends(db)):
@@ -1496,25 +1702,93 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         return status_summary(s)
 
     def status_summary(s):
-        states={k:0 for k in ["IN_SYNC","SYNCING","UNREACHABLE","BLOCKED_DANGEROUS","BLOCKED_REVISION_AHEAD","BLOCKED_INVALID","BLOCKED_AUTH","DISABLED","UNKNOWN"]}
-        statuses=app.state.reconciler.status().values() if app.state.reconciler else []
-        for st in statuses: states[st.state.value]+=1
-        return {"nodes_by_state":states,"nodes_unhealthy":s.scalar(select(__import__("sqlalchemy").func.count(NodeObserved.node_id)).where(NodeObserved.healthy.is_(False))),
-                "instances":s.scalar(select(__import__("sqlalchemy").func.count(Instance.id))),"peers":s.scalar(select(__import__("sqlalchemy").func.count(Peer.id)).where(or_(Peer.owner.is_(None), Peer.owner != service.PROBE_OWNER)))}
+        state_by_node = dict(s.execute(
+            select(Node.id, NodeObserved.state).outerjoin(NodeObserved, NodeObserved.node_id == Node.id)
+        ).all())
+        reconciler = app.state.reconciler
+        if reconciler and hasattr(reconciler, "status"):
+            state_by_node.update({
+                node_id: status.state.value
+                for node_id, status in reconciler.status().items()
+            })
+        states = {key: 0 for key in [
+            "IN_SYNC", "SYNCING", "UNREACHABLE", "BLOCKED_PINNED", "BLOCKED_DANGEROUS",
+            "BLOCKED_REVISION_AHEAD", "BLOCKED_INVALID", "BLOCKED_AUTH", "DISABLED", "UNKNOWN",
+        ]}
+        for state in state_by_node.values():
+            states[state if state in states else "UNKNOWN"] += 1
+        return {"nodes_by_state":states,"nodes_unhealthy":s.scalar(select(func.count(NodeObserved.node_id)).where(NodeObserved.healthy.is_(False))),
+                "nodes_online":s.scalar(select(func.count(NodeObserved.node_id)).where(NodeObserved.healthy.is_(True))),
+                "instances":s.scalar(select(func.count(Instance.id))),"peers":s.scalar(select(func.count(Peer.id)).where(Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery()))}
 
     if alert_settings.web_enabled:
         def node_view(s, ident):
             n = s.get(Node, ident)
             return node(n, s) if n else None
 
+        def node_revisions(s, ident):
+            ensure_revision_snapshot(
+                s, ident, cipher, keep=alert_settings.revision_history_keep
+            )
+            return [{
+                "revision": item.revision,
+                "created_at": item.created_at,
+                "actor": item.actor,
+                "reason": item.reason,
+                "summary": item.summary,
+            } for item in s.scalars(
+                select(NodeRevisionHistory)
+                .where(NodeRevisionHistory.node_id == ident)
+                .order_by(NodeRevisionHistory.revision.desc())
+            ).all()]
+
+        def node_revision_diff(s, ident, before, after):
+            entries = s.scalars(select(NodeRevisionHistory).where(
+                NodeRevisionHistory.node_id == ident,
+                NodeRevisionHistory.revision.in_((before, after)),
+            )).all()
+            by_revision = {entry.revision: entry for entry in entries}
+            if len(by_revision) != 2:
+                return None
+            return state_diff(
+                load_state(by_revision[before], cipher),
+                load_state(by_revision[after], cipher),
+            )
+
+        def restore_web_revision(s, ident, revision, actor):
+            item = restore_revision(
+                s, ident, revision, cipher, actor=actor,
+                keep=alert_settings.revision_history_keep,
+            )
+            kick(s, [ident])
+            return item
+
+        def unpin_web_node(s, ident, actor):
+            item = s.get(Node, ident)
+            if item is None:
+                raise ValueError("unknown node")
+            if item.pinned:
+                item.pinned = False
+                service._event(s, "node.unpinned", str(ident), {"actor": actor})
+                service.bump_revision(s, ident, cipher, actor=actor, reason="unpin")
+                kick(s, [ident])
+
         def instance_view(s, ident):
             i = s.get(Instance, ident)
             return inst(i, s) if i else None
 
-        def peers_page(s, ident, limit, offset):
-            query = select(Peer).where(Peer.instance_id == ident, or_(Peer.owner.is_(None), Peer.owner != service.PROBE_OWNER))
+        def peers_page(s, ident, limit, offset, username=None):
+            query = select(Peer).where(Peer.instance_id == ident, Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery())
+            if username is not None:
+                owner_user = users.get_user(s, username)
+                query = query.where(Peer.user_id == owner_user.id)
             total = s.scalar(select(func.count()).select_from(query.subquery()))
-            return [peer(p) for p in s.scalars(query.order_by(Peer.id).offset(offset).limit(limit))], total
+            records = list(s.scalars(query.order_by(Peer.id).offset(offset).limit(limit)))
+            refresh_stats_for_peers(s, records)
+            return [
+                {**peer(p), **stored_peer_stats(s, p.id)}
+                for p in records
+            ], total
 
         def requests_page(s, status, limit, offset):
             query = select(UserRequest)
@@ -1559,18 +1833,26 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                     bootstrap_info=lambda: dict(bootstrap_status(), configured_apply=alert_settings.bootstrap_apply),
                     save_failover_settings=save_failover_settings,
                     crypto=cipher, kick=lambda ids: kick(None, ids),
-                    revoke_account=app_web_sessions.revoke_account)
+                    revoke_account=app_web_sessions.revoke_account,
+                    refresh_peer_stats=lambda s, records: refresh_stats_for_peers(s, records),
+                    peer_stats=lambda s, ident: stored_peer_stats(s, ident),
+                    node_revisions=node_revisions,
+                    node_revision_diff=node_revision_diff,
+                    restore_node_revision=restore_web_revision,
+                    unpin_node=unpin_web_node)
 
     def user_json(u, s):
-        return dict(username=u.username, tg_id=u.tg_id, role=u.role, config_limit=u.config_limit,
+        return dict(username=u.username, tg_id=u.tg_id, tg_username=u.tg_username, role=u.role, config_limit=u.config_limit,
                     status=u.status, created_at=u.created_at, disabled_at=u.disabled_at,
-                    disabled_by=u.disabled_by, language=u.language,
+                    disabled_by=u.disabled_by, language=u.language, web_enabled=u.web_enabled,
+                    source=u.source,
                     device_count=users.count_user_devices(s, u.username))
 
     def user_call(fn, *args, **kwargs):
         try: return fn(*args, **kwargs)
         except users.UserError as exc:
-            status = {"not_found":404,"conflict":409,"forbidden":403,"not_allowed":409,"invalid":422}[exc.code]
+            status = {"not_found":404,"conflict":409,"forbidden":403,"not_allowed":409,"invalid":422,
+                      "instance_access_required":403,"device_limit_reached":403,"instance_not_found":404}[exc.code]
             raise HTTPException(status, detail={"error":exc.code,"detail":str(exc)}) from None
 
     @app.post("/v1/users/resolve", dependencies=[Depends(auth)])
@@ -1595,38 +1877,102 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if not u: raise HTTPException(404, detail={"error": "not_found", "detail": "user not found"})
         return user_json(u, s)
 
+    @app.get("/v1/users/{username}/instances", dependencies=[Depends(auth)])
+    def user_instances(username: str, s: Session = Depends(db)):
+        u = user_call(users.get_user, s, username)
+        result = []
+        for instance, access in users.accessible_instances(s, username):
+            item = inst(instance, s)
+            item["device_limit"] = access.device_limit if access else None
+            item["effective_device_limit"] = (
+                access.device_limit if access and access.device_limit is not None
+                else u.config_limit if access else -1
+            )
+            result.append(item)
+        return result
+
+    @app.get("/v1/users/{username}/instance-access", dependencies=[Depends(auth)])
+    def user_instance_access(username: str, s: Session = Depends(db)):
+        u = user_call(users.get_user, s, username)
+        return [
+            {"instance_id": access.instance_id, "instance": instance.name,
+             "device_limit": access.device_limit,
+             "effective_device_limit": access.device_limit if access.device_limit is not None else u.config_limit}
+            for access, instance in users.list_instance_access(s, username)
+        ]
+
+    @app.put("/v1/users/{username}/instances/{instance_id}/access", dependencies=[Depends(auth)])
+    def grant_user_instance_access(username: str, instance_id: int, body: InstanceAccessIn,
+                                   s: Session = Depends(db)):
+        access = user_call(users.grant_instance_access, s, username, instance_id, body.device_limit)
+        return {"user_id": access.user_id, "instance_id": access.instance_id,
+                "device_limit": access.device_limit}
+
+    @app.delete("/v1/users/{username}/instances/{instance_id}/access", dependencies=[Depends(auth)],
+                status_code=204)
+    def revoke_user_instance_access(username: str, instance_id: int, s: Session = Depends(db)):
+        user_call(users.revoke_instance_access, s, username, instance_id)
+        return Response(status_code=204)
+
     @app.patch("/v1/users/{username}", dependencies=[Depends(auth)])
     def patch_user(username: str, body: UserPatchIn, s: Session = Depends(db)):
         u = user_call(users.get_user, s, username)
         if body.config_limit is not None: u = user_call(users.set_limit, s, username, body.config_limit)
         if body.role is not None: u = user_call(users.set_role, s, username, body.role)
+        if "tg_username" in body.model_fields_set:
+            tg_username = user_call(users.normalize_username, body.tg_username) if body.tg_username else None
+            conflict = s.scalar(select(User.id).where(
+                User.id != u.id,
+                or_(User.username == tg_username, User.tg_username == tg_username),
+            )) if tg_username else None
+            if conflict:
+                raise HTTPException(409, detail={"error": "conflict"})
+            u.tg_username = tg_username
         return user_json(u, s)
 
     @app.post("/v1/users/{username}/disable", dependencies=[Depends(auth)])
     def disable_user(username: str, body: DisableIn, s: Session = Depends(db)):
-        ids = s.scalars(select(Peer.instance_id).where(Peer.owner == users.normalize_username(username))).all()
+        u = user_call(users.get_user, s, username)
+        ids = s.scalars(select(Peer.instance_id).where(Peer.user_id == u.id)).all()
         u = user_call(users.disable_user, s, username, body.by, crypto=cipher)
         for iid in ids: kick(s, placed_nodes(s, iid))
         return user_json(u, s)
 
     @app.post("/v1/users/{username}/enable", dependencies=[Depends(auth)])
     def enable_user(username: str, s: Session = Depends(db)):
-        ids = s.scalars(select(Peer.instance_id).where(Peer.owner == users.normalize_username(username))).all()
+        u = user_call(users.get_user, s, username)
+        ids = s.scalars(select(Peer.instance_id).where(Peer.user_id == u.id)).all()
         u = user_call(users.enable_user, s, username, crypto=cipher)
         for iid in ids: kick(s, placed_nodes(s, iid))
         return user_json(u, s)
 
     @app.delete("/v1/users/{username}", dependencies=[Depends(auth)], status_code=204)
     def delete_user(username: str, s: Session = Depends(db)):
-        ids = s.scalars(select(Peer.instance_id).where(Peer.owner == users.normalize_username(username))).all()
+        u = user_call(users.get_user, s, username)
+        ids = s.scalars(select(Peer.instance_id).where(Peer.user_id == u.id)).all()
         user_call(users.delete_user, s, username, crypto=cipher)
         for iid in ids: kick(s, placed_nodes(s, iid))
         return Response(status_code=204)
 
-    def device_json(p, s):
+    def refresh_stats_for_peers(s, peers):
+        node_ids = set()
+        for item in peers:
+            if not peer_snapshot_is_stale(s, item.id):
+                continue
+            placement = active_placement(s, item.instance_id)
+            if placement:
+                node_ids.add(placement.node_id)
+        reconciler = app.state.reconciler
+        refresh = getattr(reconciler, "refresh_stats_sync", None)
+        if node_ids and callable(refresh):
+            refresh(node_ids, timeout=2.5)
+            s.expire_all()
+
+    def device_json(p, s, *, refresh=True):
         instance = s.get(Instance, p.instance_id)
-        scrapes = app.state.reconciler.scrapes() if app.state.reconciler and callable(getattr(app.state.reconciler, "scrapes", None)) else {}
-        stats = device_stats(scrapes, instance.name, p.public_key, time.time())
+        if refresh:
+            refresh_stats_for_peers(s, [p])
+        stats = stored_peer_stats(s, p.id)
         return {**peer(p), "instance": instance.name, **stats}
 
     def get_device(s, ident):
@@ -1638,19 +1984,28 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     @app.get("/v1/users/{username}/devices", dependencies=[Depends(auth)])
     def user_devices(username: str, s: Session = Depends(db)):
         u = user_call(users.get_user, s, username)
-        peers = s.scalars(select(Peer).where(Peer.owner == u.username).order_by(Peer.id)).all()
-        return [device_json(p, s) for p in peers]
+        query = select(Peer).where(Peer.user_id == u.id)
+        if u.role != "admin":
+            query = query.join(UserInstanceAccess, UserInstanceAccess.instance_id == Peer.instance_id).where(
+                UserInstanceAccess.user_id == u.id
+            )
+        peers = s.scalars(query.order_by(Peer.id)).all()
+        refresh_stats_for_peers(s, peers)
+        return [device_json(p, s, refresh=False) for p in peers]
 
     @app.get("/v1/devices", dependencies=[Depends(auth)])
     def list_devices(owner: str | None = None, enabled: bool | None = None, active: bool | None = None,
                      limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0),
                      s: Session = Depends(db)):
-        query = select(Peer).where(Peer.owner != service.PROBE_OWNER).order_by(Peer.id)
+        query = select(Peer).where(Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery()).order_by(Peer.id)
         if owner is not None:
-            query = query.where(Peer.owner == users.normalize_username(owner))
+            user = users.get_user(s, owner)
+            query = query.where(Peer.user_id == user.id) if user else query.where(False)
         if enabled is not None:
             query = query.where(Peer.enabled.is_(enabled))
-        items = [device_json(p, s) for p in s.scalars(query).all()]
+        peers = list(s.scalars(query).all())
+        refresh_stats_for_peers(s, peers)
+        items = [device_json(p, s, refresh=False) for p in peers]
         if active is not None:
             items = [item for item in items if item["active"] is active]
         return {"total": len(items), "items": items[offset:offset + limit]}

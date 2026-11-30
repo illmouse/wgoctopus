@@ -14,6 +14,7 @@ class FakeApi:
             "root": {"username": "root", "tg_id": 2, "role": "admin", "status": "enabled", "config_limit": -1, "language": "en"},
         }
         self.devices_data: list[dict[str, Any]] = []
+        self.instances_data: list[dict[str, Any]] = [{"id": 9, "name": "test"}]
         self.requests: dict[int, dict[str, Any]] = {}
         self.admins = [self.users["root"], {"username": "ghost", "role": "admin", "status": "enabled"}]
         self.next_id = 1
@@ -64,6 +65,8 @@ class FakeApi:
 
     async def instance_id(self, name: str) -> int:
         return 9
+    async def user_instances(self, username: str) -> list[dict[str, Any]]:
+        return deepcopy(self.instances_data)
 
     async def create_device(self, username: str, instance_id: int, name: str) -> dict[str, Any]:
         user_devices = await self.devices(username)

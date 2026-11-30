@@ -10,6 +10,8 @@ def test_peer_lifecycle_and_rendering(api):
     node = client.post("/v1/nodes", json={"name": "node-a", "ssh_host": "host", "ssh_user": "root"}).json()
     iid, nid = instance["id"], node["id"]
     client.put(f"/v1/instances/{iid}/placements/{nid}", json={"role": "active"})
+    client.put("/v1/users/alice", json={})
+    assert client.put(f"/v1/users/alice/instances/{iid}/access", json={}).status_code == 200
 
     first = client.post(f"/v1/instances/{iid}/peers", json={"name": "phone", "owner": "alice"})
     assert first.status_code == 201

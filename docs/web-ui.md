@@ -6,7 +6,16 @@
 2. Either open the web UI and log in, or provide a single `bootstrap.yaml` (plus secret env vars / files) for an unattended setup.
 3. Describe instances, hosts and placements; trigger provisioning of new hosts. The orchestrator installs Docker and the agent over SSH and then manages the host through the agent.
 
-Scope of the first version: **admin panel only**. End users keep using the Telegram bot; there is no self-service web page.
+The UI supports administrators and operators, plus scoped end-user access to granted instances and owned devices.
+
+Administrators can manage verified agent image archives at `/ui/agent-images`
+and choose pull/push delivery per node provisioning. The global default is
+`WGOCTOPUS_AGENT_DELIVERY_MODE=pull`; archive files are stored under
+`WGOCTOPUS_AGENT_IMAGE_STORE_DIR` (default `./agent-images`), which should be
+persisted with the orchestrator data. Node details show the installed agent
+version and provide an admin-only Update agent action. It recreates the agent
+container while retaining its named state volume; pinning node configuration
+does not prevent an independent agent update.
 
 ## Decisions
 
@@ -23,13 +32,25 @@ Scope of the first version: **admin panel only**. End users keep using the Teleg
 
 - `viewer`: read everything except secrets.
 - `operator`: viewer + manage peers, switch active node, confirm failover, trigger reconcile.
-- `admin`: operator + manage instances, nodes, hops, users, provisioning, bootstrap apply, web accounts.
+- `admin`: operator + manage instances, nodes, hops, users, provisioning and bootstrap apply.
+- `user`: dashboard plus only granted instances and their own devices; administrators grant/revoke instance access and configure the per-instance device limit from Users or Instance details.
+
+The node list and node detail show separate connection and configuration statuses;
+the dashboard uses the same English status catalog and explanatory hover text.
+Recent events retain the event code and include a translated description and a
+resolved subject link when the related object is available. Device actions are
+shown for operators/admins and for users on their own devices. Peer tables stay
+horizontally scrollable on narrow screens.
+
+Node details include revision history and redacted diffs with the previous revision. Administrators can restore a snapshot (which creates a new revision and pins the node) or Unpin to publish staged changes. Pinned nodes are badged in the node list; automatic reconcile is blocked until unpinned.
+
+Devices and instance peer tables show persisted online state, handshake age, and cumulative received/sent traffic in human-readable units. Snapshots refresh from the active node when older than 15 seconds; unavailable scrapes leave totals intact and display the snapshot as stale.
 
 Secrets (private keys, tokens, SSH keys) are never rendered in the UI; the peer client config download is an explicit audited action (already an event).
 
 ## Local authentication
 
-`POST /auth/login` accepts `{username,password}` and sets the `wgoctopus_session` cookie; `GET /auth/me` reports the current identity and CSRF token, and `POST /auth/logout` requires `X-CSRF-Token`. Sessions use absolute and idle expiry. `/v1` continues to require its static bearer token; account management is at `GET/POST /v1/web-accounts` and `PATCH/DELETE /v1/web-accounts/{username}`. Bootstrap the first local admin with `WGOCTOPUS_WEB_ADMIN_PASSWORD` or `_FILE` (file takes precedence), optionally set `WGOCTOPUS_WEB_ADMIN_USERNAME`.
+`POST /auth/login` accepts `{username,password}` and sets the `wgoctopus_session` cookie; `GET /auth/me` reports the current identity and CSRF token, and `POST /auth/logout` requires `X-CSRF-Token`. Sessions use absolute and idle expiry. `/v1` continues to require its static bearer token; web-account API routes remain compatible. The admin-only `/ui/users` page manages unified users, Telegram links and optional web access; `/ui/accounts` redirects there. Bootstrap the first local admin with `WGOCTOPUS_WEB_ADMIN_PASSWORD` or `_FILE` (file takes precedence), optionally set `WGOCTOPUS_WEB_ADMIN_USERNAME`.
 
 ## Bootstrap YAML
 
@@ -76,7 +97,7 @@ Input: node record with SSH access (host, port, user, key reference). Steps (eac
 2. base packages and sysctl (`ip_forward=1`);
 3. Docker engine (official repo) if missing;
 4. management user and authorized key for the orchestrator (`restrict,port-forwarding,permitopen="127.0.0.1:18080"`), so day-2 control does not need root;
-5. agent token file (generated, stored encrypted in the DB), agent image: pull from the registry, or upload a `docker save` stream when the host cannot reach it;
+5. agent token file (generated, stored encrypted in the DB), agent image: pull from the registry by default, or choose an uploaded and digest-verified compressed archive for push delivery;
 6. run the agent container (hop flag for hops, pull flags for pull mode);
 7. wait for `/healthz`, switch the node to normal reconcile.
 

@@ -3,6 +3,14 @@
 :root{--tblr-font-sans-serif:"Inter Variable",system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;--tblr-body-font-family:var(--tblr-font-sans-serif)}
 body{font-feature-settings:"cv11","ss01"}
 .data-table{width:100%}
+.peer-table{table-layout:fixed}
+.data-table:has(#peer-rows){table-layout:fixed}
+.data-table:has(#peer-rows) th,.data-table:has(#peer-rows) td{width:10%;overflow-wrap:anywhere}
+.data-table:has(#peer-rows) th:first-child,.data-table:has(#peer-rows) td:first-child{width:14%}
+.peer-table th,.peer-table td{width:10%;overflow-wrap:anywhere}
+.peer-table th:first-child,.peer-table td:first-child{width:14%}
+@media(max-width:767.98px){.peer-table th,.peer-table td{min-width:8rem}.peer-table th:first-child,.peer-table td:first-child{min-width:10rem}}
+@media(max-width:767.98px){.data-table:has(#peer-rows) th,.data-table:has(#peer-rows) td{min-width:8rem}.data-table:has(#peer-rows) th:first-child,.data-table:has(#peer-rows) td:first-child{min-width:10rem}}
 .data-table .form-footer{margin:0;padding:0;border:0;background:none}
 main{display:flex;flex-direction:column;gap:var(--tblr-spacer-4)}
 main>*:not(dialog){margin-top:0;margin-bottom:0}

@@ -2,6 +2,8 @@
 
 The normative JSON shape is [`schema/state.schema.json`](../schema/state.schema.json); a non-production example is [`schema/examples/state.example.json`](../schema/examples/state.example.json).
 
+The orchestrator keeps encrypted rendered-state snapshots for published revisions using the same Fernet master key as other secrets. Revision diffs mask private, preshared, and header-protection keys; snapshots are not returned by the history API. Restoring a snapshot creates a new revision and pins the node until an administrator unpins it.
+
 ## Fields
 
 - `revision` — non-negative integer assigned by the orchestrator. A node applies a newer revision atomically as far as practical; a repeated revision with identical content is an idempotent no-op. A stale revision must not roll back newer applied state. The agent reports the applied revision and a checksum of canonical applied state.

@@ -1,6 +1,13 @@
 import pytest
 
 
+def _expects_packet_loss_warning(obfuscation):
+    return bool(obfuscation.get("random_trailers")) and any(
+        int(obfuscation[f"h{i}"].split("-")[-1]) - int(obfuscation[f"h{i}"].split("-")[0]) > 10_000
+        for i in range(1, 4)
+    )
+
+
 def test_awg_generation_and_validation(api):
     client, _, _, _ = api
     generated = client.post("/v1/awg/generate", json={"awg_version": "3.1"})
@@ -8,7 +15,7 @@ def test_awg_generation_and_validation(api):
     body = generated.json()
     assert not any(item["severity"] == "error" for item in body["findings"])
     assert all(item["severity"] == "warning" for item in body["findings"])
-    assert any("packet loss" in item["message"] for item in body["findings"])
+    assert any("packet loss" in item["message"] for item in body["findings"]) == _expects_packet_loss_warning(body["obfuscation"])
     validated = client.post("/v1/awg/validate", json={
         "awg_version": "3.1", "mtu": 1280, "obfuscation": body["obfuscation"],
     }).json()["findings"]
@@ -38,7 +45,7 @@ def test_awg_generation_accepts_added_profiles(api, profile):
     body = response.json()
     assert not any(item["severity"] == "error" for item in body["findings"])
     assert all(item["severity"] == "warning" for item in body["findings"])
-    assert any("packet loss" in item["message"] for item in body["findings"])
+    assert any("packet loss" in item["message"] for item in body["findings"]) == _expects_packet_loss_warning(body["obfuscation"])
     assert sum(_cost(body["obfuscation"].get(f"i{i}", "")) for i in range(1, 6)) <= KMOD_CHAIN_BUDGET
 
 
@@ -49,7 +56,7 @@ def test_awg_version_alias_and_finding_shape(api):
     findings = generated.json()["findings"]
     assert not any(item["severity"] == "error" for item in findings)
     assert all(item["severity"] == "warning" for item in findings)
-    assert any("packet loss" in item["message"] for item in findings)
+    assert any("packet loss" in item["message"] for item in findings) == _expects_packet_loss_warning(generated.json()["obfuscation"])
     invalid = client.post("/v1/awg/validate", json={"version": "3.1", "obfuscation": {"jc": -1}})
     finding = invalid.json()["findings"][0]
     assert {"level", "field", "message"} <= finding.keys()

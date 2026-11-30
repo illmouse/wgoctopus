@@ -44,7 +44,8 @@ def target(tmp_path):
 def read_counts(url):
     engine = make_engine(url)
     with make_session_factory(engine)() as session:
-        result = (session.scalars(select(BotUser)).all(), session.scalars(select(UserRequest)).all(),
+        result = (session.scalars(select(BotUser).where(BotUser.username.not_in(("admin", "system")))).all(),
+                  session.scalars(select(UserRequest)).all(),
                   session.scalars(select(AdminUsernameHistory)).all())
     engine.dispose()
     return result
@@ -93,10 +94,11 @@ def test_owner_warning_and_cli_dispatch(tmp_path, monkeypatch, capsys):
         from wgoctopus_orch.models import Instance, Peer
         instance = Instance(name="sample", listen_port=51820, address="192.0.2.1/24",
                             private_key_enc="x", public_key="x", obfuscation={})
+        owner = session.scalar(select(BotUser).where(BotUser.username == "admin"))
         session.add(instance)
         session.flush()
         session.add(Peer(instance_id=instance.id, name="peer", public_key="x", allowed_ip="192.0.2.2",
-                         owner="orphan_user"))
+                         owner="orphan_user", user_id=owner.id))
         session.commit()
     engine.dispose()
     monkeypatch.setattr(__main__.sys, "argv", ["app", "import-users", "--source", str(src), "--db", url])

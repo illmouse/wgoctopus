@@ -10,6 +10,8 @@ S = {
     "instance.peers": "Peers",
     "instance.obfuscation": "Obfuscation",
     "instance.settings": "Settings",
+    "instance.users_with_access": "Users with access",
+    "instance.grant_access": "Grant access",
     "instance.address": "Address",
     "instance.listen_port": "Listen port",
     "instance.active_node": "Active node",

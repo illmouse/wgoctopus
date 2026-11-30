@@ -1,5 +1,6 @@
 """Persisted, restart-safe host provisioning jobs."""
 import asyncio
+import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -87,10 +88,9 @@ async def open_executor(node, settings, crypto=None):
     passphrase = Path(settings.ssh_key_passphrase_file).read_text().strip() if settings.ssh_key_passphrase_file else None
     node_key = getattr(node, "ssh_private_key_enc", None)
     password_enc = getattr(node, "ssh_password_enc", None)
-    if node_key or password_enc:
-        if crypto is None:
-            from .crypto import Crypto
-            crypto = Crypto()
+    if (node_key or password_enc) and crypto is None:
+        from .crypto import Crypto
+        crypto = Crypto()
     client_keys = [asyncssh.import_private_key(crypto.decrypt(node_key))] if node_key else settings.ssh_key_file
     if not client_keys and not getattr(node, "ssh_password_enc", None):
         raise ProvisionError("node SSH credentials are required")
@@ -132,7 +132,8 @@ def redact(text, secrets):
 
 OPTION_TYPES = {"mgmt_user": str, "image": str, "image_archive": str, "force_image": bool, "pull_server": str,
                 "pull_host_key": str, "health_attempts": int, "health_interval": (int, float), "auto": bool,
-                "login_user": str, "harden": bool}
+                "login_user": str, "harden": bool, "delivery_mode": str, "agent_image_id": str,
+                "image_digest": str, "expected_image_id": str, "agent_version": str}
 
 
 def validate_options(options):
@@ -147,6 +148,12 @@ def validate_options(options):
             raise ProvisionError(f"unknown option: {key}")
         if not isinstance(value, types) or (types is int and isinstance(value, bool)):
             raise ProvisionError(f"invalid option type: {key}")
+    if options.get("delivery_mode") not in {None, "pull", "push"}:
+        raise ProvisionError("delivery_mode must be pull or push")
+    if options.get("image_digest") and not re.fullmatch(
+        r"[^@\s]+@sha256:[0-9a-f]{64}", options["image_digest"]
+    ):
+        raise ProvisionError("image_digest must be repository@sha256:<64 lowercase hex>")
     return dict(options)
 
 
@@ -257,6 +264,14 @@ class ProvisionRunner:
                         node_row.ssh_password_enc = None
                     if ctx.extra.get("pull_public_key"):
                         node_row.pull_public_key = ctx.extra["pull_public_key"]
+                    if ctx.extra.get("agent_image_id"):
+                        node_row.agent_image_id = ctx.extra["agent_image_id"]
+                        node_row.agent_version = ctx.extra.get("agent_version")
+            if options.get("agent_update"):
+                self._event("agent.updated", subject, {
+                    "version": ctx.extra.get("agent_version", "unknown"),
+                    "image_id": ctx.extra.get("agent_image_id", "unknown"),
+                })
             self._event("provision.succeeded", subject, {"job_id": job_id})
         except asyncio.CancelledError:
             with self.session_factory.begin() as s:

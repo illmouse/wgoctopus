@@ -1,17 +1,19 @@
 import re
 import time
-from datetime import UTC, datetime
 
 from wgoctopus_orch.agent_metrics import PeerStat
-from wgoctopus_orch.reconciler import Scrape
+from wgoctopus_orch.device_stats import record_peer_scrape
 
 
 def test_device_api_lifecycle_and_stats(api):
-    client, _, reconciler, _ = api
+    client, sessions, _, _ = api
     instance = client.post("/v1/instances", json={"name": "devices", "listen_port": 51822, "address": "10.1.0.1/24"}).json()
     node = client.post("/v1/nodes", json={"name": "device-node", "ssh_host": "192.0.2.2", "ssh_user": "root"}).json()
     client.put(f"/v1/instances/{instance['id']}/placements/{node['id']}", json={"role": "active"})
     client.put("/v1/users/alice", json={"config_limit": 1})
+    assert client.put(
+        f"/v1/users/alice/instances/{instance['id']}/access", json={"device_limit": 1}
+    ).status_code == 200
     path = "/v1/users/alice/devices"
     first = client.post(path, json={"instance_id": instance["id"]})
     assert first.status_code == 201
@@ -23,7 +25,11 @@ def test_device_api_lifecycle_and_stats(api):
     second = client.post(path, json={"instance_id": instance["id"], "name": "extra", "admin_bypass": True}).json()
     assert client.post(path, json={"instance_id": 999}).status_code == 404
     assert client.get("/v1/users/alice/devices").json()[0]["id"] == device["id"]
-    reconciler.scrapes_data = {node["id"]: Scrape(datetime.now(UTC), True, {}, {(instance["name"], device["public_key"]): PeerStat(time.time() - 20, 42, 84)})}
+    with sessions.begin() as session:
+        record_peer_scrape(
+            session, node["id"],
+            {(instance["name"], device["public_key"]): PeerStat(time.time() - 20, 42, 84)},
+        )
     stats = client.get(path).json()[0]
     assert stats["rx"] == 42 and stats["tx"] == 84 and stats["active"] is True
     assert stats["latest_handshake_at"]

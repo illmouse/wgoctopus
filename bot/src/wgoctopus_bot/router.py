@@ -14,6 +14,7 @@ from .screens import (
     device_card,
     device_delete_confirm,
     devices_screen,
+    instance_picker_screen,
     main_menu,
     request_admin_screen,
     request_done_text,
@@ -156,6 +157,16 @@ async def _devices(actor: Actor, api: Any, flt: str = "all", page: int = 0) -> S
     return ShowScreen(screen, True)
 
 
+async def begin_create(actor: Actor, api: Any, config: Config | Any, name: str | None = None) -> Result:
+    instances = await api.user_instances(actor.username)
+    if len(instances) > 1:
+        return ShowScreen(instance_picker_screen(actor.lang, instances, name), True)
+    instance_id = instances[0]["id"] if instances else await api.instance_id(config.bot_instance)
+    if name is not None:
+        return await handle_input("create_name", {"instance_id": instance_id}, actor, api, name, config)
+    return AskInput("create_name", {"instance_id": instance_id}, t(actor.lang, "ask_name"))
+
+
 async def _admins(api: Any) -> list[dict[str, Any]]:
     users = await api.list_users(role="admin", status="enabled")
     return [user for user in users if user.get("tg_id") and user.get("status") == "enabled"]
@@ -203,6 +214,17 @@ async def handle_callback(
             if actor.role != "admin": return Toast(t(actor.lang, "forbidden"), alert=True)
             flt, raw_page = data.split(":")[1:] if data.startswith("users:") else ("all", "0")
             return ShowScreen(users_screen(actor.lang, await api.list_users(), flt, int(raw_page)), True)
+        if data.startswith("cinst:"):
+            _, raw_id, name = (data.split(":", 2) + [""])[:3]
+            if not raw_id.isdigit():
+                return Toast(t(actor.lang, "not_found"))
+            instance_id = int(raw_id)
+            instances = await api.user_instances(actor.username)
+            if not any(instance["id"] == instance_id for instance in instances):
+                return Toast(t(actor.lang, "instance_access_required"), alert=True)
+            if name:
+                return await handle_input("create_name", {"instance_id": instance_id}, actor, api, name, config)
+            return AskInput("create_name", {"instance_id": instance_id}, t(actor.lang, "ask_name"))
         if data.startswith("udev:"):
             if actor.role != "admin": return Toast(t(actor.lang, "forbidden"), alert=True)
             return await _devices(Actor(data.split(":",1)[1], actor.tg_id, "user", actor.lang), api)
@@ -242,12 +264,7 @@ async def handle_callback(
         if data == "menu" or data == "start":
             return ShowScreen(main_menu(actor.lang, actor.role), True)
         if data == "create:self":
-            user = await api.get_user(actor.username)
-            devices = await api.devices(actor.username)
-            limit = int(user.get("config_limit", 3))
-            if limit != -1 and len(devices) >= limit:
-                return Toast(t(actor.lang, "device_limit_reached", used=len(devices), limit=limit))
-            return AskInput("create_name", {}, t(actor.lang, "ask_name"))
+            return await begin_create(actor, api, config)
         if data.startswith(("cfg:", "ren:", "pinfo:")):
             kind, raw_id = data.split(":", 1)
             ident = int(raw_id)
@@ -342,14 +359,9 @@ async def handle_input(
         if kind in {"create_name", "create"}:
             if not NAME.fullmatch(text):
                 return Toast(t(actor.lang, "invalid_name"))
-            user = await api.get_user(actor.username)
-            devices = await api.devices(actor.username)
-            limit = int(user.get("config_limit", 3))
-            if limit != -1 and len(devices) >= limit:
-                return Toast(t(actor.lang, "device_limit_reached", used=len(devices), limit=limit))
             result = await api.create_device(
                 actor.username,
-                await api.instance_id(config.bot_instance),
+                int(payload.get("instance_id") or await api.instance_id(config.bot_instance)),
                 text,
             )
             return ShowScreen(device_card(actor.lang, result), False)
@@ -392,6 +404,8 @@ async def handle_input(
         if exc.status == 409:
             return Toast(t(actor.lang, "name_taken" if kind in {"create", "create_name", "rename"} else "request_pending"))
         if kind in {"create", "create_name"} and exc.status == 403:
+            if exc.code == "instance_access_required":
+                return Toast(t(actor.lang, "instance_access_required"), alert=True)
             try:
                 user = await api.get_user(actor.username)
                 count = len(await api.devices(actor.username))
@@ -404,8 +418,10 @@ async def handle_input(
     return Toast("")
 
 
-async def cmd_create(actor: Actor, api: Any, config: Config | Any) -> Result:
+async def cmd_create(actor: Actor, api: Any, config: Config | Any, requested_name: str | None = None) -> Result:
     """Create a device using an automatically generated name."""
+    if requested_name is not None:
+        return await begin_create(actor, api, config, requested_name)
     devices = await api.devices(actor.username)
     names = {str(device.get("name", "")) for device in devices}
     suffix = len(devices) + 1
@@ -413,7 +429,7 @@ async def cmd_create(actor: Actor, api: Any, config: Config | Any) -> Result:
     while name in names:
         suffix += 1
         name = f"device_{suffix}"
-    return await handle_input("create_name", {}, actor, api, name, config)
+    return await begin_create(actor, api, config, name)
 
 
 async def cmd_admin(command: str, args: list[str], actor: Actor, api: Any, config: Any) -> Result:

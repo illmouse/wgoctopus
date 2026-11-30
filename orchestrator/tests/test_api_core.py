@@ -2,7 +2,7 @@ import pytest
 from sqlalchemy import select
 
 from wgoctopus_orch.api import create_app
-from wgoctopus_orch.models import Instance, Node
+from wgoctopus_orch.models import Instance, Node, NodeObserved
 
 
 def test_auth_and_docs(api, monkeypatch):
@@ -79,3 +79,25 @@ def test_nodes_write_only_token_and_guards(api):
         assert str(crypto.decrypt(s.get(Node,nid).agent_token_enc)) == rotated
     assert secret not in client.get("/v1/nodes").text
     assert client.delete(f"/v1/nodes/{nid}").status_code == 204
+
+
+def test_node_connection_values(api):
+    client, sessions, _, _ = api
+    nodes = {}
+    for state in ("online", "offline", "auth_failed", "unknown"):
+        response = client.post("/v1/nodes", json={
+            "name": f"node-{state}", "ssh_host": "host", "ssh_user": "root",
+        })
+        assert response.status_code == 201
+        nodes[state] = response.json()["id"]
+
+    with sessions() as db:
+        for state in ("online", "offline", "auth_failed"):
+            observed = db.get(NodeObserved, nodes[state])
+            observed.healthy = state == "online"
+            observed.last_error = "unauthorized" if state == "auth_failed" else None
+        db.delete(db.get(NodeObserved, nodes["unknown"]))
+        db.commit()
+
+    for state, ident in nodes.items():
+        assert client.get(f"/v1/nodes/{ident}").json()["connection"] == state

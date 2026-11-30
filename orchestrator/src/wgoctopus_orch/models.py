@@ -3,16 +3,18 @@
 from datetime import UTC, datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, synonym
 from sqlalchemy.types import JSON
 
 
@@ -67,6 +69,9 @@ class Node(Base):
     egress_interface: Mapped[str | None] = mapped_column(String(15))
     snat_ip: Mapped[str | None] = mapped_column(String)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    pinned: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    agent_version: Mapped[str | None] = mapped_column(String(128))
+    agent_image_id: Mapped[str | None] = mapped_column(String(80))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
 
 class HopLink(Base):
@@ -110,9 +115,43 @@ class Peer(Base):
     preshared_key_enc: Mapped[str | None] = mapped_column(Text)
     allowed_ip: Mapped[str] = mapped_column(String, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
     owner: Mapped[str | None] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc, nullable=False)
+
+
+class PeerStats(Base):
+    __tablename__ = "peer_stats"
+    peer_id: Mapped[int] = mapped_column(
+        ForeignKey("peers.id", ondelete="CASCADE"), primary_key=True
+    )
+    latest_handshake: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    endpoint: Mapped[str | None] = mapped_column(String)
+    online: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    rx_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    tx_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    rx_total: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    tx_total: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    stale: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
+class PeerStatsHistory(Base):
+    __tablename__ = "peer_stats_history"
+    __table_args__ = (
+        UniqueConstraint("peer_id", "ts"),
+        Index("ix_peer_stats_history_ts", "ts"),
+        Index("ix_peer_stats_history_peer_ts", "peer_id", "ts"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    peer_id: Mapped[int] = mapped_column(
+        ForeignKey("peers.id", ondelete="CASCADE"), nullable=False
+    )
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    rx_total: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    tx_total: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    online: Mapped[bool] = mapped_column(Boolean, nullable=False)
 
 
 class NodeRevision(Base):
@@ -123,6 +162,23 @@ class NodeRevision(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
 
 
+class NodeRevisionHistory(Base):
+    __tablename__ = "node_revision_history"
+    __table_args__ = (
+        UniqueConstraint("node_id", "revision", name="uq_node_revision_history_node_revision"),
+        Index("ix_node_revision_history_node_created", "node_id", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+    actor: Mapped[str] = mapped_column(String(128), default="system", nullable=False)
+    reason: Mapped[str] = mapped_column(String(32), default="publish", nullable=False)
+    encrypted_state: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[list[dict]] = mapped_column(JSON, default=list, nullable=False)
+
+
 class NodeObserved(Base):
     __tablename__ = "node_observed"
     node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True)
@@ -131,6 +187,8 @@ class NodeObserved(Base):
     applied_checksum: Mapped[str | None] = mapped_column(String(64))
     healthy: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text)
+    state: Mapped[str | None] = mapped_column(String)
+    state_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     raw: Mapped[dict | None] = mapped_column(JSON)
 
 
@@ -176,19 +234,51 @@ class FailoverProposal(Base):
     error: Mapped[str | None] = mapped_column(Text)
 
 
-class BotUser(Base):
-    __tablename__ = "bot_users"
-    __table_args__ = (CheckConstraint("role IN ('admin','user')"), CheckConstraint("status IN ('enabled','disabled')"), CheckConstraint("config_limit >= -1"))
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (CheckConstraint("role IN ('admin','operator','viewer','user')"),
+                      CheckConstraint("status IN ('enabled','disabled')"),
+                      CheckConstraint("source IN ('local','oidc')"),
+                      CheckConstraint("config_limit >= -1"))
     id: Mapped[int] = mapped_column(primary_key=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     tg_id: Mapped[int | None] = mapped_column(Integer, unique=True)
+    tg_username: Mapped[str | None] = mapped_column(String(64))
     role: Mapped[str] = mapped_column(String, default="user", nullable=False)
+    source: Mapped[str] = mapped_column(String, default="local", nullable=False)
+    subject: Mapped[str | None] = mapped_column(Text)
+    password_hash: Mapped[str | None] = mapped_column(Text)
+    web_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    enabled = synonym("web_enabled")
     config_limit: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     status: Mapped[str] = mapped_column(String, default="enabled", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
-    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    disabled_by: Mapped[str | None] = mapped_column(String)
     language: Mapped[str | None] = mapped_column(String(8))
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    @property
+    def disabled_at(self):
+        return None
+
+    @property
+    def disabled_by(self):
+        return None
+
+
+class UserInstanceAccess(Base):
+    __tablename__ = "user_instance_access"
+    __table_args__ = (
+        UniqueConstraint("user_id", "instance_id"),
+        CheckConstraint("device_limit IS NULL OR device_limit >= -1"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    instance_id: Mapped[int] = mapped_column(ForeignKey("instances.id", ondelete="CASCADE"), nullable=False)
+    device_limit: Mapped[int | None] = mapped_column(Integer)
+
+
+BotUser = User
+WebAccount = User
 
 
 class UserRequest(Base):
@@ -236,6 +326,19 @@ class ProvisionJob(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class AgentImage(Base):
+    __tablename__ = "agent_images"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    filename: Mapped[str] = mapped_column(String(80), nullable=False)
+    image_ref: Mapped[str] = mapped_column(String(512), nullable=False)
+    expected_image_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    version: Mapped[str] = mapped_column(String(128), nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size: Mapped[int] = mapped_column(Integer, nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+
+
 class ProvisionStep(Base):
     __tablename__ = "provision_steps"
     __table_args__ = (UniqueConstraint("job_id", "seq"),)
@@ -249,24 +352,10 @@ class ProvisionStep(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class WebAccount(Base):
-    __tablename__ = "web_accounts"
-    __table_args__ = (CheckConstraint("role IN ('admin','operator','viewer')"), CheckConstraint("source IN ('local','oidc')"))
-    id: Mapped[int] = mapped_column(primary_key=True)
-    username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
-    password_hash: Mapped[str | None] = mapped_column(Text)
-    role: Mapped[str] = mapped_column(String, nullable=False)
-    source: Mapped[str] = mapped_column(String, default="local", nullable=False)
-    subject: Mapped[str | None] = mapped_column(Text)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
-    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-
 class WebSession(Base):
     __tablename__ = "web_sessions"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    account_id: Mapped[int] = mapped_column(ForeignKey("web_accounts.id", ondelete="CASCADE"), nullable=False)
+    account_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     csrf_token: Mapped[str] = mapped_column(String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

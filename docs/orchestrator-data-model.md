@@ -25,13 +25,18 @@ SQLAlchemy 2.x models are migrated by Alembic into one SQLite database (WAL and 
 |---|---|
 | `instances` | Shared server interface, listen port, CIDR, keys, AWG obfuscation, and optional network defaults. |
 | `bootstrap_managed` | Names of instances, nodes and users owned by declarative bootstrap and eligible for pruning. |
-| `nodes` | Management connection metadata, agent token, node network overrides, enablement, and `kind` (`awg` or `hop`). Hop nodes also store `wan_interface` and IPv4 `hop_ip`; `backend_ip` is the IPv4 address DNAT targets (the public reachable address for an AWG node). |
+| `nodes` | Management connection metadata, agent token, node network overrides, enablement, `pinned`, and `kind` (`awg` or `hop`). Hop nodes also store `wan_interface` and IPv4 `hop_ip`; `backend_ip` is the IPv4 address DNAT targets (the public reachable address for an AWG node). |
 | `nodes.pull_public_key` | Nullable OpenSSH public key line used to authenticate pull-mode agents. |
+| `nodes.agent_version`, `nodes.agent_image_id` | Last successfully installed agent version label (or ID fallback) and Docker image ID. |
+| `agent_images` | Generated archive filename, image ref/ID/version, compressed archive SHA-256/size, active selection and upload timestamp. |
 | `placements` | Instance-to-node placement, active/standby role, and weight; both roles render the complete interface configuration. |
 | `hop_links` | Links hop nodes to instances whose traffic they forward. |
 | `probes` | Associates a hop and instance with an AWG runner and the peer identity used for synthetic client probes. |
 | `peers` | Client public key, encrypted re-issuable private key and PSK, assigned host address, ownership, and enablement. Disabled peers are retained but not rendered. |
+| `peer_stats` | Latest peer handshake/endpoint/online snapshot, current node counters, reset-aware cumulative RX/TX totals, update time, and stale marker. Cascades with its peer. |
+| `peer_stats_history` | Five-minute cumulative RX/TX and online snapshots, indexed by timestamp and peer/time; rows older than `WGOCTOPUS_STATS_RETENTION_DAYS` (default 30) are pruned. |
 | `node_revisions` | Monotonic desired revision and SHA-256 checksum of canonical rendered content excluding revision. |
+| `node_revision_history` | Per-node retained revisions, checksum, actor/reason, redacted JSON change summary, and full rendered state encrypted with the Fernet master key. Retention defaults to 50 rows per node via `WGOCTOPUS_REVISION_HISTORY_KEEP`. |
 | `node_observed` | Agent-reported applied revision/checksum, health, last-seen time, error, and raw JSON. Kept separate from desired state. |
 | `events` | Small audit records for service operations; secret values are never placed in event data. |
 | `failover_proposals` | Persisted failover decision, selected source/target, expiry, and outcome; instance/node deletion cascades. |

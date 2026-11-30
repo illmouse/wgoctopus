@@ -89,7 +89,7 @@ def test_authenticate_local_is_uniform(session):
     webauth.create_account(session, "admin", PW, "admin")
     webauth.create_account(session, "off", PW, "viewer")
     webauth.create_account(session, "sso", None, "viewer", source="oidc")
-    session.get(WebAccount, 2).enabled = False
+    session.scalar(select(WebAccount).where(WebAccount.username == "off")).enabled = False
     session.commit()
     throttle = webauth.LoginThrottle(max_failures=100)
     for user, pw in (("nobody", PW), ("admin", "wrong-password-1"), ("off", PW), ("sso", PW)):

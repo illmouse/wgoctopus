@@ -1,5 +1,5 @@
-import pytest
 import asyncssh
+import pytest
 
 from wgoctopus_orch.bootstrap import BootstrapError, validate
 
@@ -84,7 +84,7 @@ def test_apply_creates_everything_and_is_idempotent(factory, crypto):
     assert sorted(report.created["nodes"]) == ["hop-1", "node-1"]
     assert report.created["placements"] == ["awg-main:node-1"]
     assert report.created["hop_links"] == ["hop-1:awg-main"]
-    assert sorted(report.created["users"]) == ["admin", "bob"]
+    assert report.created["users"] == ["bob"]
     with factory() as s:
         inst = s.scalar(select(Instance))
         assert inst.mtu == 1280 and inst.endpoint_host == "vpn.example.org"
@@ -195,7 +195,7 @@ def test_failure_mid_apply_rolls_back_everything(factory, crypto, monkeypatch):
     with pytest.raises(RuntimeError):
         apply_bootstrap(factory, copy.deepcopy(DOC), crypto=crypto)
     after = counts(factory)
-    assert after["instances"] == 0 and after["nodes"] == 0 and after["users"] == 0 and after["managed"] == 0
+    assert after["instances"] == 0 and after["nodes"] == 0 and after["users"] == 2 and after["managed"] == 0
 
 
 def test_prune_only_removes_bootstrap_managed(factory, crypto):

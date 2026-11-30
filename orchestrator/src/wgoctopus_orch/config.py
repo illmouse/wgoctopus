@@ -27,6 +27,8 @@ class Settings:
     ssh_connect_timeout: float = 15
     agent_request_timeout: float = 30
     reconcile_interval: float = 30
+    health_interval: float = 15
+    health_fail_threshold: int = 3
     reconcile_concurrency: int = 4
     reconcile_max_backoff: float = 300
     reconcile_blocked_recheck: float = 300
@@ -59,6 +61,8 @@ class Settings:
     bootstrap_file: str | None = None
     bootstrap_apply: bool = True
     agent_image: str = "ghcr.io/illmouse/wgoctopus-agent:latest"
+    agent_delivery_mode: str = "pull"
+    agent_image_store_dir: str = "./agent-images"
     web_enabled: bool = True
     web_session_ttl: int = 28800
     web_session_idle: int = 3600
@@ -73,6 +77,8 @@ class Settings:
     oidc_groups_claim: str = "groups"
     oidc_username_claim: str = "preferred_username"
     oidc_role_map: str = ""
+    stats_retention_days: int = 30
+    revision_history_keep: int = 50
 
     @property
     def oidc_enabled(self):
@@ -108,6 +114,18 @@ class Settings:
         failover_mode = os.getenv("WGOCTOPUS_FAILOVER_MODE", "confirm")
         if failover_mode not in {"off", "confirm", "auto"}:
             raise ValueError("WGOCTOPUS_FAILOVER_MODE must be off, confirm, or auto")
+        try:
+            stats_retention_days = int(os.getenv("WGOCTOPUS_STATS_RETENTION_DAYS", "30"))
+        except ValueError as exc:
+            raise ValueError("WGOCTOPUS_STATS_RETENTION_DAYS must be a positive integer") from exc
+        if stats_retention_days < 1:
+            raise ValueError("WGOCTOPUS_STATS_RETENTION_DAYS must be a positive integer")
+        try:
+            revision_history_keep = int(os.getenv("WGOCTOPUS_REVISION_HISTORY_KEEP", "50"))
+        except ValueError as exc:
+            raise ValueError("WGOCTOPUS_REVISION_HISTORY_KEEP must be a positive integer") from exc
+        if revision_history_keep < 1:
+            raise ValueError("WGOCTOPUS_REVISION_HISTORY_KEEP must be a positive integer")
         kinds_text = os.getenv("WGOCTOPUS_ALERT_KINDS", "")
         kinds = tuple(k.strip() for k in kinds_text.split(",") if k.strip()) or None
         from .alerts import RULES
@@ -134,9 +152,11 @@ class Settings:
                    os.getenv("WGOCTOPUS_SSH_KNOWN_HOSTS"),
                    os.getenv("WGOCTOPUS_SSH_TOFU", "false").lower() == "true",
                    float(os.getenv("WGOCTOPUS_SSH_CONNECT_TIMEOUT", "15")),
-                    float(os.getenv("WGOCTOPUS_AGENT_REQUEST_TIMEOUT", "30")),
-                    float(os.getenv("WGOCTOPUS_RECONCILE_INTERVAL", "30")),
-                    int(os.getenv("WGOCTOPUS_RECONCILE_CONCURRENCY", "4")),
+                     float(os.getenv("WGOCTOPUS_AGENT_REQUEST_TIMEOUT", "30")),
+                     float(os.getenv("WGOCTOPUS_RECONCILE_INTERVAL", "30")),
+                     float(os.getenv("WGOCTOPUS_HEALTH_INTERVAL", "15")),
+                     int(os.getenv("WGOCTOPUS_HEALTH_FAIL_THRESHOLD", "3")),
+                     int(os.getenv("WGOCTOPUS_RECONCILE_CONCURRENCY", "4")),
                     float(os.getenv("WGOCTOPUS_RECONCILE_MAX_BACKOFF", "300")),
                     float(os.getenv("WGOCTOPUS_RECONCILE_BLOCKED_RECHECK", "300")),
                     float(os.getenv("WGOCTOPUS_RECONCILE_NODE_TIMEOUT", "120")),
@@ -170,6 +190,9 @@ class Settings:
         secure = os.getenv("WGOCTOPUS_WEB_COOKIE_SECURE", "auto").lower()
         if web_enabled not in {"true", "false"} or secure not in {"auto", "true", "false"}:
             raise ValueError("invalid web authentication setting")
+        delivery_mode = os.getenv("WGOCTOPUS_AGENT_DELIVERY_MODE", "pull")
+        if delivery_mode not in {"pull", "push"}:
+            raise ValueError("WGOCTOPUS_AGENT_DELIVERY_MODE must be pull or push")
         web_password = os.getenv("WGOCTOPUS_WEB_ADMIN_PASSWORD")
         password_file = os.getenv("WGOCTOPUS_WEB_ADMIN_PASSWORD_FILE")
         if password_file:
@@ -194,6 +217,8 @@ class Settings:
                       "bootstrap_file": os.getenv("WGOCTOPUS_BOOTSTRAP_FILE") or None,
                       "bootstrap_apply": bootstrap_apply == "true",
                       "agent_image": os.getenv("WGOCTOPUS_AGENT_IMAGE", "ghcr.io/illmouse/wgoctopus-agent:latest"),
+                      "agent_delivery_mode": delivery_mode,
+                      "agent_image_store_dir": os.getenv("WGOCTOPUS_AGENT_IMAGE_STORE_DIR", "./agent-images"),
                       "web_enabled": web_enabled == "true",
                       "web_session_ttl": int(os.getenv("WGOCTOPUS_WEB_SESSION_TTL", "28800")),
                       "web_session_idle": int(os.getenv("WGOCTOPUS_WEB_SESSION_IDLE", "3600")),
@@ -207,4 +232,6 @@ class Settings:
                       "oidc_scopes": os.getenv("WGOCTOPUS_OIDC_SCOPES", "openid profile email groups"),
                       "oidc_groups_claim": os.getenv("WGOCTOPUS_OIDC_GROUPS_CLAIM", "groups"),
                       "oidc_username_claim": os.getenv("WGOCTOPUS_OIDC_USERNAME_CLAIM", "preferred_username"),
-                      "oidc_role_map": oidc_role_map})
+                      "oidc_role_map": oidc_role_map,
+                      "stats_retention_days": stats_retention_days,
+                      "revision_history_keep": revision_history_keep})

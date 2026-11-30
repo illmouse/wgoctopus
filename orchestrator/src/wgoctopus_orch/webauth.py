@@ -12,7 +12,7 @@ from sqlalchemy import delete, select
 
 from .models import Event, WebAccount, WebSession
 
-ROLE_RANK = {"viewer": 1, "operator": 2, "admin": 3}
+ROLE_RANK = {"user": 0, "viewer": 1, "operator": 2, "admin": 3}
 
 
 class WebAuthError(Exception):
@@ -128,7 +128,7 @@ def authenticate_local(session, username, password, throttle, ip):
     throttle.check(username, ip)
     account = session.scalar(select(WebAccount).where(WebAccount.username == username.lower()))
     valid = verify_password(password, account.password_hash) if account and account.password_hash else verify_password(password, _DUMMY_HASH)
-    if not valid or not account or not account.enabled or account.source != "local":
+    if not valid or not account or not account.enabled or account.status != "enabled" or account.source != "local":
         throttle.record_failure(username, ip)
         _event(session, "web.login_failed", username, {})
         session.commit()  # keep the audit event although the request fails
@@ -163,10 +163,14 @@ def create_account(session, username, password, role, source="local"):
     username = _username(username)
     if role not in ROLE_RANK or source not in {"local", "oidc"}:
         raise WebAuthError("invalid")
-    if session.scalar(select(WebAccount.id).where(WebAccount.username == username)):
+    account = session.scalar(select(WebAccount).where(WebAccount.username == username))
+    if account and (account.web_enabled or account.password_hash is not None or account.subject is not None):
         raise WebAuthError("conflict")
-    account = WebAccount(username=username, password_hash=hash_password(password) if source == "local" else None, role=role, source=source)
-    session.add(account)
+    if account is None:
+        account = WebAccount(username=username, role=role)
+        session.add(account)
+    account.password_hash = hash_password(password) if source == "local" else None
+    account.role, account.source, account.subject, account.web_enabled = role, source, None, True
     session.flush()
     _event(session, "web_account.created", username)
     return account
@@ -199,27 +203,39 @@ def set_enabled(session, account, enabled):
 def delete_account(session, account):
     _last_admin(session, account, role="viewer", enabled=False)
     username = account.username
-    session.delete(account)
+    account.web_enabled = False
+    account.password_hash = None
+    account.subject = None
+    account.source = "local"
     _event(session, "web_account.deleted", username)
 
 
 def list_accounts(session):
-    return session.scalars(select(WebAccount).order_by(WebAccount.username)).all()
+    return session.scalars(select(WebAccount).where(
+        (WebAccount.web_enabled.is_(True)) | WebAccount.password_hash.is_not(None) | WebAccount.subject.is_not(None)
+    ).order_by(WebAccount.username)).all()
 
 
 def login_oidc(session, identity):
     """Create or refresh the account behind an OIDC identity; the role follows the groups on every login."""
     account = session.scalar(select(WebAccount).where(WebAccount.source == "oidc", WebAccount.subject == identity.subject))
     if account is None:
-        if session.scalar(select(WebAccount.id).where(WebAccount.username == identity.username)):
+        account = session.scalar(select(WebAccount).where(WebAccount.username == _username(identity.username)))
+        if account and (account.web_enabled or account.password_hash is not None or account.subject is not None):
             _event(session, "web.login_denied", identity.username, {"reason": "username_taken"})
             session.commit()
             raise WebAuthError("conflict")
-        account = WebAccount(username=identity.username, role=identity.role, source="oidc", subject=identity.subject)
-        session.add(account)
+        if account:
+            account.role, account.source, account.subject, account.web_enabled = (
+                identity.role, "oidc", identity.subject, True
+            )
+        else:
+            account = WebAccount(username=_username(identity.username), role=identity.role, source="oidc",
+                                 subject=identity.subject, web_enabled=True)
+            session.add(account)
         session.flush()
         _event(session, "web_account.created", account.username, {"source": "oidc"})
-    elif not account.enabled:
+    elif not account.enabled or account.status != "enabled":
         _event(session, "web.login_denied", account.username, {"reason": "disabled"})
         session.commit()
         raise WebAuthError("disabled")

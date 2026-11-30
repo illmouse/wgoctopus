@@ -36,6 +36,7 @@ class RecordingReconciler:
 @pytest.fixture
 def api_client(tmp_path, crypto, monkeypatch):
     monkeypatch.setenv("WGOCTOPUS_API_TOKEN", "test-admin-token")
+    monkeypatch.setenv("WGOCTOPUS_AGENT_IMAGE_STORE_DIR", str(tmp_path / "agent-images"))
     url = f"sqlite:///{tmp_path / 'api.db'}"
     upgrade_to_head(url)
     engine = make_engine(url)

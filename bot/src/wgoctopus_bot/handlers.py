@@ -208,7 +208,7 @@ async def create(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     actor = await resolve_actor(update, api)
     if actor and update.effective_message:
         if context.args:
-            result = await handle_input("create_name", {}, actor, api, context.args[0], config)
+            result = await cmd_create(actor, api, config, context.args[0])
         else:
             result = await cmd_create(actor, api, config)
         await render(result, update, context)

@@ -1,6 +1,7 @@
 """Idempotent host provisioning steps executed over SSH (Debian/Ubuntu)."""
 import asyncio
 import hashlib
+import re
 import shlex
 from pathlib import Path
 
@@ -237,10 +238,41 @@ async def image(ctx):
     ex = ctx.executor
     ref = ctx.options.get("image") or ctx.settings.agent_image
     ctx.extra["image"] = ref
-    present = (await ex.run(f"docker image inspect {shlex.quote(ref)} >/dev/null 2>&1", check=False)).rc == 0
-    archive = ctx.options.get("image_archive")
-    if present and not ctx.options.get("force_image"):
-        return "skipped"
+    mode = ctx.options.get("delivery_mode") or (
+        "push" if ctx.options.get("image_archive") else ctx.settings.agent_delivery_mode
+    )
+    if mode not in {"pull", "push"}:
+        raise ProvisionError("delivery_mode must be pull or push")
+    archive = ctx.options.get("image_archive") if mode == "push" else None
+    expected_id = ctx.options.get("expected_image_id")
+    digest_ref = ctx.options.get("image_digest") or (ref if "@sha256:" in ref else None)
+    if digest_ref and not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", digest_ref):
+        raise ProvisionError("image digest must be repository@sha256:<64 lowercase hex>")
+    expected_digest = digest_ref.rsplit("@", 1)[-1] if digest_ref else None
+    inspect_id = f"docker image inspect --format '{{{{.Id}}}}' {shlex.quote(ref)}"
+    async def record_image(image_id):
+        version = ctx.options.get("agent_version")
+        if not version:
+            label = await ex.run(
+                "docker image inspect --format '{{index .Config.Labels \"org.opencontainers.image.version\"}}' "
+                + shlex.quote(ref), check=False,
+            )
+            version = label.out.strip()
+            if version in {"", "<no value>", "<nil>"}:
+                version = image_id
+        ctx.extra.update(agent_image_id=image_id, agent_version=version, image_id=image_id)
+
+    present_id = (await ex.run(inspect_id, check=False)).out.strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", present_id):
+        present_id = ""
+    if present_id and not ctx.options.get("force_image"):
+        if expected_id and present_id == expected_id:
+            await record_image(present_id)
+            return "skipped"
+        if not expected_id and not expected_digest:
+            ctx.log(f"warning: no expected image digest configured; using existing image {present_id}")
+            await record_image(present_id)
+            return "skipped"
     if archive:
         if not Path(archive).is_file():
             raise ProvisionError("image archive not found on the orchestrator")
@@ -249,6 +281,20 @@ async def image(ctx):
     else:
         await ex.run(f"docker pull {shlex.quote(ref)}", timeout=900)
         ctx.log("image pulled")
+    actual_id = (await ex.run(inspect_id)).out.strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", actual_id):
+        raise ProvisionError("docker image inspect did not return a valid image ID")
+    if expected_id and actual_id != expected_id:
+        raise ProvisionError(f"agent image ID mismatch: expected {expected_id}, got {actual_id}")
+    if expected_digest:
+        repo_digests = (await ex.run(
+            f"docker image inspect --format '{{{{join .RepoDigests \" \"}}}}' {shlex.quote(ref)}"
+        )).out.split()
+        if not any(item.endswith("@" + expected_digest) for item in repo_digests):
+            raise ProvisionError(f"agent image digest mismatch: expected {digest_ref}")
+    elif not expected_id:
+        ctx.log(f"warning: no expected image digest configured; loaded image ID {actual_id}")
+    await record_image(actual_id)
 
 
 def agent_command(ctx):
@@ -272,10 +318,11 @@ async def run_agent(ctx):
     ex = ctx.executor
     ref = ctx.extra["image"]
     cmd, mounts = agent_command(ctx)
-    spec = hashlib.sha256(repr((ref, cmd, mounts, hashlib.sha256(ctx.token.encode()).hexdigest())).encode()).hexdigest()
+    spec = hashlib.sha256(repr((ref, ctx.extra.get("image_id"), cmd, mounts,
+                               hashlib.sha256(ctx.token.encode()).hexdigest())).encode()).hexdigest()
     cur = (await ex.run(f"docker inspect -f '{{{{.State.Running}}}} {{{{index .Config.Labels \"wgoctopus.spec\"}}}}' "
                         f"{CONTAINER} 2>/dev/null", check=False)).out.split()
-    if cur == ["true", spec]:
+    if cur == ["true", spec] and not ctx.options.get("agent_update"):
         return "skipped"
     args = ["docker", "run", "-d", "--name", CONTAINER, "--restart", "unless-stopped", "--network", "host",
             "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun", "--label", f"wgoctopus.spec={spec}"]

@@ -168,7 +168,7 @@ def test_role_follows_groups_on_every_login(env, idp):
     assert sign_in(client, idp, groups=["wg-view"]).status_code == 303
     assert client.get("/auth/me").json()["role"] == "viewer"
     with sessions() as s:
-        assert len(s.scalars(select(WebAccount)).all()) == 1
+        assert len(s.scalars(select(WebAccount).where(WebAccount.web_enabled.is_(True))).all()) == 1
 
 
 def test_no_matching_group_is_denied_and_creates_nothing(env, idp):
@@ -178,7 +178,7 @@ def test_no_matching_group_is_denied_and_creates_nothing(env, idp):
     assert "wgoctopus_session" not in r.headers.get("set-cookie", "")
     assert sign_in(client, idp, groups=None).status_code == 403
     with sessions() as s:
-        assert s.scalars(select(WebAccount)).all() == []
+        assert s.scalars(select(WebAccount).where(WebAccount.web_enabled.is_(True))).all() == []
         assert any(e.kind == "web.login_denied" and e.data.get("reason") == "no_role" for e in s.scalars(select(Event)))
 
 
@@ -213,7 +213,7 @@ def test_invalid_id_token_claims_rejected(env, idp, override):
     r = sign_in(client, idp, **override)
     assert r.status_code == 403 and "wgoctopus_session" not in r.headers.get("set-cookie", "")
     with sessions() as s:
-        assert s.scalars(select(WebAccount)).all() == []
+        assert s.scalars(select(WebAccount).where(WebAccount.web_enabled.is_(True))).all() == []
 
 
 def test_token_signed_by_unknown_key_or_weak_alg_rejected(env, idp):

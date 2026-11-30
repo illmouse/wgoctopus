@@ -3,6 +3,7 @@
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import secrets
 from contextlib import contextmanager
@@ -25,9 +26,11 @@ from .models import (
     Peer,
     Placement,
     Probe,
+    User,
     now_utc,
 )
 from .renderer import render_node_state
+from .revision_history import record_revision
 
 PROBE_OWNER = "__probe__"
 
@@ -202,7 +205,7 @@ def _checksum(session, node_id, crypto):
     return hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def bump_revision(session: Session, node_id: int, crypto=None) -> bool:
+def bump_revision(session: Session, node_id: int, crypto=None, *, actor="system", reason="publish") -> bool:
     crypto = _crypto(crypto)
     with _transaction(session):
         row = session.get(NodeRevision, node_id)
@@ -211,16 +214,27 @@ def bump_revision(session: Session, node_id: int, crypto=None) -> bool:
         checksum = _checksum(session, node_id, crypto)
         if row.desired_checksum == checksum:
             return False
+        node = session.get(Node, node_id)
+        if node.pinned:
+            _event(session, "node.revision_blocked_pinned", str(node_id),
+                   {"revision": row.desired_revision, "reason": reason})
+            return False
         row.desired_revision += 1
         row.desired_checksum = checksum
         row.updated_at = now_utc()
+        record_revision(
+            session, node_id, row.desired_revision, checksum,
+            render_node_state(session, node_id, crypto), crypto,
+            actor=actor, reason=reason,
+            keep=int(os.getenv("WGOCTOPUS_REVISION_HISTORY_KEEP", "50")),
+        )
         _event(session, "node.revision", str(node_id), {"revision": row.desired_revision, "checksum": checksum})
         return True
 
 
-def _bump_hops(session, instance_id, crypto=None):
+def _bump_hops(session, instance_id, crypto=None, *, actor="system", reason="publish"):
     for hop_id in session.scalars(select(HopLink.hop_id).where(HopLink.instance_id == instance_id)):
-        bump_revision(session, hop_id, crypto)
+        bump_revision(session, hop_id, crypto, actor=actor, reason=reason)
     _bump_probe_runners(session, instance_id=instance_id, crypto=crypto)
 
 
@@ -327,12 +341,17 @@ def delete_hop_link(session: Session, hop_id, instance_id, crypto=None):
     return True
 
 
-def switch_active(session: Session, instance_id, node_id, crypto=None):
+def switch_active(
+    session: Session, instance_id, node_id, crypto=None, *,
+    actor="system", reason="publish",
+):
     with _transaction(session):
         placements = session.scalars(select(Placement).where(Placement.instance_id == instance_id)).all()
         target = next((p for p in placements if p.node_id == node_id), None)
         if target is None:
             raise ValueError("node has no placement for instance")
+        if any(session.get(Node, item.node_id).pinned for item in placements):
+            raise ValueError("cannot switch placement while a node is pinned")
         previous = sorted((p for p in placements if p.role == "active"), key=lambda p: (-p.weight, p.node_id))
         old_node = session.get(Node, previous[0].node_id) if previous else None
         for placement in placements:
@@ -340,12 +359,12 @@ def switch_active(session: Session, instance_id, node_id, crypto=None):
         _event(session, "instance.switched", str(instance_id),
                {"from": old_node.name if old_node else None, "to": session.get(Node, node_id).name})
     for placement in placements:
-        bump_revision(session, placement.node_id, crypto)
-    _bump_hops(session, instance_id, crypto)
+        bump_revision(session, placement.node_id, crypto, actor=actor, reason=reason)
+    _bump_hops(session, instance_id, crypto, actor=actor, reason=reason)
     return target
 
 
-def add_peer(session: Session, instance_id, name, *, owner=None, crypto=None):
+def add_peer(session: Session, instance_id, name, *, owner=None, crypto=None, bypass_device_limit=False):
     crypto = _crypto(crypto)
     with _transaction(session):
         instance = session.get(Instance, instance_id)
@@ -354,9 +373,25 @@ def add_peer(session: Session, instance_id, name, *, owner=None, crypto=None):
         private, public = generate_keypair()
         used = set(session.scalars(select(Peer.allowed_ip).where(Peer.instance_id == instance_id)).all())
         allowed_ip = next_free_peer_ip(instance.address, used)
+        username = owner.strip().lstrip("@").lower() if owner and owner != PROBE_OWNER else owner
+        owner_user = session.scalar(select(User).where(User.username == username)) if username and username != PROBE_OWNER else None
+        if owner == PROBE_OWNER:
+            owner_user = session.scalar(select(User).where(User.username == "system"))
+        elif owner and owner_user is None and re.fullmatch(r"[a-z0-9_]{1,64}", username):
+            owner_user = User(username=username, role="user", config_limit=3, web_enabled=False)
+            session.add(owner_user)
+            session.flush()
+        if owner_user is None:
+            owner_user = session.scalar(select(User).where(User.role == "admin").order_by(User.id))
+        if owner_user.username != "system":
+            from .service_users import check_instance_access
+            check_instance_access(
+                session, owner_user, instance_id, check_limit=not bypass_device_limit
+            )
+        owner = owner_user.username if owner != PROBE_OWNER else owner
         peer = Peer(instance_id=instance_id, name=name, public_key=public,
                     private_key_enc=crypto.encrypt(private), preshared_key_enc=crypto.encrypt(generate_psk()),
-                    allowed_ip=allowed_ip, owner=owner)
+                    allowed_ip=allowed_ip, owner=owner, user_id=owner_user.id)
         session.add(peer)
         session.flush()
         node_ids = session.scalars(select(Placement.node_id).where(Placement.instance_id == instance_id)).all()
@@ -395,10 +430,29 @@ def import_peer(session: Session, instance_id, name, *, public_key=None, private
             raise ValueError("allowed_ip already exists")
         if session.scalar(select(Peer.id).where(Peer.instance_id == instance_id, Peer.public_key == public_key)):
             raise ValueError("public_key already exists")
+        username = owner.strip().lstrip("@").lower() if owner and owner != PROBE_OWNER else owner
+        owner_user = session.scalar(select(User).where(User.username == username)) if username and username != PROBE_OWNER else None
+        if owner == PROBE_OWNER:
+            owner_user = session.scalar(select(User).where(User.username == "system"))
+        elif owner and owner_user is None and re.fullmatch(r"[a-z0-9_]{1,64}", username):
+            owner_user = User(username=username, role="user", config_limit=3, web_enabled=False)
+            session.add(owner_user)
+            session.flush()
+        if owner_user is None:
+            owner_user = session.scalar(select(User).where(User.role == "admin").order_by(User.id))
+        if owner_user.username not in {"system"} and owner_user.role != "admin":
+            from .models import UserInstanceAccess
+            if session.scalar(select(UserInstanceAccess.id).where(
+                UserInstanceAccess.user_id == owner_user.id,
+                UserInstanceAccess.instance_id == instance_id,
+            )) is None:
+                session.add(UserInstanceAccess(user_id=owner_user.id, instance_id=instance_id,
+                                               device_limit=owner_user.config_limit))
+        owner = owner_user.username if owner != PROBE_OWNER else owner
         peer = Peer(instance_id=instance_id, name=name, public_key=public_key,
                     private_key_enc=crypto.encrypt(private_key) if private_key is not None else "",
                     preshared_key_enc=crypto.encrypt(preshared_key) if preshared_key else "",
-                    allowed_ip=str(address), enabled=enabled, owner=owner)
+                    allowed_ip=str(address), enabled=enabled, owner=owner, user_id=owner_user.id)
         session.add(peer)
         session.flush()
         _event(session, "peer.created", str(peer.id), {"instance_id": instance_id, "allowed_ip": peer.allowed_ip})

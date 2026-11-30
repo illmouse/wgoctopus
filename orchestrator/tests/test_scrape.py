@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from datetime import UTC, datetime
 
 import pytest
@@ -9,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from wgoctopus_orch.api import create_app
 from wgoctopus_orch.config import Settings
 from wgoctopus_orch.metrics import render_metrics
-from wgoctopus_orch.models import Event, Node
+from wgoctopus_orch.models import Event, Node, PeerStats
 from wgoctopus_orch.reconciler import NodeState, Reconciler
 from wgoctopus_orch.transport import DirectHttpTransport
 
@@ -80,6 +81,50 @@ async def test_scrape_success_metrics_and_unknown_peer(session, crypto, fake_age
 
 
 @pytest.mark.asyncio
+async def test_stale_device_read_forces_one_bounded_scrape(session, crypto, fake_agent_factory, monkeypatch):
+    (agent,) = await fake_agent_factory()
+    client, _sessions, rec = setup_api(session, crypto, monkeypatch)
+
+    async def idle_with_loop(stop_event):
+        rec._loop = asyncio.get_running_loop()
+        rec._loop_thread_id = threading.get_ident()
+        await stop_event.wait()
+
+    rec.run = idle_with_loop
+    async def mock_scrape(node_id):
+        return None
+
+    # The API-triggered refresh exercises thread/loop dispatch; scrape persistence
+    # itself is covered by the integration tests above.
+    rec._scrape = mock_scrape
+    with client:
+        node, instance = add_node_and_instance(client, agent, "forced-refresh", "wg-force")
+        assert rec._loop is not None
+        assert rec._loop_thread_id != threading.get_ident()
+        client.post(
+            f"/v1/instances/{instance['id']}/peers", json={"name": "peer"}
+        ).json()
+        rec._stats_refresh_at.clear()
+        assert client.get(f"/v1/instances/{instance['id']}").json()["active_node_id"] == node["id"]
+        refresh_calls = []
+        refresh_results = []
+        original_refresh = rec.refresh_stats_sync
+
+        def tracked_refresh(node_ids, timeout=2.5):
+            refresh_calls.append(tuple(node_ids) if not isinstance(node_ids, int) else node_ids)
+            result = original_refresh(node_ids, timeout)
+            refresh_results.append(result)
+            return result
+
+        rec.refresh_stats_sync = tracked_refresh
+        response = client.get("/v1/devices")
+        assert response.status_code == 200
+        assert refresh_calls
+        assert refresh_results == [True]
+        assert response.json()["items"][0]["stale"] is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["http", "garbage", "timeout"])
 async def test_scrape_failure_is_non_disruptive_and_keeps_previous_data(session, crypto, fake_agent_factory, monkeypatch, mode):
     (agent,) = await fake_agent_factory()
@@ -105,6 +150,8 @@ async def test_scrape_failure_is_non_disruptive_and_keeps_previous_data(session,
         text = render_metrics(db, rec)
         event_kinds = set(db.scalars(select(Event.kind)).all())
         assert db.get(Node, node["id"]).enabled
+        stats = db.get(PeerStats, peer["id"])
+        assert stats.stale and stats.rx_bytes == stats.rx_total == 1
     assert f'wgoctopus_node_scrape_success{{node="scrape-{mode}"}} 0' in text
     assert f'wgoctopus_peer_rx_bytes_total{{node="scrape-{mode}",instance="wg-{mode}",peer="peer"}} 1' in text
     assert "reconcile.error" not in event_kinds and "node.unreachable" not in event_kinds

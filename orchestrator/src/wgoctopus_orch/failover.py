@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import select
 
-from .models import Event, FailoverProposal, HopLink, Instance, Node, Placement, Probe
+from .models import Event, FailoverProposal, HopLink, Instance, Node, NodeObserved, Placement, Probe
 from .renderer import active_placement
 from .service import switch_active
 
@@ -28,12 +28,20 @@ def pick_candidate(session, instance_id, from_node_id, statuses, scrapes):
         node = session.get(Node, placement.node_id)
         scrape = scrapes.get(placement.node_id)
         state = statuses.get(placement.node_id)
-        if (node and node.kind == "awg" and node.enabled and state and
+        observed = session.get(NodeObserved, placement.node_id)
+        if (node and node.kind == "awg" and node.enabled and state and not _is_unhealthy(observed) and
                 _status_value(state) == "IN_SYNC" and scrape and scrape.ok and
                 (interface := scrape.interfaces.get(session.get(Instance, instance_id).name)) and
                 interface.get("up", False)):
             choices.append((placement.weight, placement.node_id))
     return min(choices, key=lambda item: (-item[0], item[1]))[1] if choices else None
+
+
+def _is_unhealthy(observed):
+    """Rows without health data are unknown, not down."""
+    return bool(observed and getattr(observed, "healthy", None) is False and
+                (getattr(observed, "last_seen_at", None) is not None or
+                 getattr(observed, "last_error", None) is not None))
 
 
 class FailoverEngine:
@@ -191,7 +199,9 @@ class FailoverEngine:
             try:
                 with session.begin_nested():
                     switch_active(session, proposal.instance_id, proposal.to_node_id,
-                                  crypto=getattr(self.reconciler, "crypto", None))
+                                  crypto=getattr(self.reconciler, "crypto", None),
+                                  actor=by,
+                                  reason="failover")
                     proposal.state, proposal.decided_at, proposal.decided_by = "executed", _dt(now), by
                     data = {"proposal_id": proposal.id,
                         "instance_id": proposal.instance_id, "from": proposal.from_node_id,
@@ -199,11 +209,11 @@ class FailoverEngine:
                     if actor is not None: data["actor"] = actor
                     session.add(Event(kind="failover.executed", subject=str(proposal.id), data=data))
                 session.commit()
-            except Exception:
+            except Exception as exc:
                 session.rollback()
                 proposal = session.get(FailoverProposal, proposal_id)
                 proposal.state, proposal.decided_at, proposal.decided_by = "failed", _dt(now), by
-                proposal.error = "switch_active failed"
+                proposal.error = str(exc) if isinstance(exc, ValueError) else "switch_active failed"
                 session.add(Event(kind="failover.failed", subject=str(proposal.id), data={"proposal_id": proposal.id}))
                 session.commit()
                 raise

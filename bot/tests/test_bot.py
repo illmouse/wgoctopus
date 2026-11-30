@@ -109,6 +109,20 @@ async def test_rename_authorization_rechecked_and_api_errors_converted():
 
 
 @pytest.mark.asyncio
+async def test_create_prompts_for_accessible_instance():
+    api = FakeApi()
+    api.instances_data.append({"id": 10, "name": "backup"})
+    alice = Actor("alice", 1, "user")
+    picker = await cmd_create(alice, api, CFG)
+    assert isinstance(picker, ShowScreen)
+    assert "cinst:9:device_1" in callbacks(picker.screen)
+    created = await handle_callback("cinst:10:device_1", alice, api, CFG)
+    assert isinstance(created, ShowScreen)
+    assert created.screen.text.startswith("🔹")
+    assert api.devices_data[0]["instance_id"] == 10
+
+
+@pytest.mark.asyncio
 async def test_access_requests_admin_notifications_and_double_decision():
     api = FakeApi()
     deliveries = []

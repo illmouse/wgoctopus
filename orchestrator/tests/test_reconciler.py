@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy.orm import sessionmaker
 
 from wgoctopus_orch.config import Settings
-from wgoctopus_orch.models import Event
+from wgoctopus_orch.models import Event, NodeObserved
 from wgoctopus_orch.push import PushOutcome, PushStatus
 from wgoctopus_orch.reconciler import NodeState, NodeStatus, Reconciler, build_reconciler
 from wgoctopus_orch.service import add_peer, create_instance, create_node, place
@@ -37,10 +37,14 @@ async def test_converges_and_revision_updates_only_placed_nodes(session, fake_ag
     await reconciler.reconcile_once()
     assert [sum(req[0] == "PUT" for req in agent.requests) for agent in agents] == [puts[0] + 1, puts[1]]
     assert all(s.state == NodeState.IN_SYNC for s in reconciler.status().values())
+    observed = session.get(NodeObserved, nodes[1].id)
+    assert observed.last_seen_at is not None
+    assert Reconciler(sessions(session), lambda _: transport, Settings(transport="direct"),
+                      crypto=crypto).status()[nodes[1].id].state == NodeState.IN_SYNC
 
 
 @pytest.mark.asyncio
-async def test_disabled_and_status_is_memory_only(session, fake_agent_factory, crypto):
+async def test_disabled_and_status_is_persisted(session, fake_agent_factory, crypto):
     agent, = await fake_agent_factory()
     node = create_node(session, "disabled", "127.0.0.1", "test", agent_port=agent.port,
                        agent_token=agent.token, enabled=False, crypto=crypto)
@@ -48,7 +52,7 @@ async def test_disabled_and_status_is_memory_only(session, fake_agent_factory, c
     rec = Reconciler(sessions(session), lambda _: DirectHttpTransport(settings, crypto=crypto), settings, crypto=crypto)
     await rec.reconcile_once()
     assert rec.status()[node.id].state == NodeState.DISABLED
-    assert Reconciler(lambda: session, lambda _: None, settings).status() == {}
+    assert Reconciler(sessions(session), lambda _: None, settings).status()[node.id].state == NodeState.DISABLED
 
 
 @pytest.mark.asyncio

@@ -182,7 +182,7 @@ def test_first_admin_from_env(tmp_path, crypto, monkeypatch):
         assert login(client, "root1", "file-password-123456").status_code == 200
         assert login(client, "root1", "different-password-123").status_code == 401
     with sessions() as s:
-        assert len(s.scalars(select(WebAccount)).all()) == 1
+        assert len(s.scalars(select(WebAccount).where(WebAccount.web_enabled.is_(True))).all()) == 1
     engine.dispose()
 
 
@@ -208,7 +208,7 @@ def test_no_first_admin_without_password(tmp_path, crypto, monkeypatch):
     with TestClient(app):
         pass
     with sessions() as s:
-        assert s.scalars(select(WebAccount)).all() == []
+        assert s.scalars(select(WebAccount).where(WebAccount.web_enabled.is_(True))).all() == []
     engine.dispose()
 
 

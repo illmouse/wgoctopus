@@ -4,8 +4,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-import asyncssh
 
+import asyncssh
 import yaml
 from sqlalchemy import select
 
