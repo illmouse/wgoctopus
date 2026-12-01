@@ -86,7 +86,7 @@ def test_force_refresh_is_batched_rate_limited_and_failure_tolerant(session):
     def run_loop():
         reconciler._loop = loop
         reconciler._loop_thread_id = threading.get_ident()
-        ready.set()
+        loop.call_soon(ready.set)
         loop.run_forever()
 
     thread = threading.Thread(target=run_loop)
