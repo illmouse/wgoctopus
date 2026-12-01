@@ -2,11 +2,28 @@
 """Create repeatable, local-only demo records without contacting any nodes."""
 from datetime import UTC, datetime, timedelta
 
+from wgoctopus_orch import service_users
 from wgoctopus_orch.config import database_url
 from wgoctopus_orch.crypto import Crypto
 from wgoctopus_orch.db import make_engine, make_session_factory, upgrade_to_head
-from wgoctopus_orch.models import BotUser, FailoverProposal, HopLink, Instance, Node, Peer, Placement, WebAccount
-from wgoctopus_orch.service import add_peer, create_hop_link, create_instance, create_node, create_probe, place
+from wgoctopus_orch.models import (
+    BotUser,
+    FailoverProposal,
+    HopLink,
+    Instance,
+    Node,
+    Peer,
+    Placement,
+    WebAccount,
+)
+from wgoctopus_orch.service import (
+    add_peer,
+    create_hop_link,
+    create_instance,
+    create_node,
+    create_probe,
+    place,
+)
 from wgoctopus_orch.webauth import create_account
 
 PASSWORDS = {"admin": "dev-admin-password", "operator": "dev-operator-password", "viewer": "dev-viewer-password"}
@@ -27,6 +44,9 @@ def main():
         for username, tg_id, role in (("demo_alice", 10001, "user"), ("demo_bob", 10002, "admin")):
             if not session.query(BotUser).filter_by(username=username).first():
                 session.add(BotUser(username=username, tg_id=tg_id, role=role, config_limit=3, status="enabled"))
+        session.flush()
+        for username, tg_id, role in (("demo_alice", 10001, "user"), ("demo_bob", 10002, "admin")):
+            service_users.ensure_user(session, username, role=role, config_limit=3, tg_id=tg_id)
         primary = session.query(Instance).filter_by(name="awg31").one_or_none()
         legacy = session.query(Instance).filter_by(name="awg20").one_or_none()
         if primary is None:
@@ -46,10 +66,11 @@ def main():
                                mgmt_mode="push", crypto=crypto, egress_interface="lo")
         if hop is None:
             hop = create_node(session, "dev-hop", "127.0.0.1", "dev", kind="hop", mgmt_mode="push",
-                              agent_token="fake-hop", hop_ip="127.0.0.1", crypto=crypto)
+                              agent_token="fake-hop", hop_ip="192.0.2.10", wan_interface="lo", crypto=crypto)
         for instance in (primary, legacy):
             if not session.query(Instance).filter(Instance.id == instance.id).first():
                 continue
+            service_users.grant_instance_access(session, "demo_alice", instance.id)
             if not session.query(Placement).filter_by(instance_id=instance.id, node_id=edge.id).first():
                 place(session, instance.id, edge.id, "active", crypto=crypto)
             if not session.query(Placement).filter_by(instance_id=instance.id, node_id=spare.id).first():
