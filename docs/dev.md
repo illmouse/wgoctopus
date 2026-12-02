@@ -1,6 +1,6 @@
 # Local development
 
-Agent development requires Go 1.24 and Docker for image builds. The orchestrator remains a skeleton.
+Agent development requires Go 1.24 and Docker for image builds.
 
 ## Prerequisites and checks
 
@@ -14,7 +14,25 @@ make agent-image
 bash -n scripts/ship-image.sh
 ```
 
-Without `jsonschema`, `schema-check` reports a warning and checks that the example is valid JSON only. The image targets are placeholders until their implementation stages.
+Without `jsonschema`, `schema-check` reports a warning and checks that the example is valid JSON only.
+
+## Unit tests and lint
+
+Run these sequentially. Each `*-test` and `*-lint` target runs in Docker (Python 3.12) except `agent-test`, which runs `go test -race ./...` locally:
+
+```sh
+make agent-test
+make orch-test   # pytest with migrations and coverage; fails below 85%
+make orch-lint
+make bot-test    # pytest with coverage; fails below 85%
+make bot-lint
+```
+
+## Local orchestrator stand
+
+Run `make orch-dev` (Python 3.12+; Docker is the fallback). It creates `orchestrator/.venv`, uses the SQLite database `orchestrator/.dev/dev.db`, applies migrations, seeds dev data, and starts Uvicorn with auto-reload on `http://127.0.0.1:8080`. To reset data, stop the server and delete `orchestrator/.dev/dev.db`.
+
+Local accounts: `admin / dev-admin-password`, `operator / dev-operator-password`, `viewer / dev-viewer-password`. These secrets are fixed and unsafe for external access. OIDC and Telegram are not configured, and the stand does not run real SSH commands against test services or nodes.
 
 ## End-to-end agent test
 

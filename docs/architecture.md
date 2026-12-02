@@ -22,8 +22,8 @@ The agent accepts `--apply-timeout` (default `60s`) to bound how long its manage
 - **Agent:** one per node, managing N AWG interfaces alongside `amneziawg-go`. It accepts declarative state over an authenticated management API, applies incremental UAPI changes, sets up tunnel addresses and forwarding/NAT rules, persists last applied state, and restarts a failed daemon.
 
 On shutdown, the agent stops managed daemons but leaves its owned iptables rules in place. This avoids unnecessary firewall changes during process shutdown; the next boot idempotently reconciles rules to the persisted desired state.
-- **Management WireGuard:** planned small sidecar establishing management tunnels to nodes and hops. Management connectivity establishes node liveness only, not client-path health.
-- **Hop:** planned statically configured UDP DNAT forwarder. The orchestrator selects a backend; switching requires conntrack cleanup.
+- **Management:** over SSH, not a management WireGuard. The orchestrator pushes to agents through an SSH tunnel (`push`), or agents dial in and reverse-forward their API (`pull`). Management connectivity establishes node liveness only, not client-path health.
+- **Hop:** UDP DNAT forwarder implemented in the agent (`internal/hop`, `--hop-enabled`). The orchestrator selects a backend; switching requires conntrack cleanup.
 
 ### Hop mode
 
@@ -42,7 +42,7 @@ Candidates are enabled AWG standby placements with `IN_SYNC` node status and a s
 1. An operator or bot/UI updates desired configuration through the orchestrator API.
 2. The orchestrator validates and stores it, renders a complete per-node state with a monotonic revision, and pushes it to the node agent.
 3. The agent compares desired state with live device state, applies changes through AWG UAPI without replacing all peers, and reports applied revision/checksum.
-4. Agents expose health and Prometheus metrics. The orchestrator uses management-WireGuard reachability for node liveness. A synthetic peer probed through the hop endpoint is planned to verify the client path.
+4. Agents expose health and Prometheus metrics. `HealthChecker` polls each enabled node's agent `GET /healthz` every `WGOCTOPUS_HEALTH_INTERVAL` (default 15 s). A node is marked unhealthy after `WGOCTOPUS_HEALTH_FAIL_THRESHOLD` (default 3) consecutive failures and recovers on the next success; the result is stored in `node_observed` (`healthy`, `last_error`, `last_seen_at`). A synthetic probe peer, probed through the hop endpoint, verifies the client path.
 
 All nodes of one logical server share the same server keys, peers, and obfuscation settings. Failover therefore requires clients to re-handshake; sessions are not replicated. Active/standby comes first. Active-active with hop selection by client source IP using nftables `jhash` is a later option.
 
@@ -57,9 +57,9 @@ If an agent already holds the desired revision but the orchestrator has no match
 | Failure | Effect | Recovery / limitation |
 | --- | --- | --- |
 | Orchestrator unavailable | Existing data plane continues on last applied state; peer edits and automatic failover stop. | Agent retains persisted state; reconcile when control plane returns. |
-| Agent or AWG daemon exits | That node's interfaces become unavailable. | Agent restarts the daemon; orchestrator detects loss and may later fail over. |
+| Agent or AWG daemon exits | That node's interfaces become unavailable. | Agent restarts the daemon; orchestrator detects loss through health checks and failover may switch instances. |
 | Management tunnel unavailable | Node cannot be managed or confirmed live over the management path. | Does not itself prove client traffic is broken; investigate separately. |
-| Hop backend failure | Client traffic through that hop fails. | Probe the client path; later switch backend and flush conntrack. |
+| Hop backend failure | Client traffic through that hop fails. | The probe detects the failure; failover switches the backend and flushes conntrack. |
 | Orchestrator store lost | Central desired state is lost. | Back up the orchestrator store; node backups are unnecessary. |
 | Obfuscation S/H parameters changed | Existing client compatibility is broken. | Treat as a dangerous change and require explicit acknowledgement. |
 

@@ -70,7 +70,7 @@ Install with `pip install .` and run `WGOCTOPUS_MASTER_KEY=<fernet-key> WGOCTOPU
 | `WGOCTOPUS_WEB_ADMIN_USERNAME` | admin | Username for first-admin bootstrap |
 | `WGOCTOPUS_WEB_ADMIN_PASSWORD` / `_FILE` | unset | Optional first-admin password; file takes precedence |
 
-Set `WGOCTOPUS_MASTER_KEY` or `WGOCTOPUS_MASTER_KEY_FILE` and configure DB/transport using the existing settings. `mgmt_mode=pull` is accepted for compatibility but is not implemented by the reconciler.
+Set `WGOCTOPUS_MASTER_KEY` or `WGOCTOPUS_MASTER_KEY_FILE` and configure DB/transport using the existing settings. `mgmt_mode` is `push`, `pull`, or `auto`. `pull` nodes connect to the pull listener (`WGOCTOPUS_PULL_LISTEN`) and are reconciled through their reverse tunnel; `auto` uses the orchestrator-initiated SSH tunnel and falls back to pull. See `make e2e-orch-pull`.
 
 Offline AmneziaWG and wg-easy imports are available with `python -m wgoctopus_orch import`; see [`docs/import.md`](../docs/import.md). 5.4a import tooling is done; applying to the real DB and cutover are pending. Imports never place instances on nodes.
 # Telegram callback environment

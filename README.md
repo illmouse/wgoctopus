@@ -7,16 +7,17 @@
 
 # wgoctopus
 
-An early-stage orchestrator for fleets of AmneziaWG (AWG 3.1) nodes and UDP hop forwarders. It keeps the desired configuration centrally, renders and reconciles node state, and monitors liveness. Nodes are stateless: a fresh node receives its complete desired state from the orchestrator.
+An orchestrator for fleets of AmneziaWG (AWG 3.1) nodes and UDP hop forwarders. It keeps the desired configuration centrally, renders and reconciles node state, monitors liveness, and fails instances over to standby nodes. Nodes are stateless: a fresh node receives its complete desired state from the orchestrator.
 
-**Status: early development, local only.** No production deployment is supported yet.
+**Status: pre-production.** Feature-complete for local and staging use; no production deployment is supported yet.
 
 ## Components
 
-- **Agent** — Go service colocated with `amneziawg-go`; manages multiple AWG interfaces through UAPI and exposes an authenticated management API.
-- **Orchestrator** — Python/FastAPI service and SQLite store; owns configuration, rendering, reconciliation, monitoring, and the initial bot module.
-- **Management WireGuard** — planned sidecar for management connectivity to nodes and hops.
-- **Hop** — planned UDP DNAT forwarder, controlled by the orchestrator.
+- **Agent** — Go service colocated with `amneziawg-go`; manages multiple AWG interfaces through UAPI, runs the UDP hop forwarder (`--hop-enabled`), and exposes an authenticated management API. Supports push and pull management modes.
+- **Orchestrator** — Python/FastAPI service with a SQLite store; owns configuration, rendering, reconciliation, health checks, synthetic probes, failover, alerts, the REST API (`/v1`), and the web UI.
+- **Bot** — optional Telegram bot module (`bot/`, python-telegram-bot) for chat-based management.
+- **Management** — over SSH, not a management WireGuard. The orchestrator pushes to agents through an SSH tunnel, or agents dial in with an outbound reverse tunnel (pull mode).
+- **Hop** — UDP DNAT forwarder implemented in the agent (`internal/hop`), with backend switching controlled by the orchestrator.
 
 ```text
                      +---------------------------+
@@ -41,18 +42,22 @@ Requirements: Make, Python 3, and optionally `jsonschema` for schema validation.
 ```sh
 make help
 make schema-check
-make agent-image                 # placeholder until implementation
-make orchestrator-image          # placeholder until implementation
+make agent-test
+make orch-test
+make orch-dev                    # local orchestrator on http://127.0.0.1:8080
+make agent-image
+make orchestrator-image
 make ship IMAGE=example:tag HOST=user@host
 ```
 
 ## Repository layout
 
-- `agent/` — planned Go agent
-- `orchestrator/` — planned API and control plane
+- `agent/` — agent Dockerfile and README; Go sources are in `cmd/` and `internal/`
+- `orchestrator/` — FastAPI control plane, web UI, migrations, and tests
+- `bot/` — Telegram bot module
 - `schema/` — desired-state contract and example
-- `docs/` — architecture, schema, development, and roadmap
-- `deploy/` — future deployment assets
+- `docs/` — architecture, schema, local development (`dev.md`), and roadmap
+- `deploy/` — example k3s manifests and bootstrap example; not yet deployable as written (see `docs/roadmap.md`)
 - `scripts/` — local development helpers
 
 ## License
