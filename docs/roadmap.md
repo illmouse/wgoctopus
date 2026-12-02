@@ -2,12 +2,12 @@
 
 The data plane must remain independent of orchestrator availability. Back up the orchestrator store; node backups are not required. Active-active would use hop-side nftables `jhash` selection by client source IP.
 
-Last assessment: 2026-12-02. Status: feature-complete for local/staging use; **not yet production-ready** (k3s assets, backup/restore and rollout procedures are open, see Stages 7.6 and 8).
+Last assessment: 2026-12-02. Status: feature-complete for local/staging use; **not yet production-ready** (production-readiness gaps are backup/restore and rollout procedures, see Stage 8). Deployment manifests are intentionally out of scope: each operator deploys their own.
 
 ## Resume here (handoff for a new session)
 
-- Baseline at the assessment commit: all suites green (see Next tasks, item 1). Working tree was clean after the commit.
-- Next step: pick up **P0 item 2** (make `deploy/k3s` deployable), then **P0 item 3** (backup and restore). The concrete defects are listed under "7.6 k3s deployment assets (partial)" below.
+- Baseline at the assessment commit: all suites green (see Next tasks, item 2). Working tree was clean after the commit.
+- Done since the assessment: **P0 persistent SSH sessions to nodes** (item 1 below). Next step: pick up **P0 item 4** (backup and restore). Frame backup as app-level tooling and docs (SQLite online backup command/CLI, master key handling, restore doc and drill), not an orchestrator-specific CronJob. Deployment manifests are out of scope.
 - How to verify: `make agent-test`, `make orch-test` (about 6 minutes), `make orch-lint`, `make bot-test`, `make bot-lint`; run them sequentially. The e2e targets need a real host (`HOST=root@host`).
 - Context: stage details live in [plan-users-access.md](plan-users-access.md), the data model in [orchestrator-data-model.md](orchestrator-data-model.md), the UI design in [web-ui.md](web-ui.md), and local setup in [dev.md](dev.md).
 - Known doc/code discrepancies to fix along the way: `HealthChecker` writes `node_observed.healthy`, `last_error` and `last_seen_at`, while `node_observed.state` is written by the reconciler (`reconciler.py`), not by the health checker; the roles inconsistency in item 8a.
@@ -24,7 +24,6 @@ Last assessment: 2026-12-02. Status: feature-complete for local/staging use; **n
 | Web UI (Tabler, bootstrap YAML, SSH provisioning, local auth + OIDC, i18n catalog en) | Done |
 | Users/access plan stages A-G (health, unified users, instance access, peer stats, revision history, UI fixes, agent image delivery) | Done |
 | Import of existing instances: tooling | Done; applying to the real DB and cutover pending |
-| k3s deployment assets (7.6) | Partial: manifests exist but are not deployable as written |
 | Production operations (8) | Not started |
 
 ## Stage 3.5 — REST API and container
@@ -44,7 +43,7 @@ Last assessment: 2026-12-02. Status: feature-complete for local/staging use; **n
    - 6.1 Bot users/requests/devices API; 6.2 legacy `users.db` importer; 6.3a bot user flows; 6.3b admin screens.
 7. **Admin web UI and unattended setup:** design in [web-ui.md](web-ui.md).
    - 7.1 bootstrap YAML; 7.2 SSH provisioning (real-host e2e 22 PASS); 7.3 web auth; 7.4a-d Jinja+HTMX admin pages; 7.5 OIDC and group-to-role mapping: done.
-   - 7.6 k3s deployment assets and documented setup: **partial** (see below).
+   - Deployment manifests are intentionally out of scope (each operator deploys their own); see [deploy/README.md](../deploy/README.md).
 8. **Production operations:** not started.
 
 ## Users, access, stats and health (plan: [plan-users-access.md](plan-users-access.md))
@@ -61,15 +60,6 @@ All stages are done and shipped in migrations 0016-0021:
 
 ## Open items per stage
 
-### 7.6 k3s deployment assets (partial)
-
-- `deploy/k3s/orchestrator.yaml` uses a placeholder image (`ghcr.io/example/...`).
-- Required env is not set: `WGOCTOPUS_MASTER_KEY(_FILE)`, SSH key and known hosts, `PULL_LISTEN`, OIDC, `WEB_COOKIE_SECURE`.
-- Service listens on 8080 while `deploy/README.md` and `bot.yaml` assume port 80 (`ORCH_URL`, `port-forward svc/wgoctopus 8080:80`).
-- Orchestrator and bot secrets are created with independent random `WGOCTOPUS_API_TOKEN` values, so the bot cannot authenticate; use a single shared token.
-- No ingress/TLS, no `securityContext`, resource limits or NetworkPolicy on the orchestrator; no kustomization.
-- `BOT_INSTANCE` TODO in `bot.yaml`.
-
 ### 5.4 Import cutover
 
 - Apply the legacy import to the real DB, verify peers against live nodes, and cut over.
@@ -83,16 +73,26 @@ All stages are done and shipped in migrations 0016-0021:
 
 ## Next tasks (priority order)
 
-1. **P0 — Keep suites green (baseline 2026-12-02).** Agent (`go test -race`) all pass; orchestrator 531 tests, 91% coverage (floor 85%), `ruff` clean; bot 98 tests, 93% coverage. One orchestrator test was red because it read private `Fernet` fields (broken by the Rust-backed `cryptography`); fixed by passing the key through a `master_key` fixture. Remaining: `make bot-lint`, `orch-test` takes about 6 minutes (consider `pytest-xdist` or splitting), and `webui.py` has the lowest coverage (76%).
-2. **P0 — Make `deploy/k3s` deployable (7.6).** Fix port/token/env mismatches above, real image references (GHCR), master key and SSH secrets, hardening, optional ingress. Validate on a real k3s with `kubectl apply --dry-run=server` and a smoke run.
-3. **P0 — Backup and restore (8).** Backup CronJob (SQLite online backup + master key handling), restore procedure doc, and a tested restore drill.
-4. **P1 — Import cutover (5.4).** Rehearse on a copy of the real data, then perform cutover with a rollback plan.
-5. **P1 — Production monitoring (8).** Prometheus alert rules (node unreachable, handshake stale, probe down, failover events, store/backup age) and a Grafana dashboard.
-6. **P1 — Rollout runbook (8).** Upgrade order, migration policy, agent image rollout via Stage G, rollback.
-7. **P2 — Web self-service for the `user` role.** Verify and complete the "my devices" pages (open question in the plan).
-8. **P2 — Migration test on real-data copy.** Evidence for merge of users and `owner` backfill (0017).
-8a. **P2 — Roles consistency.** `service_users.ensure_user` accepts only `admin`/`user` while the model and migration allow `admin`/`operator`/`viewer`/`user`; the "admin requires a linked identity" rule is enforced on create but not on role update; drop the `BotUser`/`WebAccount` aliases in `models.py` once callers migrate.
-9. **P2 — CI gaps.** Add workflows for the schema check and Go lint/test; run e2e in a manual workflow.
-10. **P2 — i18n.** Add the ru catalog for the web UI (only en exists; bot already has ru/en).
-11. **P3 — Persist failover down-timers; evaluate active-active (hop-side `jhash`).**
-12. **P3 — Housekeeping.** Remove the empty `cmd/uapi-probe` and `agent/` leftovers if unused, refresh the stale "Facts about current code" section in the plan.
+1. **P0 — Persistent SSH sessions to nodes (done).** One long-lived SSH connection per push-mode node (`ssh_pool.py`) reused by health, reconcile, scrape and stats refresh instead of about 8 fresh logins per node per minute (which flooded sshd/fail2ban). Per-node connect lock, shared reconnect backoff (`SshBackoffError`, 5 s to 300 s with jitter), tightened keepalives, hung-connection detection and a liveness watchdog, per-node `wgoctopus_ssh_*` metrics and an in-memory `ssh_connection` field on the node API. Env: `WGOCTOPUS_SSH_KEEPALIVE_INTERVAL`, `WGOCTOPUS_SSH_KEEPALIVE_COUNT`, `WGOCTOPUS_SSH_WATCHDOG_INTERVAL`. Pull mode and provisioning are unchanged.
+2. **P0 — Keep suites green (baseline 2026-12-02).** Agent (`go test -race`) all pass; orchestrator 531 tests, 91% coverage (floor 85%), `ruff` clean; bot 98 tests, 93% coverage. One orchestrator test was red because it read private `Fernet` fields (broken by the Rust-backed `cryptography`); fixed by passing the key through a `master_key` fixture. Remaining: `make bot-lint`, `orch-test` takes about 6 minutes (consider `pytest-xdist` or splitting), and `webui.py` has the lowest coverage (76%).
+3. Removed: out of scope (deployment manifests are not shipped).
+4. **P0 — Backup and restore (8).** App-level tooling and docs: SQLite online backup command/CLI, master key handling, restore procedure doc, and a tested restore drill.
+5. **P1 — Import cutover (5.4).** Rehearse on a copy of the real data, then perform cutover with a rollback plan.
+6. **P1 — Provisioning: fail2ban ignoreip.** Add the orchestrator address to the fail2ban jail `ignoreip` (`provision_steps.py` ~164-168), configurable. Not implemented.
+6a. **P1 — Provisioning: restrict node SSH access.** Reduce the damage of a leaked orchestrator SSH key: restricted `authorized_keys` (`restrict`, `permitopen` only to the agent port, no shell), a separate key per node; evaluate short-lived SSH certificates from an own CA later. Pairs with the `ignoreip` item; see the analysis in configuration.md.
+7. **P1 — Production monitoring (8).** Prometheus alert rules (node unreachable, handshake stale, probe down, failover events, store/backup age) and a Grafana dashboard.
+8. **P1 — Rollout runbook (8).** Upgrade order, migration policy, agent image rollout via Stage G, rollback.
+8a. **P1 — Configuration in the UI (zero-env start + full bootstrap).** Implement the [configuration principle](architecture.md#configuration-principle). Classification, decisions and pitfalls: [configuration.md](configuration.md). Stages, in order:
+    - 8a.1 Envelope encryption: `crypto_keys` table, DEK/KEK, canary, KEK providers, old key becomes DEK, `rotate-master-key` and key export CLI. Test migration on a copy of real data.
+    - 8a.2 Settings registry (per-key specs), generic `settings` table, `settings_history` and `settings.changed` event, `env` > database > default resolution with source badges; live accessor replacing the frozen `Settings` singleton (also fix direct `from_env()`/`os.getenv` readers); migrate `failover_settings`.
+    - 8a.3 Zero-env start and setup mode: one-time setup token, setup ends once an admin exists; fix `WEB_ADMIN_PASSWORD` overwriting UI password changes.
+    - 8a.4 Named, hashed API tokens (UI-managed; `WGOCTOPUS_API_TOKEN` stays as a locked token); SSH keys encrypted in the database.
+    - 8a.5 Settings API and UI page (source badges, locks, restart markers, secret placeholders); fuller bootstrap `settings:` section (seed once).
+    - Open before or during: self-lockout protection, shadowed DB value display, backup design (blocks P0 backup/restore).
+9. **P2 — Web self-service for the `user` role.** Verify and complete the "my devices" pages (open question in the plan).
+10. **P2 — Migration test on real-data copy.** Evidence for merge of users and `owner` backfill (0017).
+10a. **P2 — Roles consistency.** `service_users.ensure_user` accepts only `admin`/`user` while the model and migration allow `admin`/`operator`/`viewer`/`user`; the "admin requires a linked identity" rule is enforced on create but not on role update; drop the `BotUser`/`WebAccount` aliases in `models.py` once callers migrate.
+11. **P2 — CI gaps.** Add workflows for the schema check and Go lint/test; run e2e in a manual workflow.
+12. **P2 — i18n.** Add the ru catalog for the web UI (only en exists; bot already has ru/en).
+13. **P3 — Persist failover down-timers; evaluate active-active (hop-side `jhash`).**
+14. **P3 — Housekeeping.** Remove the empty `cmd/uapi-probe` and `agent/` leftovers if unused, refresh the stale "Facts about current code" section in the plan.

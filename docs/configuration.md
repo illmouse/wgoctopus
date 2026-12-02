@@ -1,0 +1,180 @@
+# Configuration
+
+The rules are in [architecture.md](architecture.md#configuration-principle): everything is configurable in the UI; ENV values are shown but locked; BOOTSTRAP only seeds; precedence is `env` > database > default.
+
+This page classifies the current settings (audit of 2026-12-02) and describes the planned implementation. **Status: the principle is not implemented yet.** Today everything below is read from ENV once at startup, except the failover group.
+
+## Classes
+
+| Class | Meaning | UI behaviour |
+| --- | --- | --- |
+| **A. Env-only** | Needed before the database is usable. Cannot live in the database. | Read-only, badge `env (required at startup)`. |
+| **B. Live** | Safe to change at runtime; consumers read the value at use time. | Editable unless supplied by ENV. Applies immediately. |
+| **C. Restart** | Editable and stored, but consumers capture it in a constructor, task or listener. | Editable unless supplied by ENV. Marked "applies after restart" (later: re-create the component). |
+| **S. Secret** | Token, password or key. | Never displayed: shows `set`/`not set` and source. Database copy is encrypted with the master key. |
+
+## Classification
+
+### A. Env-only
+
+Decision (zero-env start): the set that cannot live in the database is only what is needed to find and open it. All of them have defaults, so none is required.
+
+- `WGOCTOPUS_DATABASE_URL` (default: SQLite file in the data directory), the data directory itself, `WGOCTOPUS_MASTER_KEY(_FILE)` (default: generated into a `0600` file in the data directory on first run), `WGOCTOPUS_SCHEMA_PATH`, `WGOCTOPUS_MIGRATIONS_PATH`, `WGOCTOPUS_ALEMBIC_CONFIG`, `WGOCTOPUS_AUTO_MIGRATE`, `WGOCTOPUS_BOOTSTRAP_FILE`, `WGOCTOPUS_BOOTSTRAP_APPLY`.
+
+Moved out of class A by the zero-env decision (stored in the database, class C, ENV still overrides): `API_HOST`, `API_PORT` (read from the database before the server binds; default `0.0.0.0:8080` in the container image), `API_ALLOW_NO_AUTH`, `RECONCILER_ENABLED`, `API_DOCS`, `AGENT_IMAGE_STORE_DIR`, and the API token. The API token becomes a set of named API tokens (hashed, created and revoked in the UI; `WGOCTOPUS_API_TOKEN` stays as a locked, always-valid token when set). See "Zero-env start" below.
+
+### B. Live (easy: read through an accessor)
+
+- Reconcile and health: `RECONCILE_INTERVAL`, `RECONCILE_CONCURRENCY`, `RECONCILE_MAX_BACKOFF`, `RECONCILE_BLOCKED_RECHECK`, `RECONCILE_NODE_TIMEOUT`, `HEALTH_INTERVAL`, `HEALTH_FAIL_THRESHOLD`, `AGENT_REQUEST_TIMEOUT`.
+- Scrape, probe, retention: `SCRAPE_ENABLED`, `SCRAPE_TIMEOUT`, `STATS_RETENTION_DAYS`, `REVISION_HISTORY_KEEP`, `PROBE_STALE_SECONDS`, `PROBE_GRACE_SECONDS` (the status tracker takes them in its constructor; needs a small change), `METRICS_PUBLIC`.
+- SSH: `SSH_CONNECT_TIMEOUT`, `SSH_TOFU`, `SSH_KNOWN_HOSTS`, `TRANSPORT`.
+- Agent delivery: `AGENT_IMAGE`, `AGENT_DELIVERY_MODE`.
+- Web: `WEB_COOKIE_SECURE`, `WEB_ADMIN_USERNAME`, `CLIENT_ENDPOINT_HOST` (already read per request).
+- Failover group: `FAILOVER_MODE`, `FAILOVER_DOWN_SECONDS`, `FAILOVER_PROPOSAL_TTL`, `FAILOVER_COOLDOWN`, `FAILOVER_EVAL_INTERVAL`. **Already implemented** (table `failover_settings`, locked when present in the environment); this is the template for the rest.
+
+### C. Restart (stored and editable, applies after restart at first)
+
+- SSH pool: `SSH_KEEPALIVE_INTERVAL`, `SSH_KEEPALIVE_COUNT`, `SSH_WATCHDOG_INTERVAL` (used at connect and task creation).
+- Alerts: `ALERTS_ENABLED`, `ALERT_KINDS`, `ALERT_DELAY_SECONDS`, `ALERT_MAX_PER_MINUTE`, `ALERT_POLL_SECONDS`.
+- Telegram: `TELEGRAM_CHAT_ID`, `TELEGRAM_API_BASE`, `TELEGRAM_BUTTONS`, `TELEGRAM_FAILOVER_BUTTONS`, `TELEGRAM_ALLOWED_USER_IDS`, `TELEGRAM_POLL_TIMEOUT`.
+- Web sessions: `WEB_ENABLED`, `WEB_SESSION_TTL`, `WEB_SESSION_IDLE`.
+- OIDC: `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_REDIRECT_URL`, `OIDC_SCOPES`, `OIDC_GROUPS_CLAIM`, `OIDC_USERNAME_CLAIM`, `OIDC_ROLE_MAP`.
+- Pull server: `PULL_LISTEN`, `PULL_HOST_KEY_FILE`, `PULL_LOGIN_TIMEOUT` (the listener is bound at start).
+
+### S. Secrets
+
+`TELEGRAM_TOKEN`, `WEB_ADMIN_PASSWORD`, `OIDC_CLIENT_SECRET`, `SSH_KEY_FILE` / `SSH_KEY_PASSPHRASE_FILE` (paths today; later the key itself, encrypted in the database), `API_TOKEN`.
+
+### Bot and agent
+
+The bot (`BOT_TOKEN`, `ORCH_URL`, `ORCH_TOKEN`, `BOT_INSTANCE`, `ADMIN_USERNAMES`, `USERNAMES`, `DEFAULT_CONFIG_LIMIT`, `BOT_LOG_LEVEL`) and the Go agent (`WGOCTOPUS_LISTEN`, `_TOKEN`, `_STATE_DIR`, `_HOP_ENABLED`, `_PULL_*`) are separate processes with no database and no UI of their own. They stay ENV-only; this principle covers the orchestrator.
+
+## Known inconsistencies to fix
+
+- `WGOCTOPUS_WEB_ADMIN_PASSWORD` is re-applied at every startup and overwrites a password changed in the UI. Under the principle it is a locked value while present in ENV; the UI password change must be refused while it is set.
+- `api.py:~842` and `metrics.py:47` call `Settings.from_env()` directly and would ignore database values. `service.py:~229` reads `REVISION_HISTORY_KEEP` through `os.getenv`, duplicating `Settings`.
+- Failover "locked" means "present in `os.environ`", with no source badge in the UI.
+- Whether bootstrap rows edited in the UI are overwritten on restart is not fully traced in `bootstrap.py`; verify (this concerns entities, not settings).
+
+## Planned implementation
+
+1. **Registry.** Split `Settings.from_env()` into per-key specs: name, type, default, validator, secret flag, class (A/B/C), group, description. The "auto" derivations (`ALERTS_ENABLED`, button modes) become explicit resolution functions.
+2. **Storage.** A generic `settings` table (key, JSON value, updated_at, updated_by); secrets encrypted with the master key. Generalise the `failover_settings` approach; migrate that table into it.
+3. **Resolution.** `get(key)` returns value and source (`env`, `ui`, `bootstrap`, `default`). A `*_FILE` variable counts as `env`. Bootstrap `settings:` values are seeded once (insert if absent), tagged `bootstrap` until edited.
+4. **Live access.** Replace the frozen singleton with a holder; consumers call it at use time. Redirect the direct `from_env()` / `os.getenv` readers. Class C components first read at startup, later re-created on change.
+5. **API and UI.** `GET/PUT /api/v1/settings` (writes to locked keys return 409 with the source). A settings page grouped as above, with source badges, lock icons, restart markers and secret placeholders. Admin role only.
+6. **Docs and tests.** Per-key tests for precedence; update `deploy/README.md` so it states that ENV is optional apart from class A.
+
+## Decisions
+
+1. API token: configurable in the UI (named, hashed tokens). The app must start with no ENV and be fully configured in the UI, and also support a maximally complete bootstrap (bootstrap file plus ENV produce a ready instance).
+2. SSH keys: stored in the database, encrypted with the master key.
+3. Settings change history: **option B** (dedicated `settings_history` table) plus a `settings.changed` event with the key and actor but no values. See the options below.
+4. First-run takeover: **accepted** mitigation (one-time setup token in the log and in a `0600` file; setup mode ends once an admin exists).
+
+### Status of the other pitfalls
+
+| Pitfall | Status |
+| --- | --- |
+| Master key next to the database | **Decided: envelope encryption** (see "Master key: accepted decisions" at the end). Original note: needed a separate analysis (threat model, alternatives such as ENV-only, OS keyring, external KMS, passphrase-derived key). Until decided, the canary check and the "never auto-generate over existing encrypted data" rule stay as design constraints. |
+| Self-lockout through the UI | **Open.** To be examined separately (which keys are lockout-prone, confirmation or auto-revert, CLI recovery). |
+| Backups hold everything (DB plus key) | **Deferred.** To be worked out separately; the P0 backup/restore task waits for the master key decision. |
+| Removed ENV reveals an old DB value | **Open.** Needs more thought: the shadowed-value display is a proposal, not a decision. |
+
+## Zero-env start: pitfalls
+
+| Risk | Why it matters | Mitigation |
+| --- | --- | --- |
+| **First-run takeover** | An unconfigured app has no admin. Whoever reaches the port first creates the admin. | Setup mode prints a one-time setup token to the log and to a `0600` file in the data directory; the setup form requires it. Setup mode ends as soon as an admin exists. `API_ALLOW_NO_AUTH` is never implied by an empty config. |
+| **Master key next to the database** | A generated key file beside the SQLite file protects only against a leak of the database file alone (for example a DB-only backup). It is not a defence against host compromise. | Say so in the docs. Back up the key separately from the DB. Allow `MASTER_KEY(_FILE)` from ENV for operators who want it elsewhere. |
+| **Lost or regenerated key** | If the data volume is ephemeral but the DB persists (or the reverse), a freshly generated key cannot decrypt stored secrets, and silently generating a new one destroys them. | Store a key canary (a known value encrypted with the key) in the DB. On start: key present and canary decrypts, continue; DB has secrets but no usable key, **refuse to start** with a clear message; never auto-generate when the DB already holds encrypted values. |
+| **Key rotation** | One master key for everything, no way to change it. | Provide a `rotate-master-key` command that re-encrypts all secrets in one transaction, with the old key supplied explicitly. |
+| **Self-lockout through the UI** | Wrong `cookie_secure` over plain HTTP, a bad bind address or port, disabling local login before OIDC works, or a revoked last API token can make the UI unreachable. | Validators with ranges; a confirmation step for lockout-prone keys; a CLI recovery command (`reset-admin`, `reset-token`); and ENV overrides always win, so the operator can pin a safe value from outside. |
+| **Bind address and port in the DB** | The server must read them before it starts listening. A change needs a restart, and the app cannot restart itself in a container. | Read the DB early (before binding). Mark the keys "restart required"; exit cleanly and rely on the supervisor. Keep an ENV override. |
+| **API token rotation breaks clients** | The bot and scripts use one token. | Several named tokens at once with an overlap window; hashed storage; show the value once at creation. |
+| **Removed ENV reveals an old value** | A DB value may have been stale for months behind a locked ENV value. Removing the variable silently changes behaviour. | The UI shows the shadowed DB value next to the locked ENV value ("becomes X when the variable is removed"). Do not copy ENV values into the DB. |
+| **Backups now hold everything** | The database holds all secrets, so the DB backup and the key become one critical unit. | The backup and restore task (P0) must handle the key and the canary together, and the restore drill must start the app with the restored pair. |
+| **Secret leakage** | Secrets in API responses, logs, error pages, settings history or bootstrap files. | Write-only secret fields; log redaction; history records "changed" markers, never values; bootstrap secrets only through `{env:}` / `{file:}` references. |
+
+## Zero-env vs pre-configured: pros and cons
+
+| | Zero-env (configure in the UI) | Pre-configured (ENV and bootstrap) |
+| --- | --- | --- |
+| Pros | Nothing to prepare; a single image and a volume are enough; secrets never appear in manifests; easy to try out. | Reproducible and automatable; no first-run exposure window; works with GitOps and secret managers; disposable instances. |
+| Cons | First-run takeover window; key file lives on the same volume; configuration is not captured in version control. | Secrets in the environment can leak through process listings and orchestrator manifests; locked values need an ENV edit and restart to change. |
+
+Both modes are supported. A pre-configured instance can also start with the setup step already satisfied (admin password and tokens from ENV or bootstrap), so no setup mode is exposed.
+
+## Settings change history: options
+
+| Option | Pros | Cons |
+| --- | --- | --- |
+| **A. Reuse the `events` table** | No migration; existing UI and alert plumbing. | `events` describes runtime state transitions, is pruned, and feeds the alert engine (risk of noise and of values leaking into notifications); awkward to diff or restore from. |
+| **B. Dedicated `settings_history` table** (key, old, new, source, actor, time) | Queryable per key; clear retention; supports "restore previous value"; secrets stored as a "changed" marker only. | New table, migration and code. |
+| **C. Whole-document snapshots** (like node revision history, Stage E) | Reuses the diff, restore and pin pattern; one-click rollback of a bad batch. | Coarse; ordering and concurrency between editors; snapshots must scrub secrets; larger storage. |
+
+Recommendation: **B**, plus one lightweight `settings.changed` event carrying the key and actor but no values, so operators can be notified without leaking anything. Revisit C only if bulk rollback is needed.
+
+## Master key storage: analysis
+
+Status: **analysis for decision**, not decided. Not verified against `crypto.py` (assumed: one Fernet key encrypts secrets directly).
+
+### What the key protects
+
+SSH private keys (root on every node), Telegram and OIDC secrets, and per-node secrets. The orchestrator must use them **unattended** (restarts, failover at night). Therefore any key the process can read without a human is also readable by whoever compromises the running process or the host. No storage option fixes that; the choice only decides which *other* leaks are covered.
+
+### Threat model
+
+| Threat | Covered by separating key from DB? |
+| --- | --- |
+| T1. DB file leaks alone (DB-only backup, SQL read bug, copied dump) | Yes. This is the main win. |
+| T2. Whole data volume leaks (snapshot, disk image, volume backup) | Only if the key is on a different volume. |
+| T3. Process or host (root) compromise | No, for any unattended option. |
+| T4. Key leaks via environment (`/proc/<pid>/environ`, `docker inspect`, manifests, CI logs) | Only for non-ENV storage. |
+| T5. Key lost while DB survives | Not a confidentiality issue, but data loss; needs backup of the key. |
+
+### Options
+
+| Option | Pros | Cons | Zero-env? |
+| --- | --- | --- | --- |
+| **A. Auto-generated file in the data dir** (0600) | Zero setup; unattended; no ENV exposure (T4). | Same volume as the DB, so T2 is not covered; T1 only if backups copy the DB alone. Easy to lose or to back up together with the DB. | Yes |
+| **B. File from a separate mount** (`MASTER_KEY_FILE`, e.g. a Docker/K8s secret or another volume) | Covers T1 and T2; standard practice. | Operator must provision it. | No |
+| **C. ENV value** | Simple. | Exposed via T4; shows up in manifests and CI. | No |
+| **D. Passphrase-derived (KDF), entered at startup** | Key is never stored. | Needs a human after every restart. A sealed orchestrator cannot reconcile, probe or fail over. The data plane survives, but automatic failover does not. | Partly (unseal page) |
+| **E. OS facility** (systemd-creds, TPM, keyring) | Hardware or OS binding. | Host-specific; unusable in plain containers. | No |
+| **F. External KMS/Vault** (envelope encryption) | Strongest; central audit and rotation. | Heavy dependency; orchestrator now depends on its availability at start. | No |
+
+### Design recommendation
+
+1. **Envelope encryption regardless of where the key lives.** A random data key (DEK) encrypts all secrets; the DEK is stored in the DB wrapped by the master key (KEK). Rotating the KEK re-wraps one value instead of re-encrypting every secret, and the provider can change without touching data.
+2. **Pluggable KEK provider, resolved in this order:** `MASTER_KEY` / `MASTER_KEY_FILE` (B or C) > existing key file in the data dir > generate file (A) only when the DB holds no encrypted data. F and D can be added later as providers.
+3. **Zero-env default is A, with an honest warning.** While the key comes from the data-dir file, the UI shows a persistent banner: "master key is stored next to the database; for production supply it from a separate mount".
+4. **Canary and refuse-to-start stay:** a missing or wrong key with existing encrypted data stops startup; it never generates a new key.
+5. **Recovery tooling:** CLI `rotate-master-key`, and an export of the key for backup that is kept apart from DB backups (feeds the deferred backup task).
+6. **Migration:** existing installs use the current key directly. First start after the change wraps a new DEK with it, or treats the old key as the DEK. Pick one and test it with real-data copies.
+
+### Pitfalls
+
+- A key in the image, in git, or in the bootstrap file defeats everything; bootstrap may only reference it through `{env:}` / `{file:}`.
+- File mode and ownership: the container user must own it, mode 0600; refuse to start if it is world-readable.
+- Backups: a DB-plus-key backup in one archive gives up T1 and T2. The backup design must keep them apart.
+- Fernet keys carry no version; the wrapped-DEK format needs a version field to allow later algorithm changes.
+
+### Decision needed
+
+Accept: envelope encryption, provider order above, default A with banner? Then the backup task and the setup flow can proceed on top of it.
+
+## Master key: accepted decisions (envelope encryption)
+
+Status: **accepted** as the working design; not implemented.
+
+1. **Scheme.** A random data key (DEK) encrypts all stored secrets. The master key is a key-encryption key (KEK) that only wraps the DEK. The wrapped DEK, a format `version` and a canary (a known value encrypted with the DEK) live in the database. A secret is never encrypted directly with the KEK.
+2. **Algorithm.** Fernet for both the DEK and the wrapping, with a `version` field in the wrapped format so the algorithm can change later (for example to AES-256-GCM).
+3. **Migration of existing installs.** The current master key becomes the DEK as is (no secret is re-encrypted). A new KEK is then created or supplied, and it wraps that DEK. Test on a copy of real data before release. Rotating the DEK itself is a separate, rare operation.
+4. **Storage.** A dedicated table `crypto_keys` (version, wrapped DEK, canary, created_at, KEK id/fingerprint). It does not depend on the generic `settings` table (task 8a).
+5. **KEK providers, resolved in order:** `WGOCTOPUS_MASTER_KEY` / `WGOCTOPUS_MASTER_KEY_FILE` > existing key file in the data directory > generate a file (only when the database holds no encrypted data). KMS and passphrase providers can be added later.
+6. **Zero-env default** uses the generated file and shows a persistent UI banner: the key is stored next to the database.
+7. **Startup rules.** Canary mismatch or a missing KEK with existing encrypted data stops startup with a clear message; a new key is never generated over existing data. The DEK lives in process memory only and is never logged.
+8. **Tooling.** CLI `rotate-master-key` (re-wraps the DEK in one transaction) and a key export for backup, kept apart from database backups.
+
+Still open: the file-mode check details, the backup design (deferred), and the hardening of SSH access (restricted `authorized_keys`, per-node keys, SSH certificates), which reduces the damage of a leak more than any key storage.
