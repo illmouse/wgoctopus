@@ -1,27 +1,38 @@
-# k3s example
+# Deployment notes
 
-These manifests are a conservative starting point, not a production security
-review. Build and publish the orchestrator image yourself, then change the
-image in `k3s/orchestrator.yaml`. To deploy the optional Telegram bot, publish
-its image and change the image in `k3s/bot.yaml`. The single replica and PVC are intentional:
-SQLite state must not be shared by multiple pods.
+This project ships no deployment manifests (Kubernetes, Compose, systemd, ...).
+Deploy the way that suits your environment. A starting point for unattended
+setup is [`bootstrap.example.yaml`](bootstrap.example.yaml); local setup is in
+[`docs/dev.md`](../docs/dev.md).
 
-Create the namespace and secret out-of-band; do not commit credentials:
+## Images
 
-```sh
-kubectl create namespace wgoctopus
-kubectl -n wgoctopus create secret generic orchestrator \
-  --from-literal=WGOCTOPUS_WEB_ADMIN_PASSWORD='use-a-long-unique-password' \
-  --from-literal=WGOCTOPUS_API_TOKEN="$(openssl rand -hex 32)"
-kubectl apply -f deploy/k3s/
-kubectl -n wgoctopus create secret generic wgoctopus-secrets \
-  --from-literal=BOT_TOKEN='telegram-bot-token' \
-  --from-literal=WGOCTOPUS_API_TOKEN="$(openssl rand -hex 32)"
-kubectl apply -f deploy/k3s/bot.yaml # optional bot deployment
-kubectl -n wgoctopus port-forward svc/wgoctopus 8080:80
-```
+`ghcr.io/illmouse/wgoctopus-orchestrator`, `-bot` and `-agent`. Tags:
+`main-latest` (tip of main) and `v*` (releases).
 
-Open `http://127.0.0.1:8080/login`. No public ingress is installed by default.
-Keep the admin password and API token out of manifests and source control.
-Back up `/var/lib/wgoctopus` using your own tested storage procedure before
-production use; this example does not configure backups.
+## Orchestrator requirements
+
+- Run a **single replica**: state is SQLite and must not be shared.
+- Persistent data dir `/var/lib/wgoctopus` (SQLite DB).
+- Listens on port 8080; health check at `/healthz`.
+- Runs as non-root uid 10001; make the data dir writable by it.
+- Required env (each also accepts a `_FILE` variant for secrets mounted as files):
+  - `WGOCTOPUS_MASTER_KEY` (Fernet key)
+  - `WGOCTOPUS_API_TOKEN` (shared with the bot as `ORCH_TOKEN`)
+  - `WGOCTOPUS_WEB_ADMIN_PASSWORD`
+- SSH private key and `known_hosts` for push mode (SSH provisioning).
+- Optional: `WGOCTOPUS_SSH_KEEPALIVE_INTERVAL` (15), `WGOCTOPUS_SSH_KEEPALIVE_COUNT` (2) and
+  `WGOCTOPUS_SSH_WATCHDOG_INTERVAL` (30, 0 disables) tune the persistent per-node SSH
+  connections; `PULL_LISTEN` for pull-mode agents, OIDC settings,
+  `WEB_COOKIE_SECURE` when served over HTTPS.
+
+## Bot (optional)
+
+Env: `BOT_TOKEN` (Telegram), `ORCH_URL` (orchestrator base URL), `ORCH_TOKEN`
+(the orchestrator API token) and `BOT_INSTANCE`, which must match an instance
+name defined in the orchestrator.
+
+## Backups
+
+**Warning:** back up the master key together with the SQLite database. The DB
+cannot be decrypted without the key, and the key alone is useless without the DB.

@@ -57,7 +57,7 @@ make ship IMAGE=example:tag HOST=user@host
 - `bot/` — Telegram bot module
 - `schema/` — desired-state contract and example
 - `docs/` — architecture, schema, local development (`dev.md`), and roadmap
-- `deploy/` — example k3s manifests and bootstrap example; not yet deployable as written (see `docs/roadmap.md`)
+- `deploy/` — bootstrap example and deployment notes (no manifests shipped; deploy as you like)
 - `scripts/` — local development helpers
 
 ## License
