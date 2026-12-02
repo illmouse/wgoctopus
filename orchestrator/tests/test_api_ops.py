@@ -71,12 +71,11 @@ def test_status_counts(api):
     assert counts["instances"] == 1 and counts["peers"] == 1
 
 
-def test_secrets_never_appear_in_api_responses_or_logs(api, caplog):
+def test_secrets_never_appear_in_api_responses_or_logs(api, master_key, caplog):
     client, sessions, _, crypto = api
     caplog.set_level(logging.DEBUG)
     api_token = "test-admin-token"
-    master_key = crypto._fernet._signing_key + crypto._fernet._encryption_key
-    secrets = {api_token, base64.urlsafe_b64encode(master_key).decode(), master_key.hex()}
+    secrets = {api_token, master_key.decode(), base64.urlsafe_b64decode(master_key).hex()}
     instance1 = _instance(client, "wg0", "10.0.0.1/24", 51820).json()
     instance2 = _instance(client, "wg1", "10.1.0.1/24", 51821).json()
     nodes = [_node(client, f"node-{i}", f"agent-token-secret-{i}").json() for i in (1, 2)]

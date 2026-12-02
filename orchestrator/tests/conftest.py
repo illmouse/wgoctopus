@@ -36,8 +36,13 @@ async def fake_agent_factory():
 
 
 @pytest.fixture
-def crypto():
-    return Crypto(Fernet.generate_key())
+def master_key():
+    return Fernet.generate_key()
+
+
+@pytest.fixture
+def crypto(master_key):
+    return Crypto(master_key)
 
 
 @pytest.fixture
