@@ -16,7 +16,7 @@
 </div>
 <h2 class="page-subtitle">{{ t("dashboard.recent_events") }}</h2>
 {% call data_table([t("dashboard.time"), t("dashboard.event"), t("dashboard.description"), t("dashboard.subject")]) %}
-{% for e in events %}<tr><td data-label="{{ t("dashboard.time") }}"><time data-relative-time="{{ e.ts.isoformat() }}" title="{{ e.ts|ts }}">{{ e.ts|ts }}</time></td><td data-label="{{ t("dashboard.event") }}"><code>{{ e.kind }}</code></td><td data-label="{{ t("dashboard.description") }}">{{ e.description }}</td><td data-label="{{ t("dashboard.subject") }}">{% if e.subject_url %}<a href="{{ e.subject_url }}">{{ e.subject }}</a>{% else %}{{ e.subject }}{% endif %}</td></tr>
+{% for e in events %}<tr><td data-label="{{ t("dashboard.time") }}"><time data-relative-time="{{ e.ts|iso_utc }}" title="{{ e.ts|ts }}">{{ e.ts|ts }}</time></td><td data-label="{{ t("dashboard.event") }}"><code>{{ e.kind }}</code></td><td data-label="{{ t("dashboard.description") }}">{{ e.description }}</td><td data-label="{{ t("dashboard.subject") }}">{% if e.subject_url %}<a href="{{ e.subject_url }}">{{ e.subject }}</a>{% else %}{{ e.subject }}{% endif %}</td></tr>
 {% else %}<tr><td data-label="{{ t("dashboard.events") }}">{{ empty_state(t("dashboard.no_events")) }}</td></tr>{% endfor %}
 {% endcall %}
 {% endif %}

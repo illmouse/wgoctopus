@@ -62,6 +62,7 @@ from .models import (
     NodeRevision,
     NodeRevisionHistory,
     Peer,
+    PeerStats,
     Placement,
     Probe,
     User,
@@ -1998,7 +1999,12 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         refresh = getattr(reconciler, "refresh_stats_sync", None)
         if node_ids and callable(refresh):
             refresh(node_ids, timeout=2.5)
-            s.expire_all()
+            # The scrape commits PeerStats from another session; drop only our
+            # cached copies of those rows so the next read sees the new values.
+            for item in peers:
+                row = s.get(PeerStats, item.id)
+                if row is not None:
+                    s.expire(row)
 
     def device_json(p, s, *, refresh=True):
         instance = s.get(Instance, p.instance_id)

@@ -8,7 +8,7 @@
     <td data-label="{{ t('nodes.connection') }}"><span title="{{ n.status_labels.connection_help }}">{{ badge(n.status_labels.connection, 'ok' if n.status_labels.connection_key == 'online' else 'warn' if n.status_labels.connection_key == 'auth_failed' else 'muted') }}</span></td>
     <td data-label="{{ t('nodes.configuration') }}"><span title="{{ n.status_labels.config_help }}">{{ badge(n.status_labels.config, 'ok' if n.status_labels.config_key == 'node.config.applied' else 'warn' if n.status_labels.config_key in ['node.config.blocked', 'node.config.applying'] else 'muted') }}</span>{% if n.pinned %} {{ badge(t("node.pinned"), "warn") }}{% endif %}</td>
     <td data-label="{{ t('nodes.agent_version') }}">{{ n.agent_version or "—" }}</td>
-    <td data-label="{{ t('nodes.last_seen') }}">{% if n.observed and n.observed.last_seen_at %}<time data-relative-time="{{ n.observed.last_seen_at.isoformat() }}" title="{{ n.observed.last_seen_at|ts }}">{{ n.observed.last_seen_at|ts }}</time>{% else %}—{% endif %}</td>
+    <td data-label="{{ t('nodes.last_seen') }}">{% if n.observed and n.observed.last_seen_at %}<time data-relative-time="{{ n.observed.last_seen_at|iso_utc }}" title="{{ n.observed.last_seen_at|ts }}">{{ n.observed.last_seen_at|ts }}</time>{% else %}—{% endif %}</td>
     <td data-label="{{ t('nodes.revision') }}">{{ n.observed.applied_revision if n.observed else "-" }} / {{ n.desired_revision if n.desired_revision is not none else "-" }}</td>
     <td data-label="">{% if n.protected %}{{ badge("protected", "warn") }}{% endif %}</td>
   </tr>

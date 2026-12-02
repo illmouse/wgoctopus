@@ -94,5 +94,6 @@ All stages are done and shipped in migrations 0016-0021:
 10a. **P2 — Roles consistency.** `service_users.ensure_user` accepts only `admin`/`user` while the model and migration allow `admin`/`operator`/`viewer`/`user`; the "admin requires a linked identity" rule is enforced on create but not on role update; drop the `BotUser`/`WebAccount` aliases in `models.py` once callers migrate.
 11. **P2 — CI gaps.** Add workflows for the schema check and Go lint/test; run e2e in a manual workflow.
 12. **P2 — i18n.** Add the ru catalog for the web UI (only en exists; bot already has ru/en).
+12a. **P2 — Timezone-aware datetimes from SQLite.** Add a TypeDecorator returning UTC-aware values (audit naive/aware comparisons); REST API currently returns `last_seen_at` etc. without tz suffix. The web UI already normalizes via the `iso_utc` filter.
 13. **P3 — Persist failover down-timers; evaluate active-active (hop-side `jhash`).**
 14. **P3 — Housekeeping.** Remove the empty `cmd/uapi-probe` and `agent/` leftovers if unused, refresh the stale "Facts about current code" section in the plan.

@@ -12,7 +12,9 @@ const toast = (message) => {
   setTimeout(() => item.remove(), 3200);
 };
 document.querySelectorAll("[data-relative-time]").forEach((element) => {
-  const date = new Date(element.dataset.relativeTime);
+  let raw = element.dataset.relativeTime;
+  if (/T[\d:.]+$/.test(raw)) raw += "Z";
+  const date = new Date(raw);
   if (Number.isNaN(date.valueOf())) return;
   const seconds = Math.round((date - Date.now()) / 1000);
   const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });

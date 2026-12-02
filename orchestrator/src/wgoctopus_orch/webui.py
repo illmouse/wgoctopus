@@ -88,13 +88,25 @@ STATE_CLASS = {"IN_SYNC": "ok", "SYNCING": "warn", "BLOCKED_PINNED": "warn",
 ACTIVE_JOB = ("queued", "running")
 
 
+def as_utc(value):
+    """SQLite drops tzinfo; naive datetimes are stored as UTC."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 def fmt_ts(value):
-    return value.strftime("%Y-%m-%d %H:%M:%S") if hasattr(value, "strftime") else "-"
+    return as_utc(value).strftime("%Y-%m-%d %H:%M:%S UTC") if isinstance(value, datetime) else "-"
+
+
+def iso_utc(value):
+    if not isinstance(value, datetime):
+        return ""
+    return as_utc(value).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def build_env():
     env = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
     env.filters["ts"] = fmt_ts
+    env.filters["iso_utc"] = iso_utc
     env.filters["age"] = handshake_age
     env.filters["bytes"] = format_bytes
     env.globals["t"] = t
@@ -574,10 +586,17 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             devices = s.execute(query.order_by(Peer.id).limit(500)).all()
             if refresh_peer_stats:
                 refresh_peer_stats(s, [peer for peer, _name in devices])
+            # Snapshot ORM rows into plain data after the refresh: render() runs
+            # outside the session and must not touch (possibly expired) instances.
             stats_by_peer = {
                 peer.id: peer_stats(s, peer.id) if peer_stats else {}
                 for peer, _name in devices
             }
+            devices = [
+                ({"id": peer.id, "name": peer.name, "owner": peer.owner, "enabled": peer.enabled}, name)
+                for peer, name in devices
+            ]
+            users = [{"username": u.username} for u in users]
         return render("devices.html", request, info, devices=devices, users=users,
                       instances=available_instances, stats_by_peer=stats_by_peer,
                       can_operate=webauth.has_role(info.role, "operator"))

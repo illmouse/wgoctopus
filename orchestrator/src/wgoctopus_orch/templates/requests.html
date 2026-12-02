@@ -17,7 +17,7 @@
     <td data-label="{{ t("requests.requester") }}">{{ r.username or "-" }} <span class="text-secondary">(tg {{ r.tg_id }}{% if r.first_name or r.last_name %}, {{ r.first_name or "" }} {{ r.last_name or "" }}{% endif %})</span></td>
     <td data-label="{{ t("requests.request") }}">{% if r.type == "limit" %}{{ t("requests.limit_change", previous=r.previous_limit, requested=r.requested_limit) }}{% else %}{{ t("requests.access") }}{% endif %}</td>
     <td data-label="{{ t("requests.status") }}">{{ badge(r.status, state_class.get(r.status, 'warn') if r.status != 'pending' else 'warn') }}</td>
-    <td data-label="{{ t("requests.requested") }}"><time data-relative-time="{{ r.requested_at.isoformat() }}" title="{{ r.requested_at|ts }}">{{ r.requested_at|ts }}</time></td><td data-label="{{ t("requests.decided") }}">{{ r.decided_at|ts }}</td>
+    <td data-label="{{ t("requests.requested") }}"><time data-relative-time="{{ r.requested_at|iso_utc }}" title="{{ r.requested_at|ts }}">{{ r.requested_at|ts }}</time></td><td data-label="{{ t("requests.decided") }}">{{ r.decided_at|ts }}</td>
     <td data-label="">
       {% if can_decide and r.status == "pending" %}
       <form hx-post="/ui/requests/{{ r.id }}/approve" hx-target="#request-result" hx-confirm="{{ t('requests.approve_confirm', id=r.id) }}">

@@ -1,6 +1,7 @@
 import asyncio
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,7 +29,9 @@ from wgoctopus_orch.models import (
     HopLink,
     Instance,
     Node,
+    NodeObserved,
     Peer,
+    PeerStats,
     Probe,
     UserRequest,
     WebAccount,
@@ -387,6 +390,31 @@ def test_nodes_pages_render_without_secrets(ui):
     assert TOKEN not in detail.text and TOKEN not in page.text
     missing = client.get("/ui/nodes/999")
     assert missing.status_code == 404 and "Node not found" in missing.text
+
+
+def test_iso_utc_filter():
+    from datetime import timezone
+
+    assert webui.iso_utc(None) == ""
+    assert webui.iso_utc(datetime(2026, 12, 2, 17, 27, 55, 123456)) == "2026-12-02T17:27:55Z"
+    plus3 = datetime(2026, 12, 2, 20, 27, 55, tzinfo=timezone(timedelta(hours=3)))
+    assert webui.iso_utc(plus3) == "2026-12-02T17:27:55Z"
+    assert webui.fmt_ts(plus3) == "2026-12-02 17:27:55 UTC" and webui.fmt_ts(None) == "-"
+
+
+def test_templates_never_emit_raw_isoformat():
+    for path in (Path(webui.__file__).parent / "templates").glob("*.html"):
+        assert "isoformat" not in path.read_text(), path.name
+
+
+def test_nodes_page_relative_time_is_utc_for_naive_values(ui):
+    client, sessions = ui
+    node = add_node(client, provision={"health_interval": 0})
+    with sessions.begin() as s:
+        s.merge(NodeObserved(node_id=node["id"], healthy=True, last_seen_at=datetime(2026, 12, 2, 17, 27, 55)))
+    login(client)
+    assert 'data-relative-time="2026-12-02T17:27:55Z"' in client.get("/ui/fragments/nodes").text
+    assert 'data-relative-time="2026-12-02T17:27:55Z"' in client.get(f"/ui/nodes/{node['id']}").text
 
 
 def test_node_revision_controls_require_admin_and_csrf(ui):
@@ -1092,3 +1120,56 @@ def test_ui_status_and_event_catalogs_are_complete():
     assert set(NODE_CONNECTION_LABEL_KEYS) == {"online", "offline", "auth_failed", "unknown"}
     for kind, key in EVENT_DESCRIPTION_KEYS.items():
         assert key in FLEET_STRINGS, kind
+
+
+def _stale_devices_setup(client, sessions):
+    instance, _, _ = make_instance(client)
+    with sessions.begin() as s:
+        service_users.ensure_user(s, "alice")
+        service_users.ensure_user(s, "bob")
+        service_users.grant_instance_access(s, "alice", instance["id"], -1)
+    assert client.post(f"/v1/instances/{instance['id']}/peers", json={"name": "phone", "owner": "alice"}, headers=BEARER).status_code in (200, 201)
+    with sessions.begin() as s:
+        peer = s.query(Peer).filter_by(name="phone").one()
+        s.add(PeerStats(peer_id=peer.id, rx_total=1, tx_total=1, updated_at=datetime.now(UTC), stale=True))
+        peer_id = peer.id
+
+    original = client.app.state.reconciler
+
+    class FreshStats:
+        calls = 0
+
+        def __getattr__(self, name):  # lifespan shutdown still needs the real reconciler API
+            return getattr(original, name)
+
+        def refresh_stats_sync(self, node_ids, timeout=2.5):
+            FreshStats.calls += 1
+            with sessions.begin() as other:  # another session, as the reconciler scrape does
+                row = other.get(PeerStats, peer_id)
+                row.rx_total, row.tx_total, row.stale = 5 * 1024 * 1024, 7 * 1024 * 1024, False
+                row.updated_at = datetime.now(UTC)
+            return True
+
+    client.app.state.reconciler = FreshStats()
+    return peer_id, FreshStats
+
+
+def test_devices_page_survives_stats_refresh_for_admin_and_shows_fresh_stats(ui):
+    client, sessions = ui
+    _, fake = _stale_devices_setup(client, sessions)
+    login(client)
+    r = client.get("/ui/devices")
+    assert r.status_code == 200 and fake.calls == 1
+    assert 'value="alice"' in r.text and 'value="bob"' in r.text and "phone" in r.text
+    assert "5.0 MiB" in r.text and "7.0 MiB" in r.text
+
+
+def test_devices_page_survives_stats_refresh_for_user_role(ui):
+    client, sessions = ui
+    _, fake = _stale_devices_setup(client, sessions)
+    with sessions.begin() as s:
+        webauth.create_account(s, "alice", PW, "user")
+    login(client, "alice")
+    r = client.get("/ui/devices")
+    assert r.status_code == 200 and fake.calls == 1
+    assert "phone" in r.text and "5.0 MiB" in r.text and "7.0 MiB" in r.text
