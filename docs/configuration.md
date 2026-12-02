@@ -76,7 +76,7 @@ The bot (`BOT_TOKEN`, `ORCH_URL`, `ORCH_TOKEN`, `BOT_INSTANCE`, `ADMIN_USERNAMES
 
 | Pitfall | Status |
 | --- | --- |
-| Master key next to the database | **Decided: envelope encryption** (see "Master key: accepted decisions" at the end). Original note: needed a separate analysis (threat model, alternatives such as ENV-only, OS keyring, external KMS, passphrase-derived key). Until decided, the canary check and the "never auto-generate over existing encrypted data" rule stay as design constraints. |
+| Master key next to the database | **Decided and implemented (8a.1): envelope encryption** (see "Master key: accepted decisions" at the end). Original note: needed a separate analysis (threat model, alternatives such as ENV-only, OS keyring, external KMS, passphrase-derived key). Until decided, the canary check and the "never auto-generate over existing encrypted data" rule stay as design constraints. |
 | Self-lockout through the UI | **Open.** To be examined separately (which keys are lockout-prone, confirmation or auto-revert, CLI recovery). |
 | Backups hold everything (DB plus key) | **Deferred.** To be worked out separately; the P0 backup/restore task waits for the master key decision. |
 | Removed ENV reveals an old DB value | **Open.** Needs more thought: the shadowed-value display is a proposal, not a decision. |
@@ -166,7 +166,7 @@ Accept: envelope encryption, provider order above, default A with banner? Then t
 
 ## Master key: accepted decisions (envelope encryption)
 
-Status: **accepted** as the working design; not implemented.
+Status: **implemented** (roadmap 8a.1). Code: `orchestrator/src/wgoctopus_orch/keystore.py`, migration `0022_crypto_keys`.
 
 1. **Scheme.** A random data key (DEK) encrypts all stored secrets. The master key is a key-encryption key (KEK) that only wraps the DEK. The wrapped DEK, a format `version` and a canary (a known value encrypted with the DEK) live in the database. A secret is never encrypted directly with the KEK.
 2. **Algorithm.** Fernet for both the DEK and the wrapping, with a `version` field in the wrapped format so the algorithm can change later (for example to AES-256-GCM).
@@ -177,4 +177,14 @@ Status: **accepted** as the working design; not implemented.
 7. **Startup rules.** Canary mismatch or a missing KEK with existing encrypted data stops startup with a clear message; a new key is never generated over existing data. The DEK lives in process memory only and is never logged.
 8. **Tooling.** CLI `rotate-master-key` (re-wraps the DEK in one transaction) and a key export for backup, kept apart from database backups.
 
-Still open: the file-mode check details, the backup design (deferred), and the hardening of SSH access (restricted `authorized_keys`, per-node keys, SSH certificates), which reduces the damage of a leak more than any key storage.
+Implementation notes:
+
+- **Data directory.** `WGOCTOPUS_DATA_DIR`, else the directory of the SQLite file. With a non-SQLite URL and no `WGOCTOPUS_DATA_DIR`, a key file cannot be generated and the start fails with a clear message (supply `WGOCTOPUS_MASTER_KEY(_FILE)`). The generated key is `<data_dir>/master.key`: created exclusively with mode `0600` and fsync. A world-readable file is refused at start; a group-accessible one logs a warning.
+- **Table.** `crypto_keys(id, version, wrapped_dek, canary, kek_fingerprint, is_active, created_at)`, one active row. `version` is the wrap-format version (1 = Fernet). `kek_fingerprint` is the first 16 hex characters of the SHA-256 of the KEK.
+- **Startup.** Migrations run first, then the key is loaded; an injected `crypto=` (tests) skips both. Row present: the KEK comes from the providers (never generated) and the wrapped DEK and the canary must verify, otherwise the start is refused. No row and no encrypted data: the KEK comes from the providers or a new `master.key` is generated, a random DEK is created and wrapped. No row but encrypted data (existing install): the old key must be supplied in `WGOCTOPUS_MASTER_KEY(_FILE)`; it is verified against one stored secret and becomes the DEK as is.
+- **Legacy installs: KEK equals DEK.** After the automatic migration the supplied key is both the DEK and the KEK, so nothing is re-encrypted and the env var keeps working unchanged. Run `rotate-master-key` to separate them; until then the wrapping adds no protection.
+- **`wgoctopus-orch rotate-master-key [--db URL] (--new-key-file PATH | --generate)`.** Re-wraps the DEK in one transaction; the DEK and canary are untouched. With a file key the new key is written to `master.key.new` first, the database is committed, then `master.key.new` replaces `master.key`. If the process dies in between, the next start tries `master.key.new` when `master.key` fails and promotes it. Prints the new fingerprint, never the key. A KEK supplied through the environment must be updated by the operator (or the variable removed to use `master.key`).
+- **`wgoctopus-orch export-key [--db URL] (--out FILE [--force] | --stdout)`.** Writes the effective KEK to a `0600` file (refuses to overwrite without `--force`) or to stdout. Keep the export apart from database backups.
+- **Warning.** While the key comes from `master.key` the start logs: "master key is stored next to the database; supply it from a separate mount for production". The UI banner is a later stage.
+
+Still open: the backup design (deferred) and the backup design (deferred), and the hardening of SSH access (restricted `authorized_keys`, per-node keys, SSH certificates), which reduces the damage of a leak more than any key storage.

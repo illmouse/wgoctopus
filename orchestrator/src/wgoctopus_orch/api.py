@@ -48,6 +48,7 @@ from .device_stats import (
 )
 from .failover import FailoverError, build_failover
 from .health import HealthChecker
+from .keystore import DeferredCrypto, data_dir_for, load_crypto
 from .metrics import render_metrics
 from .models import (
     AgentImage,
@@ -407,7 +408,12 @@ class ProbeIn(Strict):
 def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=None, alerts=None, notifier=None, failover=None, bot=None, pull_server=None, provision=None, oidc_transport=None):
     engine = make_engine(database_url()) if session_factory is None else None
     sessions = session_factory or make_session_factory(engine)
-    cipher = crypto or Crypto()
+    if crypto is None and session_factory is None:
+        cipher = DeferredCrypto()  # real key is loaded in lifespan, after migrations
+        defer_crypto = True
+    else:
+        cipher = crypto or Crypto()
+        defer_crypto = False
     enabled = os.getenv("WGOCTOPUS_RECONCILER_ENABLED", "true").lower() == "true"
     alert_settings = Settings.from_env()
     failover_env = {
@@ -484,6 +490,9 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 except Exception:
                     log.exception("Database migration failed")
                     raise
+            if defer_crypto:
+                cipher.bind(load_crypto(sessions, data_dir_for(database_url())))
+                app.state.key_info = cipher.info
             if alert_settings.web_enabled and alert_settings.web_admin_password:
                 with sessions.begin() as session:
                     account = session.scalar(select(WebAccount).where(
@@ -614,6 +623,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                   docs_url="/docs" if docs else None)
     app.state.sessions = sessions
     app.state.crypto = cipher
+    app.state.key_info = getattr(cipher, "info", None)
     app.state.reconciler = reconciler
     app.state.alerts = alerts
     app.state.telegram_bot = bot

@@ -148,11 +148,7 @@ def test_readiness_failures_and_allow_no_auth(tmp_path, monkeypatch):
 
 def test_main_requires_credentials_before_uvicorn(monkeypatch):
     import wgoctopus_orch.__main__ as entry
-    monkeypatch.delenv("WGOCTOPUS_MASTER_KEY", raising=False)
     monkeypatch.delenv("WGOCTOPUS_MASTER_KEY_FILE", raising=False)
-    monkeypatch.setenv("WGOCTOPUS_API_TOKEN", "token")
-    with pytest.raises(RuntimeError, match="MASTER_KEY"):
-        entry.main()
     monkeypatch.setenv("WGOCTOPUS_MASTER_KEY", Fernet.generate_key().decode())
     monkeypatch.delenv("WGOCTOPUS_API_TOKEN", raising=False)
     monkeypatch.setenv("WGOCTOPUS_API_ALLOW_NO_AUTH", "false")

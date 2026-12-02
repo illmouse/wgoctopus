@@ -25,6 +25,7 @@ from .config import database_url
 from .crypto import Crypto
 from .db import make_engine, make_session_factory, upgrade_to_head
 from .keys import derive_public, generate_keypair
+from .keystore import crypto_for_url
 from .models import Event, Instance, Node, Peer, Placement
 from .renderer import render_node_state
 
@@ -587,7 +588,7 @@ def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = Fals
                             failure, result = "DUPLICATE_INSTANCE", "FAILED"
                         else:
                             try:
-                                real_crypto = crypto or Crypto()
+                                real_crypto = crypto or crypto_for_url(url)
                             except RuntimeError:
                                 failure, result = "MASTER_KEY_MISSING", "FAILED"
                             if not failure:

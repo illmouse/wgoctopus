@@ -19,7 +19,7 @@ Alerts: `WGOCTOPUS_TELEGRAM_TOKEN` or `_FILE` (file takes precedence), `WGOCTOPU
 Failover settings can be changed on the Failover page and persist in the database. Environment variables override and lock their corresponding UI fields: `WGOCTOPUS_FAILOVER_MODE` (`confirm`; `off`, `confirm`, or `auto`), `WGOCTOPUS_FAILOVER_DOWN_SECONDS` (120), `WGOCTOPUS_FAILOVER_PROPOSAL_TTL` (900), `WGOCTOPUS_FAILOVER_COOLDOWN` (600), and `WGOCTOPUS_FAILOVER_EVAL_INTERVAL` (15). UI ranges are 1–86400, 1–604800, 0–86400, and 1–3600 seconds for the four timers, respectively.
 
 - `WGOCTOPUS_DATABASE_URL` (default `sqlite:///./wgoctopus.db`).
-- `WGOCTOPUS_MASTER_KEY` (URL-safe base64 Fernet key) or `WGOCTOPUS_MASTER_KEY_FILE`; one is required before encryption/decryption.
+- `WGOCTOPUS_MASTER_KEY` (URL-safe base64 Fernet key) or `WGOCTOPUS_MASTER_KEY_FILE`: the key-encryption key (KEK) that wraps the data key. Optional; without it `<data_dir>/master.key` is generated on first start of an empty database. `WGOCTOPUS_DATA_DIR` sets the data directory (default: the directory of the SQLite file). CLI: `python -m wgoctopus_orch rotate-master-key (--new-key-file PATH | --generate)` and `export-key (--out FILE | --stdout)`; see `docs/configuration.md`.
 - `WGOCTOPUS_SCHEMA_PATH` (optional; defaults to this repository's `schema/state.schema.json`).
 
 SQLite uses WAL and foreign keys. Master keys and secrets must not be logged. The schema-path default references the source repository and should be overridden when packaging without the repository schema.

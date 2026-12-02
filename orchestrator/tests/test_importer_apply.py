@@ -9,6 +9,7 @@ from wgoctopus_orch import importer, service
 from wgoctopus_orch.crypto import Crypto
 from wgoctopus_orch.db import make_engine, make_session_factory, upgrade_to_head
 from wgoctopus_orch.keys import generate_keypair
+from wgoctopus_orch.keystore import load_crypto
 from wgoctopus_orch.models import Event, Instance, Peer
 from wgoctopus_orch.service import create_instance
 
@@ -48,14 +49,15 @@ def test_commit_creates_encrypted_instance_and_peer(tmp_path, monkeypatch):
     assert importer.run_import("amnezia", source, "sample", db_url=str(target)) == 0
     engine = make_engine(f"sqlite:///{target}")
     factory = make_session_factory(engine)
+    crypto = load_crypto(factory, None)  # the env key is the KEK; the data key lives wrapped in the database
     with factory() as session:
         instance = session.scalar(select(Instance))
         peer = session.scalar(select(Peer))
         assert instance.name == "sample"
         assert instance.address == "192.0.2.1/24"
-        assert Crypto(key).decrypt(instance.private_key_enc)
+        assert crypto.decrypt(instance.private_key_enc)
         assert peer.enabled
-        assert Crypto(key).decrypt(peer.private_key_enc)
+        assert crypto.decrypt(peer.private_key_enc)
         assert session.scalar(select(func.count(Event.id))) == 2
     engine.dispose()
 
@@ -95,9 +97,16 @@ def test_duplicate_and_missing_master_key_refused(tmp_path, monkeypatch):
     engine.dispose()
     monkeypatch.setenv("WGOCTOPUS_MASTER_KEY", key)
     assert importer.run_import("amnezia", source, "sample", db_url=str(target), out=io.StringIO()) == 2
-    target.unlink()
+    # an existing install (encrypted data, no wrapped key yet) needs the legacy key
     monkeypatch.delenv("WGOCTOPUS_MASTER_KEY")
-    assert importer.run_import("amnezia", source, "sample", db_url=str(target), out=io.StringIO()) == 1
+    legacy = tmp_path / "legacy.db"
+    legacy_url = f"sqlite:///{legacy}"
+    upgrade_to_head(legacy_url)
+    engine = make_engine(legacy_url)
+    with make_session_factory(engine)() as session:
+        create_instance(session, "old", 51999, "192.0.2.9/24", crypto=Crypto(key))
+    engine.dispose()
+    assert importer.run_import("amnezia", source, "sample", db_url=str(legacy), out=io.StringIO()) == 1
 
 
 def test_apply_exception_removes_instance_peers_and_events(tmp_path, monkeypatch):

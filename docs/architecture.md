@@ -52,6 +52,8 @@ This is a design invariant. New settings must follow it.
 
 Implementation status: not implemented; see the roadmap (Configuration in the UI).
 
+Stored secrets use envelope encryption: a random data key (DEK) encrypts them and the master key is only a key-encryption key (KEK) that wraps the DEK in the `crypto_keys` table. The KEK comes from `WGOCTOPUS_MASTER_KEY(_FILE)`, else `<data_dir>/master.key` (generated on first start of an empty database). A missing or wrong KEK with an existing database stops the start; a new key is never generated over existing data. See [configuration.md](configuration.md#master-key-accepted-decisions-envelope-encryption).
+
 ## Data flows
 
 1. An operator or bot/UI updates desired configuration through the orchestrator API.

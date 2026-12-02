@@ -361,3 +361,16 @@ class WebSession(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ip: Mapped[str | None] = mapped_column(String)
+
+
+class CryptoKey(Base):
+    """Wrapped data-encryption key (envelope encryption); one active row."""
+
+    __tablename__ = "crypto_keys"
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    wrapped_dek: Mapped[str] = mapped_column(Text, nullable=False)
+    canary: Mapped[str] = mapped_column(Text, nullable=False)
+    kek_fingerprint: Mapped[str] = mapped_column(String(16), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)

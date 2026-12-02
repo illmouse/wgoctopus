@@ -17,9 +17,9 @@ setup is [`bootstrap.example.yaml`](bootstrap.example.yaml); local setup is in
 - Listens on port 8080; health check at `/healthz`.
 - Runs as non-root uid 10001; make the data dir writable by it.
 - Required env (each also accepts a `_FILE` variant for secrets mounted as files):
-  - `WGOCTOPUS_MASTER_KEY` (Fernet key)
   - `WGOCTOPUS_API_TOKEN` (shared with the bot as `ORCH_TOKEN`)
   - `WGOCTOPUS_WEB_ADMIN_PASSWORD`
+- Master key (optional): `WGOCTOPUS_MASTER_KEY` or `WGOCTOPUS_MASTER_KEY_FILE` (Fernet key). Without it, the first start of an empty database generates `master.key` (mode 0600) in the data directory (`WGOCTOPUS_DATA_DIR`, default: the directory of the SQLite file) and logs a warning that the key sits next to the database. For production supply the key from a separate mount. An existing install must keep supplying its current key once; it is adopted automatically. The orchestrator refuses to start when the database has a wrapped key but the master key is missing or does not match, and never generates a new one over existing data. Use `rotate-master-key` and `export-key` (see [configuration.md](../docs/configuration.md)).
 - SSH private key and `known_hosts` for push mode (SSH provisioning).
 - Optional: `WGOCTOPUS_SSH_KEEPALIVE_INTERVAL` (15), `WGOCTOPUS_SSH_KEEPALIVE_COUNT` (2) and
   `WGOCTOPUS_SSH_WATCHDOG_INTERVAL` (30, 0 disables) tune the persistent per-node SSH
@@ -34,5 +34,5 @@ name defined in the orchestrator.
 
 ## Backups
 
-**Warning:** back up the master key together with the SQLite database. The DB
+**Warning:** back up the master key (`master.key` or your supplied key; `export-key` writes a copy) **separately** from the SQLite database, but keep both. A database backup alone cannot be decrypted, and a key alone is useless without it. The DB
 cannot be decrypted without the key, and the key alone is useless without the DB.

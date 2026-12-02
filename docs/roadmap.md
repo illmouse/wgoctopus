@@ -7,7 +7,7 @@ Last assessment: 2026-12-02. Status: feature-complete for local/staging use; **n
 ## Resume here (handoff for a new session)
 
 - Baseline at the assessment commit: all suites green (see Next tasks, item 2). Working tree was clean after the commit.
-- Done since the assessment: **P0 persistent SSH sessions to nodes** (item 1 below). Next step: pick up **P0 item 4** (backup and restore). Frame backup as app-level tooling and docs (SQLite online backup command/CLI, master key handling, restore doc and drill), not an orchestrator-specific CronJob. Deployment manifests are out of scope.
+- Done since the assessment: **P0 persistent SSH sessions to nodes** (item 1 below) and **8a.1 envelope encryption** (`keystore.py`, `crypto_keys`, `rotate-master-key`, `export-key`). Next step: **8a.2** (settings registry and `settings` table), or **P0 item 4** (backup and restore). Frame backup as app-level tooling and docs (SQLite online backup command/CLI, master key handling, restore doc and drill), not an orchestrator-specific CronJob. Deployment manifests are out of scope.
 - How to verify: `make agent-test`, `make orch-test` (about 6 minutes), `make orch-lint`, `make bot-test`, `make bot-lint`; run them sequentially. The e2e targets need a real host (`HOST=root@host`).
 - Context: stage details live in [plan-users-access.md](plan-users-access.md), the data model in [orchestrator-data-model.md](orchestrator-data-model.md), the UI design in [web-ui.md](web-ui.md), and local setup in [dev.md](dev.md).
 - Known doc/code discrepancies to fix along the way: `HealthChecker` writes `node_observed.healthy`, `last_error` and `last_seen_at`, while `node_observed.state` is written by the reconciler (`reconciler.py`), not by the health checker; the roles inconsistency in item 8a.
@@ -83,7 +83,7 @@ All stages are done and shipped in migrations 0016-0021:
 7. **P1 — Production monitoring (8).** Prometheus alert rules (node unreachable, handshake stale, probe down, failover events, store/backup age) and a Grafana dashboard.
 8. **P1 — Rollout runbook (8).** Upgrade order, migration policy, agent image rollout via Stage G, rollback.
 8a. **P1 — Configuration in the UI (zero-env start + full bootstrap).** Implement the [configuration principle](architecture.md#configuration-principle). Classification, decisions and pitfalls: [configuration.md](configuration.md). Stages, in order:
-    - 8a.1 Envelope encryption: `crypto_keys` table, DEK/KEK, canary, KEK providers, old key becomes DEK, `rotate-master-key` and key export CLI. Test migration on a copy of real data.
+    - 8a.1 **Done.** Envelope encryption: `crypto_keys` table, DEK/KEK, canary, KEK providers, old key becomes DEK, `rotate-master-key` and key export CLI. Test migration on a copy of real data.
     - 8a.2 Settings registry (per-key specs), generic `settings` table, `settings_history` and `settings.changed` event, `env` > database > default resolution with source badges; live accessor replacing the frozen `Settings` singleton (also fix direct `from_env()`/`os.getenv` readers); migrate `failover_settings`.
     - 8a.3 Zero-env start and setup mode: one-time setup token, setup ends once an admin exists; fix `WEB_ADMIN_PASSWORD` overwriting UI password changes.
     - 8a.4 Named, hashed API tokens (UI-managed; `WGOCTOPUS_API_TOKEN` stays as a locked token); SSH keys encrypted in the database.

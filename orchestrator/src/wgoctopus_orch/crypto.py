@@ -13,8 +13,30 @@ class Secret(str):
         return "Secret('[redacted]')"
 
 
+_default: "Crypto | None" = None
+
+
+def set_default_crypto(crypto: "Crypto | None") -> None:
+    """Register the process-wide instance returned for ``Crypto()`` without a key."""
+    global _default
+    _default = crypto
+
+
 class Crypto:
+    """Encrypts stored secrets with the data key (DEK).
+
+    ``Crypto(key)`` takes a ready DEK. ``Crypto()`` copies the registered default
+    (set by the keystore at startup) or, failing that, reads the legacy
+    WGOCTOPUS_MASTER_KEY(_FILE) environment variables as the key itself.
+    """
+
+    info: dict | None = None
+
     def __init__(self, key: str | bytes | None = None):
+        if key is None and _default is not None:
+            self._fernet = _default._fernet
+            self.info = _default.info
+            return
         if key is None:
             key = os.getenv("WGOCTOPUS_MASTER_KEY")
             key_file = os.getenv("WGOCTOPUS_MASTER_KEY_FILE")

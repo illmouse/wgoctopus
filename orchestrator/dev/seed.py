@@ -4,8 +4,8 @@ from datetime import UTC, datetime, timedelta
 
 from wgoctopus_orch import service_users
 from wgoctopus_orch.config import database_url
-from wgoctopus_orch.crypto import Crypto
 from wgoctopus_orch.db import make_engine, make_session_factory, upgrade_to_head
+from wgoctopus_orch.keystore import crypto_for_url
 from wgoctopus_orch.models import (
     BotUser,
     FailoverProposal,
@@ -33,7 +33,7 @@ def main():
     url = database_url()
     upgrade_to_head(url)
     factory = make_session_factory(make_engine(url))
-    crypto = Crypto()
+    crypto = crypto_for_url(url)
     with factory.begin() as session:
         for username, role in (("admin", "admin"), ("operator", "operator"), ("viewer", "viewer")):
             account = session.query(WebAccount).filter_by(username=username).one_or_none()
