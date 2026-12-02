@@ -40,6 +40,9 @@ Nodes may store their own SSH private key and bootstrap password; both are encry
 | `WGOCTOPUS_SSH_KNOWN_HOSTS` | `~/.ssh/known_hosts` | Known-hosts file; TOFU creates it with mode 0600 |
 | `WGOCTOPUS_SSH_TOFU` | `false` | On first use, record the presented key atomically (0600 file); strictly verify every later use and reject changed keys. First-use interception risk remains. |
 | `WGOCTOPUS_SSH_CONNECT_TIMEOUT` | `15` | SSH connection timeout, seconds |
+| `WGOCTOPUS_SSH_KEEPALIVE_INTERVAL` | `15` | SSH keepalive interval for persistent node connections, seconds (0 disables) |
+| `WGOCTOPUS_SSH_KEEPALIVE_COUNT` | `2` | Missed keepalives before the connection is considered dead |
+| `WGOCTOPUS_SSH_WATCHDOG_INTERVAL` | `30` | Liveness round-trip over each persistent SSH connection, seconds (0 disables) |
 | `WGOCTOPUS_AGENT_REQUEST_TIMEOUT` | `30` | Agent HTTP request timeout, seconds; apply uses 75 seconds |
 | `WGOCTOPUS_RECONCILE_INTERVAL` | `30` | Reconciliation interval, seconds |
 | `WGOCTOPUS_RECONCILE_CONCURRENCY` | `4` | Maximum concurrent node reconciliations |

@@ -79,6 +79,9 @@ class Settings:
     oidc_role_map: str = ""
     stats_retention_days: int = 30
     revision_history_keep: int = 50
+    ssh_keepalive_interval: float = 15
+    ssh_keepalive_count: int = 2
+    ssh_watchdog_interval: float = 30
 
     @property
     def oidc_enabled(self):
@@ -126,6 +129,14 @@ class Settings:
             raise ValueError("WGOCTOPUS_REVISION_HISTORY_KEEP must be a positive integer") from exc
         if revision_history_keep < 1:
             raise ValueError("WGOCTOPUS_REVISION_HISTORY_KEEP must be a positive integer")
+        try:
+            ssh_keepalive_interval = float(os.getenv("WGOCTOPUS_SSH_KEEPALIVE_INTERVAL", "15"))
+            ssh_keepalive_count = int(os.getenv("WGOCTOPUS_SSH_KEEPALIVE_COUNT", "2"))
+            ssh_watchdog_interval = float(os.getenv("WGOCTOPUS_SSH_WATCHDOG_INTERVAL", "30"))
+        except ValueError as exc:
+            raise ValueError("WGOCTOPUS_SSH_KEEPALIVE_*/WATCHDOG_INTERVAL must be numeric") from exc
+        if ssh_keepalive_interval < 0 or ssh_watchdog_interval < 0 or ssh_keepalive_count < 1:
+            raise ValueError("WGOCTOPUS_SSH_KEEPALIVE_INTERVAL/WATCHDOG_INTERVAL must be >= 0 and KEEPALIVE_COUNT >= 1")
         kinds_text = os.getenv("WGOCTOPUS_ALERT_KINDS", "")
         kinds = tuple(k.strip() for k in kinds_text.split(",") if k.strip()) or None
         from .alerts import RULES
@@ -234,4 +245,7 @@ class Settings:
                       "oidc_username_claim": os.getenv("WGOCTOPUS_OIDC_USERNAME_CLAIM", "preferred_username"),
                       "oidc_role_map": oidc_role_map,
                       "stats_retention_days": stats_retention_days,
-                      "revision_history_keep": revision_history_keep})
+                      "revision_history_keep": revision_history_keep,
+                      "ssh_keepalive_interval": ssh_keepalive_interval,
+                      "ssh_keepalive_count": ssh_keepalive_count,
+                      "ssh_watchdog_interval": ssh_watchdog_interval})

@@ -20,6 +20,7 @@ from wgoctopus_orch.service import add_peer, create_instance, create_node, place
 from wgoctopus_orch.transport import SshTunnelTransport
 
 TEST_CRYPTO = Crypto(Fernet.generate_key())
+_TRANSPORTS = []
 
 
 @pytest_asyncio.fixture
@@ -47,6 +48,7 @@ async def ssh_server(fake_agent, ssh_keys):
     server = await start_server(0, fake_agent.port, host, client)
     port = server.get_port()
     yield SimpleNamespace(server=server, port=port, host_key=host, client_key=client, client_file=client_file)
+    await _close_all_transports()  # persistent connections would block wait_closed()
     server.close()
     await server.wait_closed()
 
@@ -57,11 +59,18 @@ def node(agent, ssh_server, token=None, client_key=None):
                            agent_token_enc=TEST_CRYPTO.encrypt(token or agent.token))
 
 
+async def _close_all_transports():
+    while _TRANSPORTS:
+        await _TRANSPORTS.pop().close()
+
+
 def make_transport(ssh_server, tmp_path, *, tofu=False, key=None, timeout=1, crypto=TEST_CRYPTO):
-    return SshTunnelTransport(Settings(
+    transport = SshTunnelTransport(Settings(
         ssh_key_file=str(key or ssh_server.client_file),
         ssh_known_hosts=str(tmp_path / "known_hosts"), ssh_tofu=tofu,
         ssh_connect_timeout=timeout, agent_request_timeout=timeout), crypto=crypto)
+    _TRANSPORTS.append(transport)
+    return transport
 
 
 @pytest.mark.asyncio
@@ -108,6 +117,7 @@ async def test_node_bootstrap_password_auth(ssh_server, fake_agent, tmp_path):
     target.ssh_password_enc = TEST_CRYPTO.encrypt("bootstrap-password")
     transport = SshTunnelTransport(Settings(
         ssh_key_file=None, ssh_known_hosts=str(known), ssh_connect_timeout=2), crypto=TEST_CRYPTO)
+    _TRANSPORTS.append(transport)
     async with transport.open(target) as session:
         assert (await session.request("GET", "/healthz")).text == "ok"
 
@@ -140,20 +150,23 @@ async def _assert_closed(connections, port):
 
 
 @pytest.mark.asyncio
-async def test_context_cleanup_on_exit_and_exception(ssh_server, fake_agent, tmp_path, monkeypatch):
+async def test_connection_persists_across_contexts_and_close_releases_it(ssh_server, fake_agent, tmp_path, monkeypatch):
     transport = make_transport(ssh_server, tmp_path, tofu=True)
     context, connections, port = await _tracked_open(monkeypatch, transport, node(fake_agent, ssh_server))
     await context.__aexit__(None, None, None)
-    await _assert_closed(connections, port)
-
-    context, connections, port = await _tracked_open(monkeypatch, transport, node(fake_agent, ssh_server))
+    assert not connections[0].is_closed()  # persistent: exit only closes the HTTP client
+    context = transport.open(node(fake_agent, ssh_server))
+    session = await context.__aenter__()
+    assert int(session._client.base_url.port) == port and len(connections) == 1
     assert not await context.__aexit__(RuntimeError, RuntimeError("test"), None)
+    assert not connections[0].is_closed()
+    await transport.close()
     await _assert_closed(connections, port)
 
 
 @pytest.mark.asyncio
 async def test_context_cleanup_on_cancel(ssh_server, fake_agent, tmp_path, monkeypatch):
-    fake_agent.delay = 30
+    fake_agent.delay = 1
     baseline = asyncio.all_tasks()
     transport = make_transport(ssh_server, tmp_path, tofu=True)
     original = asyncssh.connect
@@ -179,8 +192,12 @@ async def test_context_cleanup_on_cancel(ssh_server, fake_agent, tmp_path, monke
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    # The agent is slow but the tunnel is healthy, so the cancel-triggered check keeps it.
+    await asyncio.sleep(.2)
+    assert not connections[0].is_closed()
+    await transport.close()
     await _assert_closed(connections, info["port"])
-    await asyncio.sleep(0)
+    await asyncio.sleep(1.2)  # let the fake agent's delayed handler finish
     assert {t for t in asyncio.all_tasks() - baseline if t is not asyncio.current_task()} == set()
 
 
@@ -208,6 +225,7 @@ async def test_tofu_pins_and_rejects_changed_key(ssh_server, fake_agent, tmp_pat
     assert f"[127.0.0.1]:{ssh_server.port}" in known.read_text()
     async with transport.open(node(fake_agent, ssh_server)):
         pass
+    await transport.close()  # drop the persistent connection so the new host key is checked
     ssh_server.server.close()
     await ssh_server.server.wait_closed()
     replacement = await start_server(ssh_server.port, fake_agent.port,

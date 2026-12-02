@@ -1,5 +1,6 @@
 """Agent HTTP sessions over an outbound SSH local-forward tunnel."""
 
+import asyncio
 import os
 import tempfile
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -10,6 +11,7 @@ import httpx
 
 from .config import Settings
 from .crypto import Crypto
+from .ssh_pool import SshPool
 
 
 def host_key_client(node, settings):
@@ -59,46 +61,49 @@ class AgentTransport:
         raise NotImplementedError
 
 
+class _PooledSession(AgentSession):
+    """Session over the shared tunnel; reports tunnel health back to the pool."""
+
+    def __init__(self, client, pool, entry):
+        super().__init__(client)
+        self._pool, self._entry = pool, entry
+
+    async def request(self, method, path, **kwargs):
+        try:
+            response = await super().request(method, path, **kwargs)
+        except httpx.TransportError:
+            # Timeout/reset through the tunnel: distinguish a dead SSH connection
+            # from a merely slow or stopped agent, and drop the former.
+            await self._pool.verify(self._entry)
+            raise
+        self._pool.touch(self._entry)
+        return response
+
+
 class SshTunnelTransport(AgentTransport):
-    def __init__(self, settings: Settings | None = None, *, crypto: Crypto | None = None):
+    """Agent access through a persistent per-node SSH connection (see ssh_pool)."""
+
+    def __init__(self, settings: Settings | None = None, *, crypto: Crypto | None = None, pool: SshPool | None = None):
         self.settings = settings or Settings.from_env()
         self.crypto = crypto or Crypto()
+        self.pool = pool or SshPool(self.settings, self.crypto)
+
+    async def close(self):
+        await self.pool.close_all()
 
     @asynccontextmanager
     async def open(self, node):
-        settings = self.settings
-        passphrase = None
-        if settings.ssh_key_passphrase_file:
-            passphrase = Path(settings.ssh_key_passphrase_file).read_text().strip()
-        node_key = getattr(node, "ssh_private_key_enc", None)
-        password_enc = getattr(node, "ssh_password_enc", None)
-        client_keys = [asyncssh.import_private_key(self.crypto.decrypt(node_key))] if node_key else settings.ssh_key_file
-        if not client_keys and not password_enc:
-            raise ValueError("node SSH key or WGOCTOPUS_SSH_KEY_FILE is required")
-        conn = await asyncssh.connect(
-            node.ssh_host, port=node.ssh_port, username=node.ssh_user,
-            client_keys=client_keys,
-            password=self.crypto.decrypt(password_enc) if password_enc else None,
-            passphrase=passphrase,
-            known_hosts=(), client_factory=host_key_client(node, settings),
-            connect_timeout=settings.ssh_connect_timeout, keepalive_interval=30,
-        )
-        listener = None
-        client = None
+        entry = await self.pool.acquire(node)
+        token = self.crypto.decrypt(node.agent_token_enc)
+        client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{entry.port}",
+                                   headers={"Authorization": f"Bearer {token}"})
         try:
-            listener = await conn.forward_local_port("127.0.0.1", 0, "127.0.0.1", node.agent_port)
-            token = self.crypto.decrypt(node.agent_token_enc)
-            client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{listener.get_port()}",
-                                       headers={"Authorization": f"Bearer {token}"})
-            yield AgentSession(client)
+            yield _PooledSession(client, self.pool, entry)
+        except asyncio.CancelledError:
+            self.pool.schedule_verify(entry)  # a cancelled/timed-out op may mean a hung tunnel
+            raise
         finally:
-            if client:
-                await client.aclose()
-            if listener:
-                listener.close()
-                await listener.wait_closed()
-            conn.close()
-            await conn.wait_closed()
+            await client.aclose()
 
 
 class DirectHttpTransport(AgentTransport):
@@ -161,9 +166,10 @@ class AutoTransport(AgentTransport):
 
 
 class RoutingTransport(AgentTransport):
-    def __init__(self, settings, server=None, *, crypto=None):
+    def __init__(self, settings, server=None, *, crypto=None, pool=None):
         self.settings, self.server = settings, server
-        self.ssh = DirectHttpTransport(settings, crypto=crypto) if settings.transport == "direct" else SshTunnelTransport(settings, crypto=crypto)
+        self.ssh = (DirectHttpTransport(settings, crypto=crypto) if settings.transport == "direct"
+                    else SshTunnelTransport(settings, crypto=crypto, pool=pool))
         self.pull = PullTransport(server, settings=settings, crypto=crypto) if server else None
 
     def open(self, node):

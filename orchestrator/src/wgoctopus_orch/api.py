@@ -542,6 +542,9 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                               if transport_factory else None)
             app.state.health_checker = health_checker
             health_task = asyncio.create_task(health_checker.run(stop)) if health_checker else None
+            ssh_pool = getattr(app.state.reconciler, "ssh_pool", None)
+            watchdog_task = (asyncio.create_task(ssh_pool.run_watchdog(stop, sessions))
+                             if ssh_pool and alert_settings.ssh_watchdog_interval > 0 else None)
             alert_task = asyncio.create_task(app.state.alerts.run(stop)) if app.state.alerts else None
             app.state.failover = failover
             if app.state.failover is None and app.state.reconciler:
@@ -593,6 +596,10 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 await task
             if health_task:
                 await health_task
+            if 'watchdog_task' in locals() and watchdog_task:
+                await watchdog_task
+            if 'ssh_pool' in locals() and ssh_pool:
+                await ssh_pool.close_all()
             if 'alert_task' in locals() and alert_task:
                 await alert_task
             if owned_pull_server:
@@ -833,7 +840,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @app.get("/metrics", response_class=Response)
     def metrics(s: Session = Depends(db), _auth=Depends(auth) if not Settings.from_env().metrics_public else None):
-        return Response(render_metrics(s, app.state.reconciler, alerts=app.state.alerts, bot=app.state.telegram_bot, pull_server=app.state.pull_server), media_type="text/plain; version=0.0.4; charset=utf-8")
+        return Response(render_metrics(s, app.state.reconciler, alerts=app.state.alerts, bot=app.state.telegram_bot, pull_server=app.state.pull_server, ssh_pool=getattr(app.state.reconciler, "ssh_pool", None)), media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.get("/v1/alerts", dependencies=[Depends(auth)])
     def alerts_status():
@@ -938,6 +945,19 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                      active_node_id=next((p.node_id for p in placements if p.role == "active"), None), peer_count=peers,
                     created_at=i.created_at)
 
+    def close_ssh(ident):
+        pool = getattr(app.state.reconciler, "ssh_pool", None)
+        if pool is not None:
+            pool.request_close(ident)
+
+    def ssh_connection(ident):
+        pool = getattr(app.state.reconciler, "ssh_pool", None)
+        state = pool.snapshot().get(ident) if pool is not None else None
+        return None if state is None else dict(
+            state=state.state, connected_since=state.connected_since, last_ok_at=state.last_ok_at,
+            last_error=state.last_error, reconnect_count=state.reconnect_count,
+            consecutive_failures=state.consecutive_failures)
+
     def node(n, session):
         rev=session.get(NodeRevision,n.id); obs=session.get(NodeObserved,n.id)
         status=(app.state.reconciler.status().get(n.id) if app.state.reconciler else None)
@@ -950,7 +970,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                     pull_public_key=n.pull_public_key, pull_connected=bool(app.state.pull_server and app.state.pull_server.is_connected(n.id)),
                      enabled=n.enabled,kind=n.kind,wan_interface=n.wan_interface,hop_ip=n.hop_ip,backend_ip=n.backend_ip,
                     desired_revision=rev.desired_revision if rev else None,
-                    pinned=n.pinned,
+                    pinned=n.pinned, ssh_connection=ssh_connection(n.id),
                      connection=("auth_failed" if obs and obs.last_error == "unauthorized" else
                                  "online" if obs and obs.healthy is True else
                                  "offline" if obs and obs.healthy is False else "unknown"),
@@ -1481,6 +1501,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                                     .where(Placement.node_id == ident)).all()
                 for hop_id in hop_ids:
                     service.bump_revision(s,hop_id,cipher)
+        if body.get("enabled") is False or n.mgmt_mode == "pull" or {"ssh_host","ssh_port","ssh_user"} & body.keys():
+            close_ssh(ident)
         kick(s,[ident, *hop_ids]); return node(n,s)
 
     @app.get("/v1/hops/{hop_id}/links", dependencies=[Depends(auth)])
@@ -1538,7 +1560,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         n=s.get(Node,ident)
         if not n: raise HTTPException(404,"unknown node")
         if s.scalar(select(Placement.id).where(Placement.node_id==ident)): raise HTTPException(409,"node has placements")
-        s.delete(n); return Response(status_code=204)
+        s.delete(n); close_ssh(ident); return Response(status_code=204)
 
     def add_peer_op(s,ident,name,owner):
         if owner == service.PROBE_OWNER:

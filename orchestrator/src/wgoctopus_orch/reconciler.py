@@ -20,6 +20,7 @@ from .models import Event, Instance, Node, NodeObserved, Peer, Probe, now_utc
 from .probe_status import ProbeState, ProbeStatusTracker
 from .push import PushOutcome, PushStatus, push_node
 from .renderer import probe_iface_name
+from .ssh_pool import SshBackoffError
 
 log = logging.getLogger(__name__)
 
@@ -89,6 +90,7 @@ class Reconciler:
         self._probe_tracker = ProbeStatusTracker(getattr(settings, "probe_stale_seconds", 180), getattr(settings, "probe_grace_seconds", 60))
         self._probe_statuses, self._last_probe_states = {}, {}
         self._kick = asyncio.Event()
+        self.ssh_pool = None
 
     def kick(self, node_id, force=False):
         self._kicks.add(node_id)
@@ -155,6 +157,10 @@ class Reconciler:
                               crypto=self.crypto),
                     timeout=self.settings.reconcile_node_timeout)
                 session.commit()
+        except SshBackoffError as exc:
+            # Shared reconnect backoff: fail fast, same outcome as an unreachable agent, no event spam.
+            log.debug("Reconcile skipped for node %s: %s", ident, exc)
+            outcome = PushOutcome(PushStatus.FAILED, error="agent unreachable")
         except Exception as exc:  # noqa: BLE001 - one node must never stop the cycle
             log.warning("Reconcile failed for node %s (%s)", ident, type(exc).__name__)
             outcome = PushOutcome(PushStatus.FAILED, error="reconciliation failed")
@@ -379,5 +385,9 @@ def build_reconciler(settings, session_factory=None, pull_server=None):
     if session_factory is None:
         from .db import make_engine, make_session_factory
         session_factory = make_session_factory(make_engine())
+    from .ssh_pool import SshPool
     from .transport import RoutingTransport
-    return Reconciler(session_factory, lambda _node: RoutingTransport(settings, pull_server), settings)
+    pool = SshPool(settings) if settings.transport == "ssh" else None
+    reconciler = Reconciler(session_factory, lambda _node: RoutingTransport(settings, pull_server, pool=pool), settings)
+    reconciler.ssh_pool = pool
+    return reconciler

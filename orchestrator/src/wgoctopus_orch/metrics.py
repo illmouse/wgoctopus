@@ -27,7 +27,7 @@ def escape_label(value: object) -> str:
     return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
 
-def render_metrics(session: Session, reconciler=None, version="0.1.0", now=None, alerts=None, failover=None, bot=None, pull_server=None) -> str:
+def render_metrics(session: Session, reconciler=None, version="0.1.0", now=None, alerts=None, failover=None, bot=None, pull_server=None, ssh_pool=None) -> str:
     lines = []
 
     def sample(name, labels, value):
@@ -78,6 +78,25 @@ def render_metrics(session: Session, reconciler=None, version="0.1.0", now=None,
     family("wgoctopus_pull_connections_total", "counter", "Pull SSH connection outcomes.")
     for result in ("ok", "denied"):
         sample("wgoctopus_pull_connections_total", {"result": result}, pull_server.counters.get("connections_" + result, 0) if pull_server else 0)
+    ssh_states = ssh_pool.snapshot() if ssh_pool is not None else {}
+    ssh_wall = ssh_pool.wall() if ssh_pool is not None else 0
+    family("wgoctopus_ssh_connection_up", "gauge", "Whether the persistent SSH connection to a node is established.")
+    family("wgoctopus_ssh_connection_age_seconds", "gauge", "Age of the current persistent SSH connection.")
+    family("wgoctopus_ssh_reconnects_total", "counter", "SSH reconnects since process start; resets on restart.")
+    family("wgoctopus_ssh_connect_failures_total", "counter", "Failed SSH connection attempts since process start; resets on restart.")
+    family("wgoctopus_ssh_last_ok_timestamp_seconds", "gauge", "Timestamp of the last successful SSH operation or liveness probe.")
+    for node in nodes:
+        ssh = ssh_states.get(node.id)
+        if ssh is None:
+            continue
+        labels = {"node": node.name}
+        sample("wgoctopus_ssh_connection_up", labels, int(ssh.state == "connected"))
+        if ssh.state == "connected" and ssh.connected_since is not None:
+            sample("wgoctopus_ssh_connection_age_seconds", labels, max(0, ssh_wall - ssh.connected_since))
+        sample("wgoctopus_ssh_reconnects_total", labels, ssh.reconnect_count)
+        sample("wgoctopus_ssh_connect_failures_total", labels, ssh.connect_failures_total)
+        if ssh.last_ok_at is not None:
+            sample("wgoctopus_ssh_last_ok_timestamp_seconds", labels, ssh.last_ok_at)
     instances = session.scalars(select(Instance).order_by(Instance.name)).all()
     counts = {}
     for node in nodes:
