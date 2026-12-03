@@ -34,7 +34,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import agent_images, bootstrap, service, webauth, webui
+from . import agent_images, bootstrap, service, settings_store, webauth, webui
 from . import oidc as oidc_mod
 from . import service_users as users
 from .alerts import AlertDispatcher, NotifyError, TelegramNotifier
@@ -54,7 +54,6 @@ from .models import (
     AgentImage,
     Event,
     FailoverProposal,
-    FailoverSettings,
     HopLink,
     Instance,
     Node,
@@ -65,6 +64,7 @@ from .models import (
     PeerStats,
     Placement,
     Probe,
+    Setting,
     User,
     UserInstanceAccess,
     UserRequest,
@@ -425,14 +425,24 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         "eval_interval": "WGOCTOPUS_FAILOVER_EVAL_INTERVAL",
     }
 
+    failover_keys = {
+        "mode": "failover_mode",
+        "down_seconds": "failover_down_seconds",
+        "proposal_ttl_seconds": "failover_proposal_ttl_seconds",
+        "cooldown_seconds": "failover_cooldown_seconds",
+        "eval_interval": "failover_eval_interval",
+    }
+
+    def stored_failover(session):
+        rows = {row.key: row.value for row in session.scalars(select(Setting).where(Setting.key.in_(failover_keys.values())))}
+        return {key: rows[name] for key, name in failover_keys.items() if name in rows}
+
     def effective_failover_settings(session=None):
         if session is None:
             with sessions() as db_session:
-                row = db_session.get(FailoverSettings, 1)
-                stored = {key: getattr(row, key) for key in failover_env} if row else {}
+                stored = stored_failover(db_session)
         else:
-            row = session.get(FailoverSettings, 1)
-            stored = {key: getattr(row, key) for key in failover_env} if row else {}
+            stored = stored_failover(session)
         configured = {
             "mode": alert_settings.failover_mode,
             "down_seconds": alert_settings.failover_down_seconds,
@@ -453,18 +463,13 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         }
 
     def save_failover_settings(values):
+        # failover settings live in the generic settings table (migration 0023)
         with sessions.begin() as session:
-            row = session.get(FailoverSettings, 1)
-            editable = {key: value for key, value in values.items() if failover_env[key] not in os.environ}
-            if row is None:
-                row = FailoverSettings(id=1, **{
-                    "mode": "confirm", "down_seconds": 120, "proposal_ttl_seconds": 900,
-                    "cooldown_seconds": 600, "eval_interval": 15, **editable,
-                })
-                session.add(row)
-            else:
-                for key, value in editable.items():
-                    setattr(row, key, value)
+            stored = stored_failover(session)
+            for key, value in values.items():
+                if failover_env[key] in os.environ or (key in stored and stored[key] == value):
+                    continue
+                settings_store.set_value(session, failover_keys[key], value, "ui", crypto=None)
         return failover_settings_view()
     if alert_settings.web_enabled:
         app_web_sessions = webauth.SessionStore(sessions, ttl_seconds=alert_settings.web_session_ttl, idle_seconds=alert_settings.web_session_idle)

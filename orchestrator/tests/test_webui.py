@@ -25,7 +25,6 @@ from wgoctopus_orch.models import (
     BotUser,
     Event,
     FailoverProposal,
-    FailoverSettings,
     HopLink,
     Instance,
     Node,
@@ -33,6 +32,7 @@ from wgoctopus_orch.models import (
     Peer,
     PeerStats,
     Probe,
+    Setting,
     UserRequest,
     WebAccount,
 )
@@ -872,8 +872,8 @@ def test_failover_settings_env_priority_roles_and_csrf(tmp_path, crypto, monkeyp
         assert client.post("/ui/failover/settings", data=payload).status_code == 403
         assert client.post("/ui/failover/settings", data=payload | {"_csrf": csrf_of(client)["X-CSRF-Token"]}).status_code == 303
         with sessions() as s:
-            row = s.get(FailoverSettings, 1)
-            assert row.mode == "confirm" and row.down_seconds == 80 and row.eval_interval == 5
+            rows = {r.key: r.value for r in s.scalars(select(Setting))}
+            assert "failover_mode" not in rows and rows["failover_down_seconds"] == 80 and rows["failover_eval_interval"] == 5
         assert "auto" in client.get("/ui/failover").text
         assert client.post("/ui/failover/settings", data=payload | {"down_seconds": "0", "_csrf": csrf_of(client)["X-CSRF-Token"]}).status_code == 400
         client.cookies.clear()

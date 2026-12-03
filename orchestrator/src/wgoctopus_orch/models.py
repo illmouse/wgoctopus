@@ -1,6 +1,7 @@
 """Relational desired and observed state models."""
 
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import (
     BigInteger,
@@ -207,14 +208,26 @@ class AlertState(Base):
     value: Mapped[str] = mapped_column(Text, nullable=False)
 
 
-class FailoverSettings(Base):
-    __tablename__ = "failover_settings"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    mode: Mapped[str] = mapped_column(String, nullable=False)
-    down_seconds: Mapped[float] = mapped_column(nullable=False)
-    proposal_ttl_seconds: Mapped[float] = mapped_column(nullable=False)
-    cooldown_seconds: Mapped[float] = mapped_column(nullable=False)
-    eval_interval: Mapped[float] = mapped_column(nullable=False)
+class Setting(Base):
+    __tablename__ = "settings"
+    key: Mapped[str] = mapped_column(String, primary_key=True)
+    value: Mapped[Any] = mapped_column(JSON, nullable=False)
+    encrypted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    source: Mapped[str] = mapped_column(String, default="db", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+    updated_by: Mapped[str | None] = mapped_column(String)
+
+
+class SettingHistory(Base):
+    __tablename__ = "settings_history"
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+    key: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    old_value: Mapped[Any | None] = mapped_column(JSON)
+    new_value: Mapped[Any | None] = mapped_column(JSON)
+    changed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    source: Mapped[str] = mapped_column(String, default="db", nullable=False)
+    actor: Mapped[str | None] = mapped_column(String)
 
 
 class FailoverProposal(Base):

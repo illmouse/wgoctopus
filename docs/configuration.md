@@ -2,7 +2,7 @@
 
 The rules are in [architecture.md](architecture.md#configuration-principle): everything is configurable in the UI; ENV values are shown but locked; BOOTSTRAP only seeds; precedence is `env` > database > default.
 
-This page classifies the current settings (audit of 2026-12-02) and describes the planned implementation. **Status: the principle is not implemented yet.** Today everything below is read from ENV once at startup, except the failover group.
+This page classifies the current settings (audit of 2026-12-02) and describes the planned implementation. **Status: partly implemented.** Steps 1 and 2 of the plan below (registry, storage) are done (roadmap 8a.2). Settings are still read once at startup, from ENV only, except the failover group, which already reads and writes the `settings` table. The live accessor and bootstrap seeding are not done yet.
 
 ## Classes
 
@@ -59,12 +59,22 @@ The bot (`BOT_TOKEN`, `ORCH_URL`, `ORCH_TOKEN`, `BOT_INSTANCE`, `ADMIN_USERNAMES
 
 ## Planned implementation
 
-1. **Registry.** Split `Settings.from_env()` into per-key specs: name, type, default, validator, secret flag, class (A/B/C), group, description. The "auto" derivations (`ALERTS_ENABLED`, button modes) become explicit resolution functions.
-2. **Storage.** A generic `settings` table (key, JSON value, updated_at, updated_by); secrets encrypted with the master key. Generalise the `failover_settings` approach; migrate that table into it.
-3. **Resolution.** `get(key)` returns value and source (`env`, `ui`, `bootstrap`, `default`). A `*_FILE` variable counts as `env`. Bootstrap `settings:` values are seeded once (insert if absent), tagged `bootstrap` until edited.
-4. **Live access.** Replace the frozen singleton with a holder; consumers call it at use time. Redirect the direct `from_env()` / `os.getenv` readers. Class C components first read at startup, later re-created on change.
-5. **API and UI.** `GET/PUT /api/v1/settings` (writes to locked keys return 409 with the source). A settings page grouped as above, with source badges, lock icons, restart markers and secret placeholders. Admin role only.
+1. **Registry. Implemented** (`settings_registry.py`). Per-key `Spec`s (key, type, default, parser, class A/B/C/S, group, restart, secret, env name, `*_FILE` name, derive) cover every field of `Settings`; the parsers and error messages are the former `from_env` code verbatim. `resolve()` / `build_settings(env, db_rows)` / `describe()` implement the resolution; `Settings.from_env()` is `build_settings(os.environ, {})`. The "auto" values (`alerts_enabled`, `telegram_buttons`, `telegram_failover_buttons`, `web_cookie_secure`) are derive functions computed on read from other resolved keys, never stored. Class A keys (`database_url`, `data_dir`, `master_key`, `schema_path`, `migrations_path`, `alembic_config`, `auto_migrate`, `bootstrap_file`, `bootstrap_apply`) never consult the database. A golden test compares the registry with a copy of the old `from_env` on a matrix of inputs.
+2. **Storage. Implemented** (migration `0023_settings`, `settings_store.py`).
+   - `settings(key PK, value JSON, encrypted, source 'db'|'bootstrap', updated_at, updated_by)`. Secret rows hold `{"enc": "<token>"}` with `encrypted = true` (envelope encryption, see below).
+   - `settings_history(id, ts, key, old_value, new_value, changed, source, actor)`: old and new values of the last 500 changes per key. For secret keys only `changed = true` is recorded, with null old/new.
+   - `set_value` / `delete_value` validate through the spec, reject env-locked keys (`Locked`) and class A keys (`NotEditable`), and write the row, the history row and one `settings.changed` event in the caller's transaction. The event data is `{key, actor, old, new}`, or `{key, changed: true}` for secrets.
+3. **Resolution.** `get(key)` returns value and source (`env`, `db`, `bootstrap`, `default`). A `*_FILE` variable counts as `env`. Bootstrap `settings:` values are seeded once (insert if absent), tagged `bootstrap` until edited. Resolution exists (`resolve`); bootstrap seeding is not done.
+4. **Live access.** Replace the frozen singleton with a holder; consumers call it at use time. Redirect the direct `from_env()` / `os.getenv` readers. Class C components first read at startup, later re-created on change. Not done.
+5. **API and UI.** `GET/PUT /api/v1/settings` (writes to locked keys return 409 with the source). A settings page grouped as above, with source badges, lock icons, restart markers and secret placeholders. Admin role only. Not done.
 6. **Docs and tests.** Per-key tests for precedence; update `deploy/README.md` so it states that ENV is optional apart from class A.
+
+Implementation decisions (8a.2 steps 1-2):
+
+- `failover_settings` is dropped in `0023` itself. Its single row is copied into the `settings` rows `failover_mode`, `failover_down_seconds`, `failover_proposal_ttl_seconds`, `failover_cooldown_seconds`, `failover_eval_interval` (source `db`); the downgrade recreates the table and copies the keys back. The failover API and UI read and write these rows through the store (same locked semantics, validation and audit names; the range checks that were table constraints now live in the registry).
+- `*_FILE` secrets are re-read on every rebuild of the settings; a non-empty `*_FILE` wins over the plain variable, exactly as before. A present-but-empty variable counts as set.
+- History keeps old and new values (non-secret) for the last 500 changes per key. This extends decision 3 below, which planned an event without values; secrets never record values anywhere.
+- The bootstrap `prune` option does not touch settings.
 
 ## Decisions
 
