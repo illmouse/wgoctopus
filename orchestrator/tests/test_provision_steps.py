@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from wgoctopus_orch.config import Settings
 from wgoctopus_orch.models import Node
 from wgoctopus_orch.provision import ExecResult, ProvisionError, ProvisionRunner, Step, StepContext
-from wgoctopus_orch.provision_steps import STEPS, harden, mgmt_user
+from wgoctopus_orch.provision_steps import STEPS, fail2ban_jail, harden, mgmt_user
 from wgoctopus_orch.service import create_node
 
 TOKEN = "tok-0123456789abcdef"
@@ -122,6 +122,52 @@ async def test_harden_skip_and_ssh_config_rollback():
     assert any("Include /etc/ssh/sshd_config.d/*.conf" in c for c in host.cmds)
     rollback = next(c for c in host.cmds if "/tmp/wgoctopus-sshd_config.bak /etc/ssh/sshd_config" in c)
     assert "/tmp/wgoctopus-sshd.conf.bak" in rollback
+
+
+DEFAULT_IGNORE = "ignoreip = 127.0.0.1/8 ::1\n"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("", ()),
+    ("203.0.113.5", ("203.0.113.5",)),
+    ("2001:db8::1", ("2001:db8::1",)),
+    ("10.0.0.0/8, 192.168.1.7/24", ("10.0.0.0/8", "192.168.1.0/24")),
+    ("203.0.113.5 2001:db8::/32,203.0.113.5\n127.0.0.1/8 ::1", ("203.0.113.5", "2001:db8::/32", "127.0.0.0/8", "::1")),
+])
+def test_fail2ban_jail_rendering(monkeypatch, raw, expected):
+    monkeypatch.setenv("WGOCTOPUS_FAIL2BAN_IGNOREIP", raw)
+    extras = Settings.from_env().fail2ban_ignoreip
+    assert extras == expected
+    jail = fail2ban_jail(extras)
+    assert jail.startswith("[sshd]\nenabled = true\nmaxretry = 5\nbantime = 1h\nfindtime = 10m\nbackend = systemd\n")
+    line = jail.splitlines()[-1]
+    entries = line.removeprefix("ignoreip = ").split()
+    assert entries[:2] == ["127.0.0.1/8", "::1"]
+    assert entries[2:] == [e for e in expected if e not in ("127.0.0.0/8", "::1")]
+    assert len(entries) == len(set(entries))
+    if not raw:
+        assert jail.endswith(DEFAULT_IGNORE)
+
+
+@pytest.mark.parametrize("raw", ["not-an-ip", "10.0.0.1, 300.1.1.1", "10.0.0.0/33"])
+def test_fail2ban_ignoreip_invalid_rejected(monkeypatch, raw):
+    monkeypatch.setenv("WGOCTOPUS_FAIL2BAN_IGNOREIP", raw)
+    with pytest.raises(ValueError, match="WGOCTOPUS_FAIL2BAN_IGNOREIP.*"):
+        Settings.from_env()
+
+
+@pytest.mark.asyncio
+async def test_harden_rerun_updates_jail_and_reloads():
+    host = FakeHost()
+    node = SimpleNamespace(ssh_port=22, agent_port=18080, ssh_user="root")
+    for ignore, expected in ((("198.51.100.0/24",), "127.0.0.1/8 ::1 198.51.100.0/24"), ((), "127.0.0.1/8 ::1")):
+        host.stdins.clear()
+        host.cmds.clear()
+        ctx = StepContext(node, Settings(fail2ban_ignoreip=ignore), host, {}, extra={"distro": "debian"})
+        await harden(ctx)
+        jail = next(b.decode() for b in host.stdins if b.startswith(b"[sshd]"))
+        assert f"ignoreip = {expected}\n" in jail
+        assert any("systemctl reload fail2ban" in c for c in host.cmds)
 
 
 @pytest.mark.asyncio

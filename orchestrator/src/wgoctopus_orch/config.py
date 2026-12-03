@@ -1,5 +1,6 @@
 """Environment-backed application settings."""
 
+import ipaddress
 import os
 import re
 from dataclasses import dataclass, field
@@ -15,6 +16,21 @@ def schema_path() -> Path:
     if configured:
         return Path(configured)
     return Path(__file__).resolve().parents[3] / "schema" / "state.schema.json"
+
+
+def parse_ignoreip(value):
+    """Parse comma/whitespace separated IPs and CIDRs; return normalized, deduplicated strings."""
+    result = []
+    for item in re.split(r"[,\s]+", value or ""):
+        if not item:
+            continue
+        try:
+            normalized = str(ipaddress.ip_network(item, strict=False) if "/" in item else ipaddress.ip_address(item))
+        except ValueError as exc:
+            raise ValueError(f"WGOCTOPUS_FAIL2BAN_IGNOREIP contains an invalid IP or CIDR: {item!r}") from exc
+        if normalized not in result:
+            result.append(normalized)
+    return tuple(result)
 
 
 @dataclass(frozen=True)
@@ -82,6 +98,7 @@ class Settings:
     ssh_keepalive_interval: float = 15
     ssh_keepalive_count: int = 2
     ssh_watchdog_interval: float = 30
+    fail2ban_ignoreip: tuple[str, ...] = ()
 
     @property
     def oidc_enabled(self):
@@ -248,4 +265,5 @@ class Settings:
                       "revision_history_keep": revision_history_keep,
                       "ssh_keepalive_interval": ssh_keepalive_interval,
                       "ssh_keepalive_count": ssh_keepalive_count,
-                      "ssh_watchdog_interval": ssh_watchdog_interval})
+                      "ssh_watchdog_interval": ssh_watchdog_interval,
+                      "fail2ban_ignoreip": parse_ignoreip(os.getenv("WGOCTOPUS_FAIL2BAN_IGNOREIP", ""))})

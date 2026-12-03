@@ -168,17 +168,38 @@ def test_legacy_install_with_wrong_env_key_refuses(env, monkeypatch):
         assert s.scalars(select(CryptoKey)).first() is None
 
 
-def test_world_readable_key_file_refused_group_warns(env, caplog):
+@pytest.mark.parametrize("mode", [0o644, 0o604, 0o607])
+def test_other_bits_refused(env, mode):
     _, factory, path = env
     keystore.load_crypto(factory, path)
-    key_file = path / "master.key"
-    os.chmod(key_file, 0o604)
+    os.chmod(path / "master.key", mode)
     with pytest.raises(RuntimeError, match="world-readable"):
         keystore.load_crypto(factory, path)
-    os.chmod(key_file, 0o640)
-    caplog.set_level(logging.WARNING)
+
+
+@pytest.mark.parametrize("mode", [0o440, 0o640])
+def test_group_read_logs_info_only(env, caplog, mode):
+    _, factory, path = env
     keystore.load_crypto(factory, path)
-    assert "accessible by its group" in caplog.text
+    os.chmod(path / "master.key", mode)
+    caplog.clear()
+    caplog.set_level(logging.INFO)
+    keystore.load_crypto(factory, path)
+    records = [r for r in caplog.records if "by its group" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.INFO]
+    assert "mounted secrets" in records[0].getMessage()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING and "group" in r.getMessage()]
+
+
+def test_group_write_warns(env, caplog):
+    _, factory, path = env
+    keystore.load_crypto(factory, path)
+    os.chmod(path / "master.key", 0o660)
+    caplog.clear()
+    caplog.set_level(logging.INFO)
+    keystore.load_crypto(factory, path)
+    records = [r for r in caplog.records if "by its group" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.WARNING]
 
 
 def test_invalid_env_key_and_missing_data_dir(env, monkeypatch):

@@ -129,6 +129,16 @@ async def mgmt_user(ctx):
     ctx.log(f"management user {name} ready")
 
 
+def fail2ban_jail(extra_ignoreip=()):
+    """Render the sshd jail; fail2ban's default ignore entries stay first, extras deduplicated."""
+    entries = []  # "127.0.0.0/8" is the normalized form of the default 127.0.0.1/8
+    for item in ("127.0.0.1/8", "::1", *extra_ignoreip):
+        if item not in entries and item != "127.0.0.0/8":
+            entries.append(item)
+    return ("[sshd]\nenabled = true\nmaxretry = 5\nbantime = 1h\nfindtime = 10m\nbackend = systemd\n"
+            f"ignoreip = {' '.join(entries)}\n")
+
+
 async def harden(ctx):
     """Apply idempotent baseline SSH, brute-force, firewall and PAM safeguards."""
     if ctx.options.get("harden", True) is False:
@@ -162,10 +172,10 @@ async def harden(ctx):
         raise ProvisionError("sshd configuration validation failed")
     await ex.run("rm -f /tmp/wgoctopus-sshd_config.bak /tmp/wgoctopus-sshd.conf.bak; systemctl reload ssh 2>/dev/null || systemctl reload sshd")
     await ex.run("DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban iptables-persistent libpam-pwquality")
-    jail = "[sshd]\nenabled = true\nmaxretry = 5\nbantime = 1h\nfindtime = 10m\nbackend = systemd\n"
+    jail = fail2ban_jail(getattr(ctx.settings, "fail2ban_ignoreip", ()))
     await ex.run("install -d -m 0755 /etc/fail2ban/jail.d")
     await ex.run("tee /etc/fail2ban/jail.d/wgoctopus.conf >/dev/null", stdin=jail.encode())
-    await ex.run("systemctl enable --now fail2ban")
+    await ex.run("systemctl enable --now fail2ban; systemctl reload fail2ban")
     firewall = (
         "#!/bin/sh\n"
         "iptables -N WGOCTOPUS-INPUT 2>/dev/null || true\n"

@@ -72,8 +72,11 @@ def read_key_file(path: Path) -> bytes:
         raise RuntimeError(f"cannot read key file {path}") from exc
     if mode & 0o007:
         raise RuntimeError(f"key file {path} is world-readable (mode {mode:04o}); run: chmod 600 {path}")
-    if mode & 0o070:
-        log.warning("key file %s is accessible by its group (mode %04o); 0600 is recommended", path, mode)
+    if mode & 0o020:
+        log.warning("key file %s is writable by its group (mode %04o); 0600 is recommended", path, mode)
+    elif mode & 0o040:
+        log.info("key file %s is readable by its group (mode %04o); expected for mounted secrets "
+                 "(e.g. Kubernetes fsGroup), 0600 otherwise", path, mode)
     return _validate(data, f"key file {path}")
 
 

@@ -78,7 +78,7 @@ All stages are done and shipped in migrations 0016-0021:
 3. Removed: out of scope (deployment manifests are not shipped).
 4. **P0 — Backup and restore (8).** App-level tooling and docs: SQLite online backup command/CLI, master key handling, restore procedure doc, and a tested restore drill.
 5. **P1 — Import cutover (5.4).** Rehearse on a copy of the real data, then perform cutover with a rollback plan.
-6. **P1 — Provisioning: fail2ban ignoreip.** Add the orchestrator address to the fail2ban jail `ignoreip` (`provision_steps.py` ~164-168), configurable. Not implemented.
+6. **P1 — Provisioning: fail2ban ignoreip.** Done: `WGOCTOPUS_FAIL2BAN_IGNOREIP` (IPs/CIDRs) is written to the node's sshd jail as `ignoreip = 127.0.0.1/8 ::1 <extras>` on each provisioning run, with a fail2ban reload. Restricting node SSH access remains in 6a.
 6a. **P1 — Provisioning: restrict node SSH access.** Reduce the damage of a leaked orchestrator SSH key: restricted `authorized_keys` (`restrict`, `permitopen` only to the agent port, no shell), a separate key per node; evaluate short-lived SSH certificates from an own CA later. Pairs with the `ignoreip` item; see the analysis in configuration.md.
 7. **P1 — Production monitoring (8).** Prometheus alert rules (node unreachable, handshake stale, probe down, failover events, store/backup age) and a Grafana dashboard.
 8. **P1 — Rollout runbook (8).** Upgrade order, migration policy, agent image rollout via Stage G, rollback.

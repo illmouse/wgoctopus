@@ -20,6 +20,7 @@ setup is [`bootstrap.example.yaml`](bootstrap.example.yaml); local setup is in
   - `WGOCTOPUS_API_TOKEN` (shared with the bot as `ORCH_TOKEN`)
   - `WGOCTOPUS_WEB_ADMIN_PASSWORD`
 - Master key (optional): `WGOCTOPUS_MASTER_KEY` or `WGOCTOPUS_MASTER_KEY_FILE` (Fernet key). Without it, the first start of an empty database generates `master.key` (mode 0600) in the data directory (`WGOCTOPUS_DATA_DIR`, default: the directory of the SQLite file) and logs a warning that the key sits next to the database. For production supply the key from a separate mount. An existing install must keep supplying its current key once; it is adopted automatically. The orchestrator refuses to start when the database has a wrapped key but the master key is missing or does not match, and never generates a new one over existing data. Use `rotate-master-key` and `export-key` (see [configuration.md](../docs/configuration.md)).
+- Provisioning (optional): `WGOCTOPUS_FAIL2BAN_IGNOREIP` (comma/space separated IPs or CIDRs) is added to the node fail2ban `sshd` jail `ignoreip` on each provisioning run. Set it to the orchestrator's egress address (in a cluster this is the egress/NAT address, which the app cannot discover). A master key file readable by its group (0440/0640, e.g. a Kubernetes secret mount) is accepted and logged at INFO.
 - SSH private key and `known_hosts` for push mode (SSH provisioning).
 - Optional: `WGOCTOPUS_SSH_KEEPALIVE_INTERVAL` (15), `WGOCTOPUS_SSH_KEEPALIVE_COUNT` (2) and
   `WGOCTOPUS_SSH_WATCHDOG_INTERVAL` (30, 0 disables) tune the persistent per-node SSH
