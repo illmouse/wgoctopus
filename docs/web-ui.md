@@ -50,7 +50,7 @@ Secrets (private keys, tokens, SSH keys) are never rendered in the UI; the peer 
 
 ## Local authentication
 
-`POST /auth/login` accepts `{username,password}` and sets the `wgoctopus_session` cookie; `GET /auth/me` reports the current identity and CSRF token, and `POST /auth/logout` requires `X-CSRF-Token`. Sessions use absolute and idle expiry. `/v1` continues to require its static bearer token; web-account API routes remain compatible. The admin-only `/ui/users` page manages unified users, Telegram links and optional web access; `/ui/accounts` redirects there. Bootstrap the first local admin with `WGOCTOPUS_WEB_ADMIN_PASSWORD` or `_FILE` (file takes precedence), optionally set `WGOCTOPUS_WEB_ADMIN_USERNAME`.
+`POST /auth/login` accepts `{username,password}` and sets the `wgoctopus_session` cookie; `GET /auth/me` reports the current identity and CSRF token, and `POST /auth/logout` requires `X-CSRF-Token`. Sessions use absolute and idle expiry. `/v1` continues to require its static bearer token; web-account API routes remain compatible. The admin-only `/ui/users` page manages unified users, Telegram links and optional web access; `/ui/accounts` redirects there. Bootstrap the first local admin with `WGOCTOPUS_WEB_ADMIN_PASSWORD` or `_FILE` (file takes precedence), optionally set `WGOCTOPUS_WEB_ADMIN_USERNAME`. While that password is set the admin account is env-managed: a changed env value is re-applied at start (WARNING in the log), and changing that account's password through the UI or `PATCH /v1/web-accounts/{username}` is refused with 409 `password_locked_by_env`. Without the env password the UI owns it.
 
 ## Bootstrap YAML
 

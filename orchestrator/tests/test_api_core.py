@@ -15,9 +15,10 @@ def test_auth_and_docs(api, monkeypatch):
     assert create_app(session_factory=api[1], crypto=api[3], migrate=False).openapi_url == "/openapi.json"
 
 
-def test_create_app_requires_auth(monkeypatch):
+def test_create_app_unreadable_token_file_raises(monkeypatch, tmp_path):
+    # no token configured is allowed since 8a.3 (see test_api_tokens.py); an unreadable file is not
     monkeypatch.delenv("WGOCTOPUS_API_TOKEN", raising=False)
-    monkeypatch.delenv("WGOCTOPUS_API_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("WGOCTOPUS_API_TOKEN_FILE", str(tmp_path / "missing"))
     monkeypatch.setenv("WGOCTOPUS_API_ALLOW_NO_AUTH", "false")
     with pytest.raises(RuntimeError):
         create_app(crypto=object())

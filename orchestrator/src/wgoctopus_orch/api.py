@@ -35,7 +35,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import agent_images, bootstrap, service, settings_store, webauth, webui
+from . import agent_images, api_tokens, bootstrap, service, settings_store, webauth, webui
 from . import oidc as oidc_mod
 from . import service_users as users
 from .alerts import AlertDispatcher, NotifyError, TelegramNotifier
@@ -483,11 +483,17 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                     ))
                     if account is None:
                         webauth.create_account(session, alert_settings.web_admin_username, alert_settings.web_admin_password, "admin")
-                    elif not account.web_enabled:
-                        account.web_enabled = True
-                        account.role = "admin"
-                        account.source = "local"
-                        account.password_hash = webauth.hash_password(alert_settings.web_admin_password)
+                    else:
+                        # env-managed admin: re-apply only when the value changed (a matching hash is never rewritten)
+                        stale = not (account.password_hash and webauth.verify_password(alert_settings.web_admin_password, account.password_hash))
+                        if stale or not account.web_enabled:
+                            account.web_enabled = True
+                            account.role = "admin"
+                            account.source = "local"
+                        if stale:
+                            account.password_hash = webauth.hash_password(alert_settings.web_admin_password)
+                            webauth._event(session, "web_account.updated", account.username, {"reason": "env_password"})
+                            log.warning("admin password re-applied from env")
             app.state.bootstrap_last_apply = None
             if alert_settings.bootstrap_file and alert_settings.bootstrap_apply:
                 try:
@@ -612,9 +618,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     app.state.bootstrap_last_apply = None
     token = _token()
     allow_no_auth = os.getenv("WGOCTOPUS_API_ALLOW_NO_AUTH", "false").lower() == "true"
-    if not token and not allow_no_auth:
-        raise RuntimeError("WGOCTOPUS_API_TOKEN or WGOCTOPUS_API_TOKEN_FILE is required")
-    if not token:
+    if allow_no_auth and not token:
         log.warning("API authentication disabled; development mode only")
 
     def db():
@@ -629,9 +633,13 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 session.close()
 
     def auth(authorization: str | None = Header(default=None)):
-        if token and (not authorization or not authorization.startswith("Bearer ") or
-                      not hmac.compare_digest(authorization[7:], token)):
-            raise HTTPException(401, "authentication required", headers={"WWW-Authenticate": "Bearer"})
+        if not api_tokens.has_tokens(alert_settings, token):
+            if allow_no_auth:
+                return
+        elif authorization and authorization.startswith("Bearer ") and api_tokens.verify_api_token(
+                authorization[7:], token, alert_settings):
+            return
+        raise HTTPException(401, "authentication required", headers={"WWW-Authenticate": "Bearer"})
 
     app.state.web_sessions, app.state.web_throttle = app_web_sessions, app_web_throttle
 
@@ -662,8 +670,13 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             return info
         return dependency
 
+    def admin_password_locked(username):
+        """The env-managed admin keeps the configured password while it is set; the UI/API may not change it."""
+        return bool(alert_settings.web_admin_password) and str(username).lower() == alert_settings.web_admin_username.lower()
+
     def web_error(exc):
-        status = {"invalid": 422, "weak_password": 422, "conflict": 409, "not_found": 404, "last_admin": 409}[exc.code]
+        status = {"invalid": 422, "weak_password": 422, "conflict": 409, "not_found": 404, "last_admin": 409,
+                  "password_locked_by_env": 409}[exc.code]
         raise HTTPException(status, detail={"error": exc.code}) from None
 
     def account_json(a):
@@ -787,7 +800,9 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         ):
             raise HTTPException(403, detail={"error": "self_account"})
         try:
-            if body.get("password") is not None: webauth.set_password(s, account, body["password"])
+            if body.get("password") is not None:
+                if admin_password_locked(account.username): raise webauth.WebAuthError("password_locked_by_env")
+                webauth.set_password(s, account, body["password"])
             if body.get("role") is not None: webauth.set_role(s, account, body["role"])
             if body.get("enabled") is not None: webauth.set_enabled(s, account, body["enabled"])
             if body.get("enabled") is False: app_web_sessions.revoke_account(account.id)
@@ -1868,7 +1883,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                                      delete_instance=ui_delete_instance, delete_node=ui_delete_node),
                 failovers=failovers_page, failover_info=failover_info, requests=requests_page,
                 bootstrap_info=lambda: dict(bootstrap_status(), configured_apply=alert_settings.bootstrap_apply),
-                save_failover_settings=save_failover_settings,
+                save_failover_settings=save_failover_settings, password_locked=admin_password_locked,
                 crypto=cipher, kick=lambda ids: kick(None, ids),
                 revoke_account=app_web_sessions.revoke_account,
                 refresh_peer_stats=lambda s, records: refresh_stats_for_peers(s, records),

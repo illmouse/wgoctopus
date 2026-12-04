@@ -52,7 +52,7 @@ The bot (`BOT_TOKEN`, `ORCH_URL`, `ORCH_TOKEN`, `BOT_INSTANCE`, `ADMIN_USERNAMES
 
 ## Known inconsistencies to fix
 
-- `WGOCTOPUS_WEB_ADMIN_PASSWORD` is re-applied at every startup and overwrites a password changed in the UI. Under the principle it is a locked value while present in ENV; the UI password change must be refused while it is set.
+- Fixed in 8a.3 (stage 1): the earlier claim that `WGOCTOPUS_WEB_ADMIN_PASSWORD` overwrote a UI-changed password at every start was wrong. The code only re-applied it when the existing account had `web_enabled` false, so a UI change survived a restart (regression test `tests/test_admin_password_env.py`). Semantics now: while the password (or its `_FILE`) is set, the admin account (`WEB_ADMIN_USERNAME`) is env-managed. It is created if missing; if it exists, the env password is re-applied at start only when it no longer matches the stored hash (rotation of the env value works; a matching hash is never rewritten), the account is re-enabled and forced to role admin when needed, and a WARNING `admin password re-applied from env` is logged with an audit event (no value). `PATCH /v1/web-accounts/{username}` and the UI refuse a password change for that account with 409 `password_locked_by_env`; other accounts and other fields are unaffected. With no env password the UI owns the password. A password set in the database through the settings store counts as set for this purpose.
 - `api.py:~842` and `metrics.py:47` call `Settings.from_env()` directly and would ignore database values. `service.py:~229` reads `REVISION_HISTORY_KEEP` through `os.getenv`, duplicating `Settings`.
 - Failover "locked" means "present in `os.environ`", with no source badge in the UI.
 - Whether bootstrap rows edited in the UI are overwritten on restart is not fully traced in `bootstrap.py`; verify (this concerns entities, not settings).
@@ -95,6 +95,10 @@ Implementation decisions (8a.2 steps 1-3):
 | Self-lockout through the UI | **Open.** To be examined separately (which keys are lockout-prone, confirmation or auto-revert, CLI recovery). |
 | Backups hold everything (DB plus key) | **Deferred.** To be worked out separately; the P0 backup/restore task waits for the master key decision. |
 | Removed ENV reveals an old DB value | **Open.** Needs more thought: the shadowed-value display is a proposal, not a decision. |
+
+## API token without env
+
+`WGOCTOPUS_API_TOKEN(_FILE)` is no longer required to build the app. Every `/v1` request is checked by `api_tokens.verify_api_token`: the env token (locked, always valid) and the stored `api_token_hash` (setting, SHA-256 hex of a 256-bit random token, encrypted at rest as a secret setting) are both compared with `hmac.compare_digest`, with no early exit. With neither, `/v1` answers 401; `API_ALLOW_NO_AUTH` keeps its explicit meaning and is never implied by an empty config. An unreadable `API_TOKEN_FILE` still fails at start. `api_tokens.mint_api_token` creates a token, stores only its hash and returns the plaintext once; it has no CLI or endpoint yet. Until named tokens (8a.4) and the CLI/UI that call it (next task), a zero-env instance has no API token, so the bot and scripts cannot connect. `/healthz` and `/readyz` stay open. The single lookup `api_tokens.stored_hashes` is what 8a.4 replaces.
 
 ## Zero-env start: pitfalls
 

@@ -176,11 +176,11 @@ def test_first_admin_from_env(tmp_path, crypto, monkeypatch):
     with TestClient(app) as client:
         assert login(client, "root1", "env-password-123456").status_code == 401  # file wins
         assert login(client, "root1", "file-password-123456").status_code == 200
-    # second start must not override or add accounts
+    # second start: a rotated env value is re-applied to the env-managed admin, no account is added
     pwfile.write_text("different-password-123\n")
     with TestClient(create_app(session_factory=sessions, reconciler=RecordingReconciler(), crypto=crypto, migrate=False)) as client:
-        assert login(client, "root1", "file-password-123456").status_code == 200
-        assert login(client, "root1", "different-password-123").status_code == 401
+        assert login(client, "root1", "file-password-123456").status_code == 401
+        assert login(client, "root1", "different-password-123").status_code == 200
     with sessions() as s:
         assert len(s.scalars(select(WebAccount).where(WebAccount.web_enabled.is_(True))).all()) == 1
     engine.dispose()

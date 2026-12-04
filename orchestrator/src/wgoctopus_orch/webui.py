@@ -264,7 +264,7 @@ def event_view(session, event):
 def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instances, instance_view, peers_page, ops,
           failovers, failover_info, requests, bootstrap_info, save_failover_settings=None, crypto=None, kick=None,
           revoke_account=None, refresh_peer_stats=None, peer_stats=None, node_revisions=None,
-          node_revision_diff=None, restore_node_revision=None, unpin_node=None, enabled=lambda: True):
+          node_revision_diff=None, restore_node_revision=None, unpin_node=None, enabled=lambda: True, password_locked=lambda username: False):
     """Register UI routes.
 
     `lookup(cookie)` returns a session info or None; `status(session)` is the fleet summary;
@@ -371,6 +371,8 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             with sessions.begin() as s:
                 user = service_users.get_user(s, username)
                 if not user: return message(request, info, 404, t("py.user_not_found"))
+                if form.get("password") and user.web_enabled and password_locked(user.username):
+                    return message(request, info, 409, t("py.password_locked_by_env"))
                 if form.get("tg_id", ""):
                     user.tg_id = int(form["tg_id"])
                 service_users.link_telegram_username(s, user, form.get("tg_username"))
@@ -546,6 +548,8 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             with sessions.begin() as s:
                 account = s.get(WebAccount, account_id)
                 if not account: return message(request, info, 404, t("py.account_not_found"))
+                if password_locked(account.username):
+                    return message(request, info, 409, t("py.password_locked_by_env"))
                 webauth.set_password(s, account, form.get("password", ""))
             if revoke_account: revoke_account(account_id)
             return RedirectResponse("/ui/users", status_code=303, headers=SECURITY_HEADERS)

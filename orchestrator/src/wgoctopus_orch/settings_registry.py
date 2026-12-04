@@ -290,6 +290,9 @@ SPECS: tuple[Spec, ...] = (
     _s("fail2ban_ignoreip", "list", (), parse=parse_ignoreip, cls="B", group="security"),
     _s("client_endpoint_host", "str", None, parse=_str_or_none, cls="B", group="clients",
        description="Default endpoint host for rendered client configs."),
+    # SHA-256 hex of the minted API token (8a.3); read by api_tokens, not a Settings field.
+    _s("api_token_hash", "str", None, parse=_str, cls="S", group="security", secret=True, in_settings=False,
+       description="Hash of the API token minted in the database."),
     # Class A keys that are not (yet) Settings fields: env-only, needed before the database is open.
     _s("database_url", "str", "sqlite:///./wgoctopus.db", parse=_str, cls="A", group="bootstrap", in_settings=False),
     _s("data_dir", "path", None, parse=_str, cls="A", group="bootstrap", in_settings=False),

@@ -146,12 +146,16 @@ def test_readiness_failures_and_allow_no_auth(tmp_path, monkeypatch):
         assert client.get("/readyz").status_code == 503
 
 
-def test_main_requires_credentials_before_uvicorn(monkeypatch):
+def test_main_starts_without_api_token(monkeypatch, tmp_path):
+    # since 8a.3 an empty token config no longer stops startup; /v1 answers 401 until a token exists
     import wgoctopus_orch.__main__ as entry
     monkeypatch.delenv("WGOCTOPUS_MASTER_KEY_FILE", raising=False)
     monkeypatch.setenv("WGOCTOPUS_MASTER_KEY", Fernet.generate_key().decode())
     monkeypatch.delenv("WGOCTOPUS_API_TOKEN", raising=False)
     monkeypatch.setenv("WGOCTOPUS_API_ALLOW_NO_AUTH", "false")
-    monkeypatch.setattr(entry.uvicorn, "run", lambda *a, **k: pytest.fail("server started"))
-    with pytest.raises(RuntimeError, match="API_TOKEN"):
-        entry.main()
+    monkeypatch.delenv("WGOCTOPUS_API_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("WGOCTOPUS_DATABASE_URL", f"sqlite:///{tmp_path / 'm.db'}")
+    started = []
+    monkeypatch.setattr(entry.uvicorn, "run", lambda *a, **k: started.append(a))
+    entry.main()
+    assert started
