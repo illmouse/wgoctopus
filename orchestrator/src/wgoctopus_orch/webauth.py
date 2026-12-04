@@ -178,7 +178,7 @@ def _last_admin(session, account, role=None, enabled=None):
         raise WebAuthError("last_admin")
 
 
-def create_account(session, username, password, role, source="local"):
+def create_account(session, username, password, role, source="local", actor=None):
     username = _username(username)
     if role not in ROLE_RANK or source not in {"local", "oidc"}:
         raise WebAuthError("invalid")
@@ -191,7 +191,7 @@ def create_account(session, username, password, role, source="local"):
     account.password_hash = hash_password(password) if source == "local" else None
     account.role, account.source, account.subject, account.web_enabled = role, source, None, True
     session.flush()
-    _event(session, "web_account.created", username)
+    _event(session, "web_account.created", username, {"actor": actor} if actor else None)
     return account
 
 

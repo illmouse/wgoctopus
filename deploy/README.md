@@ -16,7 +16,9 @@ setup is [`bootstrap.example.yaml`](bootstrap.example.yaml); local setup is in
 - Persistent data dir `/var/lib/wgoctopus` (SQLite DB).
 - Listens on port 8080; health check at `/healthz`.
 - Runs as non-root uid 10001; make the data dir writable by it.
-- Required env (each also accepts a `_FILE` variant for secrets mounted as files):
+- Nothing is strictly required but a persistent volume. For a zero-env start, open the UI: the log shows one WARNING line `Setup required: open /setup and enter the token from <path> (also printed here once: <token>)`; enter that token (also in `/var/lib/wgoctopus/setup.token`) at `/setup` to create the first admin. Until then the UI redirects to `/setup` and the API answers 503 `setup_required` (unless an API token is already configured). A fresh token is generated at each start while setup is needed; treat the log as sensitive. Limits: needs `WEB_ENABLED` (default), a persistent data dir and a single replica.
+- Recovery without the UI (run inside the container, same data dir): `wgoctopus-orch reset-admin [--username admin] [--password-file F]` and `wgoctopus-orch reset-token` (prints a new API token once).
+- Optional env pre-configuration (each also accepts a `_FILE` variant for secrets mounted as files), which skips setup mode:
   - `WGOCTOPUS_API_TOKEN` (shared with the bot as `ORCH_TOKEN`)
   - `WGOCTOPUS_WEB_ADMIN_PASSWORD`
 - Master key (optional): `WGOCTOPUS_MASTER_KEY` or `WGOCTOPUS_MASTER_KEY_FILE` (Fernet key). Without it, the first start of an empty database generates `master.key` (mode 0600) in the data directory (`WGOCTOPUS_DATA_DIR`, default: the directory of the SQLite file) and logs a warning that the key sits next to the database. For production supply the key from a separate mount. An existing install must keep supplying its current key once; it is adopted automatically. The orchestrator refuses to start when the database has a wrapped key but the master key is missing or does not match, and never generates a new one over existing data. Use `rotate-master-key` and `export-key` (see [configuration.md](../docs/configuration.md)).

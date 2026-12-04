@@ -38,6 +38,7 @@ from sqlalchemy.orm import Session
 from . import agent_images, api_tokens, bootstrap, service, settings_store, webauth, webui
 from . import oidc as oidc_mod
 from . import service_users as users
+from . import setup as setup_mode
 from .alerts import AlertDispatcher, NotifyError, TelegramNotifier
 from .config import database_url
 from .crypto import Crypto
@@ -449,6 +450,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     app_web_sessions = webauth.SessionStore(sessions, ttl_seconds=lambda: alert_settings.web_session_ttl,
                                             idle_seconds=lambda: alert_settings.web_session_idle)
     app_web_throttle = webauth.LoginThrottle()
+    setup_state = setup_mode.SetupState()
 
     def pull_event(kind, node_id):
         try:
@@ -494,6 +496,9 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                             account.password_hash = webauth.hash_password(alert_settings.web_admin_password)
                             webauth._event(session, "web_account.updated", account.username, {"reason": "env_password"})
                             log.warning("admin password re-applied from env")
+            setup_state.begin(sessions, web_enabled=alert_settings.web_enabled,
+                              password_configured=bool(alert_settings.web_admin_password),
+                              oidc_enabled=bool(alert_settings.oidc_enabled), data_dir=data_dir_for(database_url()))
             app.state.bootstrap_last_apply = None
             if alert_settings.bootstrap_file and alert_settings.bootstrap_apply:
                 try:
@@ -1892,6 +1897,10 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 node_revision_diff=node_revision_diff,
                 restore_node_revision=restore_web_revision,
                 unpin_node=unpin_web_node)
+
+    app.state.setup = setup_state
+    setup_mode.install(app, state=setup_state, sessions=sessions, sessions_store=app_web_sessions, live=alert_settings,
+                       api_open=lambda: allow_no_auth or api_tokens.has_tokens(alert_settings, token))
 
     def user_json(u, s):
         return dict(username=u.username, tg_id=u.tg_id, tg_username=u.tg_username, role=u.role, config_limit=u.config_limit,

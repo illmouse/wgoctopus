@@ -58,6 +58,73 @@ def _key_command(name, argv):
         return 1
 
 
+def _recovery_command(name, argv):
+    import argparse
+    import getpass
+    from pathlib import Path
+
+    from sqlalchemy import delete, select
+
+    from . import api_tokens, keystore, setup, webauth
+    from .config import database_url
+    from .db import make_engine, make_session_factory, upgrade_to_head
+    from .models import WebAccount, WebSession
+    from .settings_live import LiveSettings
+    parser = argparse.ArgumentParser(prog=f"wgoctopus-orch {name}")
+    parser.add_argument("--db", default=database_url())
+    if name == "reset-admin":
+        parser.add_argument("--username", default="admin")
+        parser.add_argument("--password-file")
+    args = parser.parse_args(argv)
+    try:
+        if name == "reset-admin":
+            if args.password_file:
+                password = Path(args.password_file).read_text().rstrip("\r\n")
+            elif sys.stdin.isatty():
+                password = getpass.getpass("New admin password: ")
+                if getpass.getpass("Repeat password: ") != password:
+                    raise RuntimeError("passwords do not match")
+            else:
+                password = sys.stdin.readline().rstrip("\r\n")
+            try:
+                webauth.validate_password(password)
+                username = webauth._username(args.username)
+            except webauth.WebAuthError:
+                raise RuntimeError("invalid username, or the password is too weak (at least 12 characters)") from None
+        upgrade_to_head(args.db)
+        engine = make_engine(args.db)
+        try:
+            factory = make_session_factory(engine)
+            live = LiveSettings(os.environ)
+            live.attach_db(factory, keystore.crypto_for_url(args.db))
+            if name == "reset-token":
+                print("new API token (shown once, store it now):", file=sys.stderr)
+                print(api_tokens.mint_api_token(live, "cli"))
+                print("the previous stored token is no longer valid; WGOCTOPUS_API_TOKEN(_FILE) values, if set, stay valid", file=sys.stderr)
+                return 0
+            with factory.begin() as session:
+                account = session.scalar(select(WebAccount).where(WebAccount.username == username))
+                if account is None or not (account.web_enabled or account.password_hash or account.subject):
+                    account = webauth.create_account(session, username, password, "admin", actor="cli")
+                else:
+                    account.source, account.subject, account.role, account.web_enabled, account.status = "local", None, "admin", True, "enabled"
+                    account.password_hash = webauth.hash_password(password)
+                    webauth._event(session, "web_account.updated", username, {"actor": "cli", "reason": "reset_admin"})
+                session.flush()
+                session.execute(delete(WebSession).where(WebSession.account_id == account.id))
+            setup.remove_token_file(keystore.data_dir_for(args.db))
+            print(f"admin '{username}' is ready (enabled, role admin, sessions revoked)")
+            if live.web_admin_password and username == live.web_admin_username.lower():
+                print("warning: an admin password is configured (WGOCTOPUS_WEB_ADMIN_PASSWORD); the app re-applies it at the next start",
+                      file=sys.stderr)
+            return 0
+        finally:
+            engine.dispose()
+    except (RuntimeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "import":
         from .importer import main as import_main
@@ -96,6 +163,8 @@ def main():
             return 1
     if len(sys.argv) > 1 and sys.argv[1] in ("rotate-master-key", "export-key"):
         return _key_command(sys.argv[1], sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] in ("reset-admin", "reset-token"):
+        return _recovery_command(sys.argv[1], sys.argv[2:])
     uvicorn.run(create_app(), host=os.getenv("WGOCTOPUS_API_HOST", "127.0.0.1"), port=int(os.getenv("WGOCTOPUS_API_PORT", "8080")), workers=1)
 
 if __name__ == "__main__": sys.exit(main())

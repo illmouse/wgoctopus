@@ -288,6 +288,7 @@ def test_methods_and_disabled_when_unconfigured(tmp_path, crypto, monkeypatch, e
     assert client.get("/auth/methods").json() == {"local": True, "oidc": True}
     for key in ("ISSUER", "CLIENT_ID", "REDIRECT_URL", "ROLE_MAP", "CLIENT_SECRET"):
         monkeypatch.delenv(f"WGOCTOPUS_OIDC_{key}")
+    monkeypatch.setenv("WGOCTOPUS_WEB_ADMIN_PASSWORD", "env-admin-password-1")  # no first-run setup mode
     url = f"sqlite:///{tmp_path / 'plain.db'}"
     upgrade_to_head(url)
     sessions = make_session_factory(make_engine(url))

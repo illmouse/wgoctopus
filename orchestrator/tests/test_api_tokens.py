@@ -19,6 +19,7 @@ def zero(tmp_path, crypto, monkeypatch):
     for name in ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("WGOCTOPUS_AGENT_IMAGE_STORE_DIR", str(tmp_path / "images"))
+    monkeypatch.setenv("WGOCTOPUS_WEB_ADMIN_PASSWORD", "env-admin-password-1")  # not a first-run setup scenario
     url = f"sqlite:///{tmp_path / 'tok.db'}"
     upgrade_to_head(url)
     engine = make_engine(url)

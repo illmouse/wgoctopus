@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}{{ t("setup.page_title") }}{% endblock %}
+{% block body %}
+<div class="container container-tight py-4">
+  <div class="text-center mb-4">
+    <span class="navbar-brand navbar-brand-autodark">wgoctopus</span>
+  </div>
+  <div class="card card-md">
+    <div class="card-body">
+      <h2 class="card-title text-center mb-4">{{ t("setup.heading") }}</h2>
+      <p class="text-secondary mb-4">{{ t("setup.subtitle") }}</p>
+      {% if error %}<p class="text-danger" role="alert">{{ error }}</p>{% endif %}
+      <form id="setup-form" method="post" action="/setup" autocomplete="off">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="mb-3">
+          <label class="form-label" for="setup-token">{{ t("setup.token") }}</label>
+          <input id="setup-token" class="form-control" name="token" type="password" autocomplete="off" required autofocus>
+          <div class="form-hint">{{ t("setup.token_hint") }}</div>
+        </div>
+        <div class="mb-3">
+          <label class="form-label" for="setup-username">{{ t("setup.username") }}</label>
+          <input id="setup-username" class="form-control" name="username" value="{{ username }}" autocomplete="username" required>
+        </div>
+        <div class="mb-3">
+          <label class="form-label" for="setup-password">{{ t("setup.password") }}</label>
+          <input id="setup-password" class="form-control" name="password" type="password" autocomplete="new-password" required minlength="12">
+        </div>
+        <div class="mb-3">
+          <label class="form-label" for="setup-confirm">{{ t("setup.confirm") }}</label>
+          <input id="setup-confirm" class="form-control" name="confirm" type="password" autocomplete="new-password" required minlength="12">
+        </div>
+        <button type="submit" class="btn btn-primary w-100">{{ t("setup.submit") }}</button>
+      </form>
+    </div>
+  </div>
+</div>
+{% endblock %}
