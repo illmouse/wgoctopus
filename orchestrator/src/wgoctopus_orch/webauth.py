@@ -58,8 +58,22 @@ class SessionInfo:
 
 
 class SessionStore:
+    """``ttl_seconds`` / ``idle_seconds`` are ints or zero-argument callables read on every use.
+
+    The ttl is applied when a session is created and stored as its expiry, so a later change affects new
+    sessions only; the idle limit is checked on every lookup against the current value.
+    """
+
     def __init__(self, session_factory, *, ttl_seconds, idle_seconds, clock=time.time):
-        self.session_factory, self.ttl_seconds, self.idle_seconds, self.clock = session_factory, ttl_seconds, idle_seconds, clock
+        self.session_factory, self._ttl, self._idle, self.clock = session_factory, ttl_seconds, idle_seconds, clock
+
+    @property
+    def ttl_seconds(self):
+        return self._ttl() if callable(self._ttl) else self._ttl
+
+    @property
+    def idle_seconds(self):
+        return self._idle() if callable(self._idle) else self._idle
 
     def create(self, account_id, ip):
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -94,6 +108,11 @@ class SessionStore:
     def revoke_account(self, account_id):
         with self.session_factory.begin() as session:
             session.execute(delete(WebSession).where(WebSession.account_id == account_id))
+
+    def revoke_all(self):
+        """Delete every session (web access switched off); returns how many were removed."""
+        with self.session_factory.begin() as session:
+            return session.execute(delete(WebSession)).rowcount
 
     def purge_expired(self):
         now = datetime.fromtimestamp(self.clock(), UTC)

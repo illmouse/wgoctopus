@@ -87,7 +87,8 @@ class Reconciler:
         self._loop_thread_id = None
         self._stats_refresh_at = {}
         self._stats_refresh_lock = threading.Lock()
-        self._probe_tracker = ProbeStatusTracker(getattr(settings, "probe_stale_seconds", 180), getattr(settings, "probe_grace_seconds", 60))
+        self._probe_tracker = ProbeStatusTracker(lambda: getattr(settings, "probe_stale_seconds", 180),
+                                              lambda: getattr(settings, "probe_grace_seconds", 60))
         self._probe_statuses, self._last_probe_states = {}, {}
         self._kick = asyncio.Event()
         self.ssh_pool = None

@@ -314,7 +314,8 @@ def test_registry_covers_every_settings_field():
     assert {f.name for f in fields(Settings)} <= set(REGISTRY)
     assert len(REGISTRY) == len(SPECS)
     assert {"database_url", "data_dir", "master_key", "schema_path", "migrations_path", "alembic_config",
-            "auto_migrate", "bootstrap_file", "bootstrap_apply"} == set(CLASS_A_KEYS)
+            "auto_migrate", "bootstrap_file", "bootstrap_apply",
+            "api_host", "api_port", "api_docs", "api_allow_no_auth", "reconciler_enabled"} == set(CLASS_A_KEYS)
 
 
 def test_precedence_env_file_db_default(tmp_path):

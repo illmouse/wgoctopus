@@ -40,6 +40,7 @@ class LiveSettings:
         self._lock = threading.RLock()
         self._sessions = None
         self._crypto = None
+        self._callbacks = []
         self._state = self._build({})
 
     def _build(self, rows) -> _State:
@@ -80,6 +81,32 @@ class LiveSettings:
             result[key] = entry
         return result
 
+    # -- change notification -------------------------------------------------
+    def on_change(self, callback):
+        """Register ``callback(changed_keys: frozenset[str])``, called after a snapshot swap that changed values.
+
+        Callbacks run outside the lock, in the thread that made the change; an exception is logged and
+        never propagates. Changed keys are found by diffing the old and new snapshots (the effective value
+        and the source), so a no-op swap notifies nobody.
+        """
+        self._callbacks.append(callback)
+
+    def _swap(self, state: _State) -> frozenset[str]:
+        """Install ``state`` (caller holds the lock) and return the keys whose value or source changed."""
+        old = self._state.resolved
+        self._state = state
+        return frozenset(key for key, item in state.resolved.items()
+                         if key not in old or (old[key].effective, old[key].source) != (item.effective, item.source))
+
+    def _notify(self, changed: frozenset[str]):
+        if not changed:
+            return
+        for callback in list(self._callbacks):
+            try:
+                callback(changed)
+            except Exception as exc:  # noqa: BLE001 - a hook must never break the write that triggered it
+                log.error("Settings change hook failed (%s)", type(exc).__name__)
+
     # -- database ------------------------------------------------------------
     def attach_db(self, session_factory, crypto):
         """Start reading the settings table (call after migrations and after the crypto is bound)."""
@@ -92,11 +119,13 @@ class LiveSettings:
         with self._lock:
             self._sessions, self._crypto = session_factory, crypto
             try:
-                self._state = self._build(rows)
+                state = self._build(rows)
             except ValueError as exc:
                 # A stored combination that no longer validates must not stop the service; keep env+default.
                 log.error("Stored settings rejected, using environment and defaults (%s)", exc)
-                self._state = self._build({})
+                state = self._build({})
+            changed = self._swap(state)
+        self._notify(changed)
 
     @property
     def attached(self) -> bool:
@@ -111,7 +140,8 @@ class LiveSettings:
                 else:
                     with self._sessions() as session:
                         rows = settings_store.load_all(session, self._crypto)
-            self._state = self._build(rows)
+            changed = self._swap(self._build(rows))
+        self._notify(changed)
 
     def write(self, key: str, value, actor: str, source: str = "db"):
         """Validate and store a value, then swap the snapshot. Raises Locked, NotEditable or ValueError."""
@@ -131,5 +161,6 @@ class LiveSettings:
                 result = action(session)
                 rows = settings_store.load_all(session, self._crypto)
                 state = self._build(rows)  # a combination that does not validate rolls the write back
-            self._state = state
-            return result
+            changed = self._swap(state)
+        self._notify(changed)
+        return result

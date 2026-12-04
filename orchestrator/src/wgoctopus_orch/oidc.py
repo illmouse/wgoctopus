@@ -63,6 +63,11 @@ def _challenge(verifier):
     return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
 
 
+# The settings an OidcProvider is built from; the API rebuilds the provider when any of them changes.
+SETTING_FIELDS = ("oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_redirect_url", "oidc_scopes",
+                  "oidc_groups_claim", "oidc_username_claim", "oidc_role_map")
+
+
 class OidcProvider:
     def __init__(self, settings, *, transport=None, clock=time.time):
         self.issuer = settings.oidc_issuer.rstrip("/")

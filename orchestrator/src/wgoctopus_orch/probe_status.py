@@ -19,9 +19,19 @@ class ProbeRecord:
 
 
 class ProbeStatusTracker:
+    """``stale_seconds`` / ``grace_seconds`` are numbers or zero-argument callables read on every evaluation."""
+
     def __init__(self, stale_seconds=180, grace_seconds=60):
-        self.stale_seconds, self.grace_seconds = stale_seconds, grace_seconds
+        self._stale, self._grace = stale_seconds, grace_seconds
         self.records: dict[int, ProbeRecord] = {}
+
+    @property
+    def stale_seconds(self):
+        return self._stale() if callable(self._stale) else self._stale
+
+    @property
+    def grace_seconds(self):
+        return self._grace() if callable(self._grace) else self._grace
 
     def evaluate(self, probe_id, scrape, node_in_sync, iface, public_key, now):
         record = self.records.setdefault(probe_id, ProbeRecord())

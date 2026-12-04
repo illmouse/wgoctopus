@@ -264,7 +264,7 @@ def event_view(session, event):
 def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instances, instance_view, peers_page, ops,
           failovers, failover_info, requests, bootstrap_info, save_failover_settings=None, crypto=None, kick=None,
           revoke_account=None, refresh_peer_stats=None, peer_stats=None, node_revisions=None,
-          node_revision_diff=None, restore_node_revision=None, unpin_node=None):
+          node_revision_diff=None, restore_node_revision=None, unpin_node=None, enabled=lambda: True):
     """Register UI routes.
 
     `lookup(cookie)` returns a session info or None; `status(session)` is the fleet summary;
@@ -277,6 +277,14 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
     """
     env = build_env()
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+
+    @app.middleware("http")
+    async def web_gate(request: Request, call_next):
+        # `enabled()` is read per request, so web_enabled can change without a restart.
+        path = request.url.path
+        if (not enabled() and (path in ("/", "/login", "/ui") or path.startswith(("/ui/", "/static/")))):
+            return JSONResponse(status_code=404, content={"error": "not_found", "detail": {"error": "not_found"}})
+        return await call_next(request)
 
     @app.middleware("http")
     async def language(request: Request, call_next):
@@ -677,7 +685,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
     def login_page(request: Request):
         if actor(request):
             return RedirectResponse("/ui/", status_code=303, headers=SECURITY_HEADERS)
-        return render("login.html", request, oidc=app.state.oidc is not None)
+        return render("login.html", request, oidc=app.state.oidc_get() is not None)
 
     # dashboard
     def dashboard_data(info):

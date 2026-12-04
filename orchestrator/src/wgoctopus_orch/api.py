@@ -5,6 +5,7 @@ import hmac
 import ipaddress
 import logging
 import os
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 import asyncssh
 import httpx
 from fastapi import (
+    APIRouter,
     Body,
     Depends,
     FastAPI,
@@ -443,9 +445,10 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 continue
             alert_settings.write(name, value, "ui")
         return failover_settings_view()
-    if alert_settings.web_enabled:
-        app_web_sessions = webauth.SessionStore(sessions, ttl_seconds=alert_settings.web_session_ttl, idle_seconds=alert_settings.web_session_idle)
-        app_web_throttle = webauth.LoginThrottle()
+    # Always present; ttl/idle are read per use, and the web gate is checked per request.
+    app_web_sessions = webauth.SessionStore(sessions, ttl_seconds=lambda: alert_settings.web_session_ttl,
+                                            idle_seconds=lambda: alert_settings.web_session_idle)
+    app_web_throttle = webauth.LoginThrottle()
 
     def pull_event(kind, node_id):
         try:
@@ -630,159 +633,180 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                       not hmac.compare_digest(authorization[7:], token)):
             raise HTTPException(401, "authentication required", headers={"WWW-Authenticate": "Bearer"})
 
-    if alert_settings.web_enabled:
-        app.state.web_sessions, app.state.web_throttle = app_web_sessions, app_web_throttle
+    app.state.web_sessions, app.state.web_throttle = app_web_sessions, app_web_throttle
 
-        def web_actor(min_role="viewer", request: Request = None):
-            info = app_web_sessions.lookup(request.cookies.get("wgoctopus_session") if request else None)
-            if not info or not webauth.has_role(info.role, min_role):
-                raise HTTPException(401 if not info else 403, detail={"error": "authentication_required" if not info else "forbidden"})
-            return info
+    def revoke_sessions_when_disabled(changed):
+        if "web_enabled" in changed and not alert_settings.web_enabled:
+            revoked = app_web_sessions.revoke_all()
+            log.warning("Web access disabled: revoked %d web session(s)", revoked)
+    alert_settings.on_change(revoke_sessions_when_disabled)
 
-        def require_web(min_role="viewer"):
-            def dependency(request: Request, x_csrf_token: str | None = Header(default=None)):
-                info = web_actor(min_role, request)
-                if request.method != "GET" and not webauth.check_csrf(info, x_csrf_token):
-                    raise HTTPException(403, detail={"error": "csrf"})
-                return info
-            return dependency
+    def web_gate():
+        # 404 with the body of the former "web disabled" routes; evaluated per request so web_enabled is live
+        if not alert_settings.web_enabled:
+            raise HTTPException(404, detail={"error": "not_found"})
 
-        def web_error(exc):
-            status = {"invalid": 422, "weak_password": 422, "conflict": 409, "not_found": 404, "last_admin": 409}[exc.code]
-            raise HTTPException(status, detail={"error": exc.code}) from None
+    web_router = APIRouter(dependencies=[Depends(web_gate)])
 
-        def account_json(a):
-            return {"username": a.username, "role": a.role, "source": a.source, "enabled": a.enabled,
-                    "web_enabled": a.web_enabled, "created_at": a.created_at, "last_login_at": a.last_login_at}
+    def web_actor(min_role="viewer", request: Request = None):
+        info = app_web_sessions.lookup(request.cookies.get("wgoctopus_session") if request else None)
+        if not info or not webauth.has_role(info.role, min_role):
+            raise HTTPException(401 if not info else 403, detail={"error": "authentication_required" if not info else "forbidden"})
+        return info
 
-        @app.post("/auth/login")
-        def web_login(body: dict, request: Request, response: Response, s: Session = Depends(db)):
-            ip = request.client.host if request.client else ""
-            username = body.get("username", "")
-            if not isinstance(username, str) or not isinstance(body.get("password"), str):
-                raise HTTPException(401, detail={"error": "invalid_credentials"})
-            try:
-                account = webauth.authenticate_local(s, username, body["password"], app_web_throttle, ip)
-            except webauth.WebAuthError as exc:
-                if exc.code == "throttled":
-                    raise HTTPException(429, detail={"error": "throttled"}, headers={"Retry-After": str(app_web_throttle.lockout)}) from None
-                raise HTTPException(401, detail={"error": "invalid_credentials"}) from None
-            token, csrf = app_web_sessions.create(account.id, ip)
-            response.set_cookie("wgoctopus_session", token, httponly=True, samesite="lax", path="/", secure=alert_settings.web_cookie_secure, max_age=alert_settings.web_session_ttl)
-            return {"username": account.username, "role": account.role, "csrf_token": csrf}
-
-        app.state.oidc = oidc_mod.OidcProvider(alert_settings, transport=oidc_transport) if alert_settings.oidc_enabled else None
-
-        @app.get("/auth/oidc/login")
-        async def oidc_login(response: Response):
-            if app.state.oidc is None:
-                raise HTTPException(404, detail={"error": "not_found"})
-            try:
-                url, state = await app.state.oidc.start()
-            except oidc_mod.OidcError:
-                raise HTTPException(502, detail={"error": "oidc_unavailable"}) from None
-            response = Response(status_code=303, headers={"Location": url, "Cache-Control": "no-store"})
-            response.set_cookie("wgoctopus_oidc", state, httponly=True, samesite="lax", path="/auth/oidc", secure=alert_settings.web_cookie_secure, max_age=oidc_mod.PENDING_TTL)
-            return response
-
-        @app.get("/auth/oidc/callback")
-        async def oidc_callback(request: Request, code: str | None = None, state: str | None = None, error: str | None = None):
-            if app.state.oidc is None:
-                raise HTTPException(404, detail={"error": "not_found"})
-
-            def deny(reason, status=403):
-                with sessions.begin() as session:
-                    service._event(session, "web.login_denied", "-", {"reason": reason, "source": "oidc"})
-                raise HTTPException(status, detail={"error": "oidc_denied"})
-            if error:
-                deny("idp_error")
-            try:
-                identity = await app.state.oidc.finish(code, state, request.cookies.get("wgoctopus_oidc"))
-            except oidc_mod.OidcError as exc:
-                deny(exc.code, 502 if exc.code in {"discovery_failed", "jwks_failed", "token_exchange_failed"} else 403)
-            with sessions() as session:
-                try:
-                    account = webauth.login_oidc(session, identity)
-                    session.commit()
-                except webauth.WebAuthError:
-                    raise HTTPException(403, detail={"error": "oidc_denied"}) from None
-                account_id = account.id
-            token, _csrf = app_web_sessions.create(account_id, request.client.host if request.client else "")
-            response = Response(status_code=303, headers={"Location": "/", "Cache-Control": "no-store"})
-            response.set_cookie("wgoctopus_session", token, httponly=True, samesite="lax", path="/", secure=alert_settings.web_cookie_secure, max_age=alert_settings.web_session_ttl)
-            response.delete_cookie("wgoctopus_oidc", path="/auth/oidc")
-            return response
-
-        @app.get("/auth/methods")
-        def web_methods():
-            return {"local": True, "oidc": app.state.oidc is not None}
-
-        @app.get("/auth/me")
-        def web_me(request: Request):
-            info = web_actor("viewer", request)
-            return {"username": info.username, "role": info.role, "csrf_token": info.csrf, "source": info.source}
-
-        @app.post("/auth/logout", status_code=204)
-        def web_logout(request: Request, response: Response, info=Depends(require_web("viewer"))):
-            app_web_sessions.revoke(request.cookies.get("wgoctopus_session"))
-            with sessions.begin() as session:
-                service._event(session, "web.logout", info.username, {})
-            response.delete_cookie("wgoctopus_session", path="/", secure=alert_settings.web_cookie_secure, httponly=True, samesite="lax")
-            return Response(status_code=204)
-
-        def account_admin(request: Request, authorization: str | None = Header(default=None), x_csrf_token: str | None = Header(default=None)):
-            if token and authorization and authorization.startswith("Bearer ") and hmac.compare_digest(authorization[7:], token):
-                return None
-            info = web_actor("admin", request)
+    def require_web(min_role="viewer"):
+        def dependency(request: Request, x_csrf_token: str | None = Header(default=None)):
+            info = web_actor(min_role, request)
             if request.method != "GET" and not webauth.check_csrf(info, x_csrf_token):
                 raise HTTPException(403, detail={"error": "csrf"})
             return info
+        return dependency
 
-        @app.get("/v1/web-accounts", dependencies=[Depends(account_admin)])
-        def web_accounts(s: Session = Depends(db)):
-            return [account_json(a) for a in webauth.list_accounts(s)]
+    def web_error(exc):
+        status = {"invalid": 422, "weak_password": 422, "conflict": 409, "not_found": 404, "last_admin": 409}[exc.code]
+        raise HTTPException(status, detail={"error": exc.code}) from None
 
-        @app.post("/v1/web-accounts", dependencies=[Depends(account_admin)], status_code=201)
-        def web_account_create(body: dict, s: Session = Depends(db)):
-            try:
-                return account_json(webauth.create_account(s, body.get("username"), body.get("password"), body.get("role"), body.get("source", "local")))
-            except webauth.WebAuthError as exc: web_error(exc)
+    def account_json(a):
+        return {"username": a.username, "role": a.role, "source": a.source, "enabled": a.enabled,
+                "web_enabled": a.web_enabled, "created_at": a.created_at, "last_login_at": a.last_login_at}
 
-        @app.patch("/v1/web-accounts/{username}")
-        def web_account_patch(username: str, body: dict, info=Depends(account_admin), s: Session = Depends(db)):
-            account = s.scalar(select(WebAccount).where(WebAccount.username == username.lower()))
-            if not account: raise HTTPException(404, detail={"error": "not_found"})
-            if info is not None and account.id == info.account_id and (
-                body.get("role") is not None and body["role"] != "admin" or body.get("enabled") is False
-            ):
-                raise HTTPException(403, detail={"error": "self_account"})
-            try:
-                if body.get("password") is not None: webauth.set_password(s, account, body["password"])
-                if body.get("role") is not None: webauth.set_role(s, account, body["role"])
-                if body.get("enabled") is not None: webauth.set_enabled(s, account, body["enabled"])
-                if body.get("enabled") is False: app_web_sessions.revoke_account(account.id)
-                return account_json(account)
-            except webauth.WebAuthError as exc: web_error(exc)
+    @web_router.post("/auth/login")
+    def web_login(body: dict, request: Request, response: Response, s: Session = Depends(db)):
+        ip = request.client.host if request.client else ""
+        username = body.get("username", "")
+        if not isinstance(username, str) or not isinstance(body.get("password"), str):
+            raise HTTPException(401, detail={"error": "invalid_credentials"})
+        try:
+            account = webauth.authenticate_local(s, username, body["password"], app_web_throttle, ip)
+        except webauth.WebAuthError as exc:
+            if exc.code == "throttled":
+                raise HTTPException(429, detail={"error": "throttled"}, headers={"Retry-After": str(app_web_throttle.lockout)}) from None
+            raise HTTPException(401, detail={"error": "invalid_credentials"}) from None
+        token, csrf = app_web_sessions.create(account.id, ip)
+        response.set_cookie("wgoctopus_session", token, httponly=True, samesite="lax", path="/", secure=alert_settings.web_cookie_secure, max_age=alert_settings.web_session_ttl)
+        return {"username": account.username, "role": account.role, "csrf_token": csrf}
 
-        @app.delete("/v1/web-accounts/{username}", status_code=204)
-        def web_account_delete(username: str, info=Depends(account_admin), s: Session = Depends(db)):
-            account = s.scalar(select(WebAccount).where(WebAccount.username == username.lower()))
-            if not account: raise HTTPException(404, detail={"error": "not_found"})
-            if info is not None and account.id == info.account_id:
-                raise HTTPException(403, detail={"error": "self_account"})
-            try:
-                webauth.delete_account(s, account)
-                app_web_sessions.revoke_account(account.id)
-            except webauth.WebAuthError as exc: web_error(exc)
+    oidc_cache = {"key": None, "provider": None}
+    oidc_lock = threading.Lock()
 
-    else:
-        app.state.web_sessions = app.state.web_throttle = None
-        @app.api_route("/auth/{path:path}", methods=["GET", "POST", "PATCH", "DELETE"])
-        @app.api_route("/auth", methods=["GET", "POST", "PATCH", "DELETE"])
-        @app.api_route("/v1/web-accounts/{path:path}", methods=["GET", "POST", "PATCH", "DELETE"])
-        @app.api_route("/v1/web-accounts", methods=["GET", "POST", "PATCH", "DELETE"])
-        def web_disabled():
+    def oidc_get():
+        """The OIDC provider for the current oidc_* settings (None when disabled); rebuilt when they change."""
+        current = alert_settings.snapshot()
+        if not current.oidc_enabled:
+            return None
+        key = tuple(getattr(current, name) for name in oidc_mod.SETTING_FIELDS)
+        with oidc_lock:
+            if oidc_cache["key"] != key:
+                oidc_cache["key"], oidc_cache["provider"] = key, oidc_mod.OidcProvider(current, transport=oidc_transport)
+            return oidc_cache["provider"]
+    app.state.oidc_get = oidc_get
+
+    @web_router.get("/auth/oidc/login")
+    async def oidc_login(response: Response):
+        provider = oidc_get()
+        if provider is None:
             raise HTTPException(404, detail={"error": "not_found"})
+        try:
+            url, state = await provider.start()
+        except oidc_mod.OidcError:
+            raise HTTPException(502, detail={"error": "oidc_unavailable"}) from None
+        response = Response(status_code=303, headers={"Location": url, "Cache-Control": "no-store"})
+        response.set_cookie("wgoctopus_oidc", state, httponly=True, samesite="lax", path="/auth/oidc", secure=alert_settings.web_cookie_secure, max_age=oidc_mod.PENDING_TTL)
+        return response
+
+    @web_router.get("/auth/oidc/callback")
+    async def oidc_callback(request: Request, code: str | None = None, state: str | None = None, error: str | None = None):
+        provider = oidc_get()
+        if provider is None:
+            raise HTTPException(404, detail={"error": "not_found"})
+
+        def deny(reason, status=403):
+            with sessions.begin() as session:
+                service._event(session, "web.login_denied", "-", {"reason": reason, "source": "oidc"})
+            raise HTTPException(status, detail={"error": "oidc_denied"})
+        if error:
+            deny("idp_error")
+        try:
+            identity = await provider.finish(code, state, request.cookies.get("wgoctopus_oidc"))
+        except oidc_mod.OidcError as exc:
+            deny(exc.code, 502 if exc.code in {"discovery_failed", "jwks_failed", "token_exchange_failed"} else 403)
+        with sessions() as session:
+            try:
+                account = webauth.login_oidc(session, identity)
+                session.commit()
+            except webauth.WebAuthError:
+                raise HTTPException(403, detail={"error": "oidc_denied"}) from None
+            account_id = account.id
+        token, _csrf = app_web_sessions.create(account_id, request.client.host if request.client else "")
+        response = Response(status_code=303, headers={"Location": "/", "Cache-Control": "no-store"})
+        response.set_cookie("wgoctopus_session", token, httponly=True, samesite="lax", path="/", secure=alert_settings.web_cookie_secure, max_age=alert_settings.web_session_ttl)
+        response.delete_cookie("wgoctopus_oidc", path="/auth/oidc")
+        return response
+
+    @web_router.get("/auth/methods")
+    def web_methods():
+        return {"local": True, "oidc": oidc_get() is not None}
+
+    @web_router.get("/auth/me")
+    def web_me(request: Request):
+        info = web_actor("viewer", request)
+        return {"username": info.username, "role": info.role, "csrf_token": info.csrf, "source": info.source}
+
+    @web_router.post("/auth/logout", status_code=204)
+    def web_logout(request: Request, response: Response, info=Depends(require_web("viewer"))):
+        app_web_sessions.revoke(request.cookies.get("wgoctopus_session"))
+        with sessions.begin() as session:
+            service._event(session, "web.logout", info.username, {})
+        response.delete_cookie("wgoctopus_session", path="/", secure=alert_settings.web_cookie_secure, httponly=True, samesite="lax")
+        return Response(status_code=204)
+
+    def account_admin(request: Request, authorization: str | None = Header(default=None), x_csrf_token: str | None = Header(default=None)):
+        if token and authorization and authorization.startswith("Bearer ") and hmac.compare_digest(authorization[7:], token):
+            return None
+        info = web_actor("admin", request)
+        if request.method != "GET" and not webauth.check_csrf(info, x_csrf_token):
+            raise HTTPException(403, detail={"error": "csrf"})
+        return info
+
+    @web_router.get("/v1/web-accounts", dependencies=[Depends(account_admin)])
+    def web_accounts(s: Session = Depends(db)):
+        return [account_json(a) for a in webauth.list_accounts(s)]
+
+    @web_router.post("/v1/web-accounts", dependencies=[Depends(account_admin)], status_code=201)
+    def web_account_create(body: dict, s: Session = Depends(db)):
+        try:
+            return account_json(webauth.create_account(s, body.get("username"), body.get("password"), body.get("role"), body.get("source", "local")))
+        except webauth.WebAuthError as exc: web_error(exc)
+
+    @web_router.patch("/v1/web-accounts/{username}")
+    def web_account_patch(username: str, body: dict, info=Depends(account_admin), s: Session = Depends(db)):
+        account = s.scalar(select(WebAccount).where(WebAccount.username == username.lower()))
+        if not account: raise HTTPException(404, detail={"error": "not_found"})
+        if info is not None and account.id == info.account_id and (
+            body.get("role") is not None and body["role"] != "admin" or body.get("enabled") is False
+        ):
+            raise HTTPException(403, detail={"error": "self_account"})
+        try:
+            if body.get("password") is not None: webauth.set_password(s, account, body["password"])
+            if body.get("role") is not None: webauth.set_role(s, account, body["role"])
+            if body.get("enabled") is not None: webauth.set_enabled(s, account, body["enabled"])
+            if body.get("enabled") is False: app_web_sessions.revoke_account(account.id)
+            return account_json(account)
+        except webauth.WebAuthError as exc: web_error(exc)
+
+    @web_router.delete("/v1/web-accounts/{username}", status_code=204)
+    def web_account_delete(username: str, info=Depends(account_admin), s: Session = Depends(db)):
+        account = s.scalar(select(WebAccount).where(WebAccount.username == username.lower()))
+        if not account: raise HTTPException(404, detail={"error": "not_found"})
+        if info is not None and account.id == info.account_id:
+            raise HTTPException(403, detail={"error": "self_account"})
+        try:
+            webauth.delete_account(s, account)
+            app_web_sessions.revoke_account(account.id)
+        except webauth.WebAuthError as exc: web_error(exc)
+
+
+    app.include_router(web_router)
 
     @app.get("/v1/bootstrap", dependencies=[Depends(auth)])
     def bootstrap_status():
@@ -1734,125 +1758,125 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 "nodes_online":s.scalar(select(func.count(NodeObserved.node_id)).where(NodeObserved.healthy.is_(True))),
                 "instances":s.scalar(select(func.count(Instance.id))),"peers":s.scalar(select(func.count(Peer.id)).where(Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery()))}
 
-    if alert_settings.web_enabled:
-        def node_view(s, ident):
-            n = s.get(Node, ident)
-            return node(n, s) if n else None
+    # Registered unconditionally: the web gate (web_enabled) is checked per request, so it can change live.
+    def node_view(s, ident):
+        n = s.get(Node, ident)
+        return node(n, s) if n else None
 
-        def node_revisions(s, ident):
-            ensure_revision_snapshot(
-                s, ident, cipher, keep=alert_settings.revision_history_keep
-            )
-            return [{
-                "revision": item.revision,
-                "created_at": item.created_at,
-                "actor": item.actor,
-                "reason": item.reason,
-                "summary": item.summary,
-            } for item in s.scalars(
-                select(NodeRevisionHistory)
-                .where(NodeRevisionHistory.node_id == ident)
-                .order_by(NodeRevisionHistory.revision.desc())
-            ).all()]
+    def node_revisions(s, ident):
+        ensure_revision_snapshot(
+            s, ident, cipher, keep=alert_settings.revision_history_keep
+        )
+        return [{
+            "revision": item.revision,
+            "created_at": item.created_at,
+            "actor": item.actor,
+            "reason": item.reason,
+            "summary": item.summary,
+        } for item in s.scalars(
+            select(NodeRevisionHistory)
+            .where(NodeRevisionHistory.node_id == ident)
+            .order_by(NodeRevisionHistory.revision.desc())
+        ).all()]
 
-        def node_revision_diff(s, ident, before, after):
-            entries = s.scalars(select(NodeRevisionHistory).where(
-                NodeRevisionHistory.node_id == ident,
-                NodeRevisionHistory.revision.in_((before, after)),
-            )).all()
-            by_revision = {entry.revision: entry for entry in entries}
-            if len(by_revision) != 2:
-                return None
-            return state_diff(
-                load_state(by_revision[before], cipher),
-                load_state(by_revision[after], cipher),
-            )
+    def node_revision_diff(s, ident, before, after):
+        entries = s.scalars(select(NodeRevisionHistory).where(
+            NodeRevisionHistory.node_id == ident,
+            NodeRevisionHistory.revision.in_((before, after)),
+        )).all()
+        by_revision = {entry.revision: entry for entry in entries}
+        if len(by_revision) != 2:
+            return None
+        return state_diff(
+            load_state(by_revision[before], cipher),
+            load_state(by_revision[after], cipher),
+        )
 
-        def restore_web_revision(s, ident, revision, actor):
-            item = restore_revision(
-                s, ident, revision, cipher, actor=actor,
-                keep=alert_settings.revision_history_keep,
-            )
+    def restore_web_revision(s, ident, revision, actor):
+        item = restore_revision(
+            s, ident, revision, cipher, actor=actor,
+            keep=alert_settings.revision_history_keep,
+        )
+        kick(s, [ident])
+        return item
+
+    def unpin_web_node(s, ident, actor):
+        item = s.get(Node, ident)
+        if item is None:
+            raise ValueError("unknown node")
+        if item.pinned:
+            item.pinned = False
+            service._event(s, "node.unpinned", str(ident), {"actor": actor})
+            service.bump_revision(s, ident, cipher, actor=actor, reason="unpin")
             kick(s, [ident])
-            return item
 
-        def unpin_web_node(s, ident, actor):
-            item = s.get(Node, ident)
-            if item is None:
-                raise ValueError("unknown node")
-            if item.pinned:
-                item.pinned = False
-                service._event(s, "node.unpinned", str(ident), {"actor": actor})
-                service.bump_revision(s, ident, cipher, actor=actor, reason="unpin")
-                kick(s, [ident])
+    def instance_view(s, ident):
+        i = s.get(Instance, ident)
+        return inst(i, s) if i else None
 
-        def instance_view(s, ident):
-            i = s.get(Instance, ident)
-            return inst(i, s) if i else None
+    def peers_page(s, ident, limit, offset, username=None):
+        query = select(Peer).where(Peer.instance_id == ident, Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery())
+        if username is not None:
+            owner_user = users.get_user(s, username)
+            query = query.where(Peer.user_id == owner_user.id)
+        total = s.scalar(select(func.count()).select_from(query.subquery()))
+        records = list(s.scalars(query.order_by(Peer.id).offset(offset).limit(limit)))
+        refresh_stats_for_peers(s, records)
+        return [
+            {**peer(p), **stored_peer_stats(s, p.id)}
+            for p in records
+        ], total
 
-        def peers_page(s, ident, limit, offset, username=None):
-            query = select(Peer).where(Peer.instance_id == ident, Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery())
-            if username is not None:
-                owner_user = users.get_user(s, username)
-                query = query.where(Peer.user_id == owner_user.id)
-            total = s.scalar(select(func.count()).select_from(query.subquery()))
-            records = list(s.scalars(query.order_by(Peer.id).offset(offset).limit(limit)))
-            refresh_stats_for_peers(s, records)
-            return [
-                {**peer(p), **stored_peer_stats(s, p.id)}
-                for p in records
-            ], total
+    def requests_page(s, status, limit, offset):
+        query = select(UserRequest)
+        if status: query = query.where(UserRequest.status == status)
+        total = s.scalar(select(func.count()).select_from(query.subquery()))
+        return [request_json(r) for r in s.scalars(query.order_by(UserRequest.id.desc()).limit(limit).offset(offset))], total
 
-        def requests_page(s, status, limit, offset):
-            query = select(UserRequest)
-            if status: query = query.where(UserRequest.status == status)
-            total = s.scalar(select(func.count()).select_from(query.subquery()))
-            return [request_json(r) for r in s.scalars(query.order_by(UserRequest.id.desc()).limit(limit).offset(offset))], total
+    def approve_op(s, ident, default_limit):
+        return user_call(users.approve_request, s, ident, None, None, default_limit)
 
-        def approve_op(s, ident, default_limit):
-            return user_call(users.approve_request, s, ident, None, None, default_limit)
+    def decline_op(s, ident):
+        return user_call(users.decline_request, s, ident, None, None)
 
-        def decline_op(s, ident):
-            return user_call(users.decline_request, s, ident, None, None)
+    def ui_delete_instance(s, ident):
+        item = s.get(Instance, ident)
+        if not item:
+            raise HTTPException(404, "unknown instance")
+        if s.scalar(select(Peer.id).where(Peer.instance_id == ident)) or s.scalar(
+            select(Placement.id).where(Placement.instance_id == ident)
+        ):
+            raise HTTPException(409, "instance has peers or placements")
+        s.delete(item)
 
-        def ui_delete_instance(s, ident):
-            item = s.get(Instance, ident)
-            if not item:
-                raise HTTPException(404, "unknown instance")
-            if s.scalar(select(Peer.id).where(Peer.instance_id == ident)) or s.scalar(
-                select(Placement.id).where(Placement.instance_id == ident)
-            ):
-                raise HTTPException(409, "instance has peers or placements")
-            s.delete(item)
+    def ui_delete_node(s, ident):
+        item = s.get(Node, ident)
+        if not item:
+            raise HTTPException(404, "unknown node")
+        if s.scalar(select(Placement.id).where(Placement.node_id == ident)):
+            raise HTTPException(409, "node has placements")
+        s.delete(item)
 
-        def ui_delete_node(s, ident):
-            item = s.get(Node, ident)
-            if not item:
-                raise HTTPException(404, "unknown node")
-            if s.scalar(select(Placement.id).where(Placement.node_id == ident)):
-                raise HTTPException(409, "node has placements")
-            s.delete(item)
-
-        webui.mount(app, sessions=sessions, lookup=app_web_sessions.lookup, status=status_summary,
-                    nodes=lambda s: [node(n, s) for n in s.scalars(select(Node).order_by(Node.name))],
-                    node_view=node_view, provision=lambda: app.state.provision,
-                    instances=lambda s: [inst(i, s) for i in s.scalars(select(Instance).order_by(Instance.name))],
-                    instance_view=instance_view, peers_page=peers_page,
-                    ops=SimpleNamespace(add_peer=add_peer_op, set_enabled=peer_enabled_op, remove_peer=peer_remove_op,
-                                        config=peer_config_op, switch=switch_op, failover=failover_op, approve=approve_op,
-                                         decline=decline_op, bootstrap=bootstrap_file_op,
-                                         delete_instance=ui_delete_instance, delete_node=ui_delete_node),
-                    failovers=failovers_page, failover_info=failover_info, requests=requests_page,
-                    bootstrap_info=lambda: dict(bootstrap_status(), configured_apply=alert_settings.bootstrap_apply),
-                    save_failover_settings=save_failover_settings,
-                    crypto=cipher, kick=lambda ids: kick(None, ids),
-                    revoke_account=app_web_sessions.revoke_account,
-                    refresh_peer_stats=lambda s, records: refresh_stats_for_peers(s, records),
-                    peer_stats=lambda s, ident: stored_peer_stats(s, ident),
-                    node_revisions=node_revisions,
-                    node_revision_diff=node_revision_diff,
-                    restore_node_revision=restore_web_revision,
-                    unpin_node=unpin_web_node)
+    webui.mount(app, sessions=sessions, enabled=lambda: alert_settings.web_enabled, lookup=app_web_sessions.lookup, status=status_summary,
+                nodes=lambda s: [node(n, s) for n in s.scalars(select(Node).order_by(Node.name))],
+                node_view=node_view, provision=lambda: app.state.provision,
+                instances=lambda s: [inst(i, s) for i in s.scalars(select(Instance).order_by(Instance.name))],
+                instance_view=instance_view, peers_page=peers_page,
+                ops=SimpleNamespace(add_peer=add_peer_op, set_enabled=peer_enabled_op, remove_peer=peer_remove_op,
+                                    config=peer_config_op, switch=switch_op, failover=failover_op, approve=approve_op,
+                                     decline=decline_op, bootstrap=bootstrap_file_op,
+                                     delete_instance=ui_delete_instance, delete_node=ui_delete_node),
+                failovers=failovers_page, failover_info=failover_info, requests=requests_page,
+                bootstrap_info=lambda: dict(bootstrap_status(), configured_apply=alert_settings.bootstrap_apply),
+                save_failover_settings=save_failover_settings,
+                crypto=cipher, kick=lambda ids: kick(None, ids),
+                revoke_account=app_web_sessions.revoke_account,
+                refresh_peer_stats=lambda s, records: refresh_stats_for_peers(s, records),
+                peer_stats=lambda s, ident: stored_peer_stats(s, ident),
+                node_revisions=node_revisions,
+                node_revision_diff=node_revision_diff,
+                restore_node_revision=restore_web_revision,
+                unpin_node=unpin_web_node)
 
     def user_json(u, s):
         return dict(username=u.username, tg_id=u.tg_id, tg_username=u.tg_username, role=u.role, config_limit=u.config_limit,

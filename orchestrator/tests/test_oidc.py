@@ -274,12 +274,12 @@ def test_idp_failures_are_generic(env, idp):
     assert sign_in(client, idp).status_code == 502
     idp.fail_token = False
     assert client.get("/auth/oidc/callback", params={"error": "access_denied", "state": "x"}).status_code == 403
-    client.app.state.oidc._discovery = (0.0, None)
+    client.app.state.oidc_get()._discovery = (0.0, None)
     idp.fail_discovery = True
     assert client.get("/auth/oidc/login").status_code == 502
     idp.fail_discovery = False
     idp.discovery_issuer = "https://other.example.org"
-    client.app.state.oidc._discovery = (0.0, None)
+    client.app.state.oidc_get()._discovery = (0.0, None)
     assert client.get("/auth/oidc/login").status_code == 502
 
 

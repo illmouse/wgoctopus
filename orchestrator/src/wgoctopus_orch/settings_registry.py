@@ -299,11 +299,17 @@ SPECS: tuple[Spec, ...] = (
     _s("migrations_path", "path", None, parse=_str, cls="A", group="bootstrap", in_settings=False),
     _s("alembic_config", "path", None, parse=_str, cls="A", group="bootstrap", in_settings=False),
     _s("auto_migrate", "bool", True, parse=_lower_bool, cls="A", group="bootstrap", in_settings=False),
+    # Read before (or independently of) the database: API_HOST/API_PORT are needed to bind, the rest gate
+    # app construction. The image default listen address 0.0.0.0:8080 comes from the Dockerfile env.
+    _s("api_host", "str", "127.0.0.1", parse=_str, cls="A", group="bootstrap", in_settings=False),
+    _s("api_port", "int", 8080, parse=_int, cls="A", group="bootstrap", in_settings=False),
+    _s("api_docs", "bool", False, parse=_lower_bool, cls="A", group="bootstrap", in_settings=False),
+    _s("api_allow_no_auth", "bool", False, parse=_lower_bool, cls="A", group="bootstrap", in_settings=False),
+    _s("reconciler_enabled", "bool", True, parse=_lower_bool, cls="A", group="bootstrap", in_settings=False),
 )
 
 # Read once at startup (constructor-captured or route-definition-time); a change applies after a restart.
 _STARTUP_CAPTURED = frozenset({
-    "probe_stale_seconds", "probe_grace_seconds",  # ProbeStatusTracker
     "telegram_token", "telegram_chat_id", "telegram_api_base", "telegram_allowed_user_ids", "telegram_poll_timeout",
     "alerts_enabled", "alert_delay_seconds", "alert_max_per_minute", "alert_poll_seconds", "alert_kinds",
     "telegram_buttons", "telegram_failover_buttons",  # AlertDispatcher / TelegramBot
@@ -312,6 +318,11 @@ _STARTUP_CAPTURED = frozenset({
 _LIVE = frozenset({
     "reconcile_interval", "health_interval", "health_fail_threshold", "reconcile_concurrency",
     "reconcile_max_backoff", "reconcile_blocked_recheck", "reconcile_node_timeout",
+    # web gate (checked per request), sessions (ttl/idle per use), cookie flags and OIDC (provider rebuilt on change)
+    "web_enabled", "web_session_ttl", "web_session_idle", "web_cookie_secure",
+    "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_redirect_url", "oidc_scopes",
+    "oidc_groups_claim", "oidc_username_claim", "oidc_role_map",
+    "probe_stale_seconds", "probe_grace_seconds",  # ProbeStatusTracker reads them per evaluation
 })
 SPECS = tuple(replace(spec, restart_required=spec.key in _STARTUP_CAPTURED or (spec.restart_required and spec.key not in _LIVE))
               for spec in SPECS)
