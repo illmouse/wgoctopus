@@ -310,12 +310,15 @@ class SshPool:
                              return_exceptions=True)
 
     async def run_watchdog(self, stop_event, session_factory=None):
-        interval = self.settings.ssh_watchdog_interval
-        if interval <= 0:
+        if self.settings.ssh_watchdog_interval <= 0:
             return
         while not stop_event.is_set():
+            interval = self.settings.ssh_watchdog_interval  # re-read each cycle (live settings)
+            if interval <= 0:
+                interval = 30  # disabled at runtime: idle until re-enabled or stopped
             try:
-                await self.watchdog_once(session_factory)
+                if self.settings.ssh_watchdog_interval > 0:
+                    await self.watchdog_once(session_factory)
             except Exception as exc:  # noqa: BLE001 - watchdog must keep running
                 log.error("SSH watchdog failed (%s)", type(exc).__name__)
             try:

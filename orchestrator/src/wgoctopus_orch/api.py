@@ -7,7 +7,6 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -38,7 +37,7 @@ from . import agent_images, bootstrap, service, settings_store, webauth, webui
 from . import oidc as oidc_mod
 from . import service_users as users
 from .alerts import AlertDispatcher, NotifyError, TelegramNotifier
-from .config import Settings, database_url
+from .config import database_url
 from .crypto import Crypto
 from .db import make_engine, make_session_factory, upgrade_to_head
 from .device_stats import (
@@ -64,7 +63,6 @@ from .models import (
     PeerStats,
     Placement,
     Probe,
-    Setting,
     User,
     UserInstanceAccess,
     UserRequest,
@@ -81,6 +79,7 @@ from .revision_history import (
     restore_revision,
     state_diff,
 )
+from .settings_live import LiveSettings
 
 log = logging.getLogger(__name__)
 
@@ -416,15 +415,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         cipher = crypto or Crypto()
         defer_crypto = False
     enabled = os.getenv("WGOCTOPUS_RECONCILER_ENABLED", "true").lower() == "true"
-    alert_settings = Settings.from_env()
-    failover_env = {
-        "mode": "WGOCTOPUS_FAILOVER_MODE",
-        "down_seconds": "WGOCTOPUS_FAILOVER_DOWN_SECONDS",
-        "proposal_ttl_seconds": "WGOCTOPUS_FAILOVER_PROPOSAL_TTL",
-        "cooldown_seconds": "WGOCTOPUS_FAILOVER_COOLDOWN",
-        "eval_interval": "WGOCTOPUS_FAILOVER_EVAL_INTERVAL",
-    }
-
+    alert_settings = LiveSettings(os.environ)  # env + defaults now; the database is attached in lifespan
     failover_keys = {
         "mode": "failover_mode",
         "down_seconds": "failover_down_seconds",
@@ -433,43 +424,24 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         "eval_interval": "failover_eval_interval",
     }
 
-    def stored_failover(session):
-        rows = {row.key: row.value for row in session.scalars(select(Setting).where(Setting.key.in_(failover_keys.values())))}
-        return {key: rows[name] for key, name in failover_keys.items() if name in rows}
-
-    def effective_failover_settings(session=None):
-        if session is None:
-            with sessions() as db_session:
-                stored = stored_failover(db_session)
-        else:
-            stored = stored_failover(session)
-        configured = {
-            "mode": alert_settings.failover_mode,
-            "down_seconds": alert_settings.failover_down_seconds,
-            "proposal_ttl_seconds": alert_settings.failover_proposal_ttl_seconds,
-            "cooldown_seconds": alert_settings.failover_cooldown_seconds,
-            "eval_interval": alert_settings.failover_eval_interval,
-        }
-        for key, env_name in failover_env.items():
-            if env_name not in os.environ:
-                configured[key] = stored.get(key, configured[key])
-        return configured
-
     def failover_settings_view():
-        values = effective_failover_settings()
+        values = {key: alert_settings.get(name).value for key, name in failover_keys.items()}
+        sources = {key: alert_settings.get(name).source for key, name in failover_keys.items()}
         return values | {
             "enabled": values["mode"] != "off",
-            "locked": {key: env_name in os.environ for key, env_name in failover_env.items()},
+            "locked": {key: source == "env" for key, source in sources.items()},
+            "source": sources,
         }
 
     def save_failover_settings(values):
-        # failover settings live in the generic settings table (migration 0023)
-        with sessions.begin() as session:
-            stored = stored_failover(session)
-            for key, value in values.items():
-                if failover_env[key] in os.environ or (key in stored and stored[key] == value):
-                    continue
-                settings_store.set_value(session, failover_keys[key], value, "ui", crypto=None)
+        names = {failover_keys[key]: value for key, value in values.items()}
+        for name, value in names.items():
+            settings_store.validate_value(name, value)  # reject everything before writing anything
+        for name, value in names.items():
+            item = alert_settings.get(name)
+            if item.locked or (item.source == "db" and item.value == value):
+                continue
+            alert_settings.write(name, value, "ui")
         return failover_settings_view()
     if alert_settings.web_enabled:
         app_web_sessions = webauth.SessionStore(sessions, ttl_seconds=alert_settings.web_session_ttl, idle_seconds=alert_settings.web_session_idle)
@@ -499,6 +471,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             if defer_crypto:
                 cipher.bind(load_crypto(sessions, data_dir_for(database_url())))
                 app.state.key_info = cipher.info
+            alert_settings.attach_db(sessions, cipher)
+            service.set_revision_keep_source(lambda: alert_settings.revision_history_keep)
             if alert_settings.web_enabled and alert_settings.web_admin_password:
                 with sessions.begin() as session:
                     account = session.scalar(select(WebAccount).where(
@@ -568,18 +542,12 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             async def failover_loop():
                 while not stop.is_set():
                     try:
-                        values = effective_failover_settings()
-                        app.state.failover.settings = replace(
-                            alert_settings, failover_mode=values["mode"],
-                            failover_down_seconds=values["down_seconds"],
-                            failover_proposal_ttl_seconds=values["proposal_ttl_seconds"],
-                            failover_cooldown_seconds=values["cooldown_seconds"],
-                            failover_eval_interval=values["eval_interval"])
+                        app.state.failover.settings = alert_settings.snapshot()
                         await asyncio.to_thread(app.state.failover.evaluate_once)
                     except Exception as exc:
                         log.error("Failover evaluation failed (%s)", type(exc).__name__)
                     try:
-                        await asyncio.wait_for(stop.wait(), timeout=effective_failover_settings()["eval_interval"])
+                        await asyncio.wait_for(stop.wait(), timeout=alert_settings.failover_eval_interval)
                     except TimeoutError:
                         pass
             failover_task = asyncio.create_task(failover_loop()) if app.state.failover else None
@@ -595,6 +563,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             bot_task = asyncio.create_task(app.state.telegram_bot.run()) if app.state.telegram_bot else None
             yield
         finally:
+            service.set_revision_keep_source(None)
             if 'stop' in locals():
                 stop.set()
             if 'bot_task' in locals() and bot_task:
@@ -628,6 +597,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     app = FastAPI(lifespan=lifespan, openapi_url="/openapi.json" if docs else None,
                   docs_url="/docs" if docs else None)
     app.state.sessions = sessions
+    app.state.settings = alert_settings
+    app.state.failover_settings_view = failover_settings_view
     app.state.crypto = cipher
     app.state.key_info = getattr(cipher, "info", None)
     app.state.reconciler = reconciler
@@ -854,9 +825,13 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         except OSError: raise HTTPException(422, "bootstrap file is not readable") from None
         return bootstrap_run(document, dry_run)
 
+    def metrics_auth(authorization: str | None = Header(default=None)):
+        if not alert_settings.metrics_public:  # evaluated per request, so a stored change applies at once
+            auth(authorization)
+
     @app.get("/metrics", response_class=Response)
-    def metrics(s: Session = Depends(db), _auth=Depends(auth) if not Settings.from_env().metrics_public else None):
-        return Response(render_metrics(s, app.state.reconciler, alerts=app.state.alerts, bot=app.state.telegram_bot, pull_server=app.state.pull_server, ssh_pool=getattr(app.state.reconciler, "ssh_pool", None)), media_type="text/plain; version=0.0.4; charset=utf-8")
+    def metrics(s: Session = Depends(db), _auth=Depends(metrics_auth)):
+        return Response(render_metrics(s, app.state.reconciler, settings=alert_settings, alerts=app.state.alerts, bot=app.state.telegram_bot, pull_server=app.state.pull_server, ssh_pool=getattr(app.state.reconciler, "ssh_pool", None)), media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.get("/v1/alerts", dependencies=[Depends(auth)])
     def alerts_status():
@@ -897,8 +872,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @app.get("/v1/failover", dependencies=[Depends(auth)])
     def failover_settings():
-        values = effective_failover_settings()
-        return values | {"enabled": values["mode"] != "off"}
+        view = failover_settings_view()
+        return {key: view[key] for key in (*failover_keys, "enabled")}
 
     @app.get("/v1/failovers", dependencies=[Depends(auth)])
     def list_failovers(state: str | None = Query(None, pattern="^(pending|executed|rejected|expired|cancelled|failed)$"), instance_id: int | None = None, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0), s: Session = Depends(db)):
@@ -1656,7 +1631,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if not p or p.owner == service.PROBE_OWNER: raise HTTPException(404,"unknown peer")
         if not p.private_key_enc: raise HTTPException(422,"peer has no client private key; client config cannot be rendered")
         instance=s.get(Instance,p.instance_id)
-        endpoint_host=instance.endpoint_host or endpoint_host or os.getenv("WGOCTOPUS_CLIENT_ENDPOINT_HOST")
+        endpoint_host=instance.endpoint_host or endpoint_host or alert_settings.client_endpoint_host
         if not endpoint_host: raise HTTPException(422,"endpoint_host is required")
         text=service.render_client_config(s,ident,endpoint_host,crypto=cipher)
         s.add(Event(kind="peer.config_issued",subject=str(ident),data={"by":actor} if actor else {}))

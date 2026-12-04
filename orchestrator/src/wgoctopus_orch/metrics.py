@@ -27,7 +27,7 @@ def escape_label(value: object) -> str:
     return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
 
-def render_metrics(session: Session, reconciler=None, version="0.1.0", now=None, alerts=None, failover=None, bot=None, pull_server=None, ssh_pool=None) -> str:
+def render_metrics(session: Session, reconciler=None, version="0.1.0", now=None, alerts=None, failover=None, bot=None, pull_server=None, ssh_pool=None, settings=None) -> str:
     lines = []
 
     def sample(name, labels, value):
@@ -44,7 +44,7 @@ def render_metrics(session: Session, reconciler=None, version="0.1.0", now=None,
     family("wgoctopus_alerts_pending", "gauge", "Alerts pending delivery.")
     alert_counts = alerts.counters() if alerts else {}
     sample("wgoctopus_alerts_enabled", {}, int(alerts is not None))
-    mode = Settings.from_env().failover_mode
+    mode = (settings or Settings.from_env()).failover_mode
     family("wgoctopus_failover_mode", "gauge", "Configured failover mode.")
     for value in ("off", "confirm", "auto"):
         sample("wgoctopus_failover_mode", {"mode": value}, int(mode == value))

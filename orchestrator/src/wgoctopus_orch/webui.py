@@ -44,6 +44,7 @@ from .models import (
     WebAccount,
 )
 from .provision import ProvisionError, validate_options
+from .settings_registry import RANGES
 
 HERE = Path(__file__).parent
 SECURITY_HEADERS = {
@@ -1539,8 +1540,8 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         form = await form_data(request)
         if not valid_csrf(request, info, form):
             return Response(status_code=403, headers=SECURITY_HEADERS)
-        limits = {"down_seconds": (1, 86400), "proposal_ttl_seconds": (1, 604800),
-                  "cooldown_seconds": (0, 86400), "eval_interval": (1, 3600)}
+        limits = {key: RANGES[f"failover_{key}"] for key in ("down_seconds", "proposal_ttl_seconds",
+                                                             "cooldown_seconds", "eval_interval")}
         current = failover_info()
         values = {"mode": form.get("mode", current["mode"])}
         try:

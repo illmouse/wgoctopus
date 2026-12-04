@@ -6,7 +6,7 @@ so behaviour is unchanged for env-only deployments.
 
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -288,6 +288,8 @@ SPECS: tuple[Spec, ...] = (
     _s("ssh_keepalive_count", "int", 2, parse=_ssh_numeric(int), group="ssh", restart_required=True),
     _s("ssh_watchdog_interval", "float", 30, parse=_ssh_numeric(float), group="ssh", restart_required=True),
     _s("fail2ban_ignoreip", "list", (), parse=parse_ignoreip, cls="B", group="security"),
+    _s("client_endpoint_host", "str", None, parse=_str_or_none, cls="B", group="clients",
+       description="Default endpoint host for rendered client configs."),
     # Class A keys that are not (yet) Settings fields: env-only, needed before the database is open.
     _s("database_url", "str", "sqlite:///./wgoctopus.db", parse=_str, cls="A", group="bootstrap", in_settings=False),
     _s("data_dir", "path", None, parse=_str, cls="A", group="bootstrap", in_settings=False),
@@ -298,6 +300,21 @@ SPECS: tuple[Spec, ...] = (
     _s("alembic_config", "path", None, parse=_str, cls="A", group="bootstrap", in_settings=False),
     _s("auto_migrate", "bool", True, parse=_lower_bool, cls="A", group="bootstrap", in_settings=False),
 )
+
+# Read once at startup (constructor-captured or route-definition-time); a change applies after a restart.
+_STARTUP_CAPTURED = frozenset({
+    "probe_stale_seconds", "probe_grace_seconds",  # ProbeStatusTracker
+    "telegram_token", "telegram_chat_id", "telegram_api_base", "telegram_allowed_user_ids", "telegram_poll_timeout",
+    "alerts_enabled", "alert_delay_seconds", "alert_max_per_minute", "alert_poll_seconds", "alert_kinds",
+    "telegram_buttons", "telegram_failover_buttons",  # AlertDispatcher / TelegramBot
+})
+# Read at use time through the live accessor; a change applies without a restart.
+_LIVE = frozenset({
+    "reconcile_interval", "health_interval", "health_fail_threshold", "reconcile_concurrency",
+    "reconcile_max_backoff", "reconcile_blocked_recheck", "reconcile_node_timeout",
+})
+SPECS = tuple(replace(spec, restart_required=spec.key in _STARTUP_CAPTURED or (spec.restart_required and spec.key not in _LIVE))
+              for spec in SPECS)
 
 REGISTRY: dict[str, Spec] = {spec.key: spec for spec in SPECS}
 CLASS_A_KEYS = frozenset(spec.key for spec in SPECS if spec.cls == "A")
@@ -368,11 +385,16 @@ def _cross_checks(values: dict) -> None:
         raise ValueError("WGOCTOPUS_SSH_KEEPALIVE_INTERVAL/WATCHDOG_INTERVAL must be >= 0 and KEEPALIVE_COUNT >= 1")
 
 
-def build_settings(env: Mapping[str, str], db_rows: Mapping[str, StoredValue] | None = None) -> Settings:
-    resolved = _resolve_all(env, db_rows, only_settings=True)
-    values ={spec.key: resolved[spec.key].effective for spec in SPECS if spec.in_settings}
+def build_resolved(env: Mapping[str, str], db_rows: Mapping[str, StoredValue] | None = None):
+    """One consistent pass: the Settings snapshot plus the per-key Resolved map it was built from."""
+    resolved = _resolve_all(env, db_rows)
+    values = {spec.key: resolved[spec.key].effective for spec in SPECS if spec.in_settings}
     _cross_checks(values)
-    return Settings(**values)
+    return Settings(**values), resolved
+
+
+def build_settings(env: Mapping[str, str], db_rows: Mapping[str, StoredValue] | None = None) -> Settings:
+    return build_resolved(env, db_rows)[0]
 
 
 def describe(env: Mapping[str, str], db_rows: Mapping[str, StoredValue] | None = None) -> list[Described]:

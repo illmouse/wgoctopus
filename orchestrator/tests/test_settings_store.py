@@ -30,7 +30,7 @@ def test_round_trip_history_and_event(session):
     set_value(session, "failover_mode", "off", "bob", env={})
     event = session.scalars(select(Event).where(Event.kind == "settings.changed").order_by(Event.id.desc())).first()
     assert event.subject == "failover_mode"
-    assert event.data == {"key": "failover_mode", "actor": "bob", "old": "auto", "new": "off"}
+    assert event.data == {"key": "failover_mode", "actor": "bob"}
     last = session.scalars(select(SettingHistory).where(SettingHistory.key == "failover_mode")
                            .order_by(SettingHistory.id.desc())).first()
     assert (last.old_value, last.new_value, last.changed, last.actor) == ("auto", "off", True, "bob")
@@ -39,7 +39,7 @@ def test_round_trip_history_and_event(session):
     session.commit()
     assert "failover_mode" not in load_all(session)
     reset = session.scalars(select(Event).where(Event.kind == "settings.changed").order_by(Event.id.desc())).first()
-    assert reset.data == {"key": "failover_mode", "actor": "bob", "old": "off", "new": None}
+    assert reset.data == {"key": "failover_mode", "actor": "bob"}
 
 
 def test_validation_locked_and_class_a(session):
@@ -82,7 +82,7 @@ def test_secret_encrypted_and_never_leaked(session):
     histories = session.scalars(select(SettingHistory)).all()
     assert len(histories) == 2 and all(h.old_value is None and h.new_value is None and h.changed for h in histories)
     events = session.scalars(select(Event).where(Event.kind == "settings.changed")).all()
-    assert [e.data for e in events] == [{"key": "telegram_token", "changed": True}] * 2
+    assert [e.data for e in events] == [{"key": "telegram_token", "actor": "alice", "changed": True}] * 2
     dump = repr([(h.old_value, h.new_value, h.actor) for h in histories]) + repr([(e.data, e.subject) for e in events])
     assert "tg-super" not in dump
     with pytest.raises(ValueError, match="Crypto is required"):

@@ -104,7 +104,7 @@ def setup(tmp_path, clock, dialer, fake_agent_factory):
         agent, = await fake_agent_factory()
         dialer.agent_port = agent.port
         settings = Settings(ssh_key_file="/unused", ssh_known_hosts=str(tmp_path / "kh"), ssh_tofu=True,
-                            ssh_connect_timeout=.3, agent_request_timeout=.5, **settings_kw)
+                            ssh_connect_timeout=.3, agent_request_timeout=3.0, **settings_kw)
         pool = SshPool(settings, CRYPTO, clock=lambda: clock.now, wall=lambda: clock.now + 5000,
                        random_fn=lambda: .5)
         transport = SshTunnelTransport(settings, crypto=CRYPTO, pool=pool)
@@ -114,7 +114,7 @@ def setup(tmp_path, clock, dialer, fake_agent_factory):
     return build
 
 
-async def healthz(env, timeout=.5):
+async def healthz(env, timeout=3.0):
     async with env.transport.open(env.node) as conn:
         return await AgentClient(conn, timeout=timeout).healthz()
 

@@ -67,6 +67,7 @@ async def test_failover_metrics_states_and_modes(session, fake_agent_factory, cr
         assert f'wgoctopus_failover_proposals{{state="{state}"}} 1' in metrics
     assert "wgoctopus_failover_pending 1" in metrics
     monkeypatch.setenv("WGOCTOPUS_FAILOVER_MODE", "off")
+    client.app.state.settings.reload()  # the snapshot is rebuilt on change, not on every read
     off_metrics = client.get("/metrics").text
     assert 'wgoctopus_failover_mode{mode="off"} 1' in off_metrics
 

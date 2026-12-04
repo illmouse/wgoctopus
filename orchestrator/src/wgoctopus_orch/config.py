@@ -99,6 +99,7 @@ class Settings:
     ssh_keepalive_count: int = 2
     ssh_watchdog_interval: float = 30
     fail2ban_ignoreip: tuple[str, ...] = ()
+    client_endpoint_host: str | None = None
 
     @property
     def oidc_enabled(self):

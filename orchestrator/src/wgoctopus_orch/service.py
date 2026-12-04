@@ -226,10 +226,25 @@ def bump_revision(session: Session, node_id: int, crypto=None, *, actor="system"
             session, node_id, row.desired_revision, checksum,
             render_node_state(session, node_id, crypto), crypto,
             actor=actor, reason=reason,
-            keep=int(os.getenv("WGOCTOPUS_REVISION_HISTORY_KEEP", "50")),
+            keep=revision_keep(),
         )
         _event(session, "node.revision", str(node_id), {"revision": row.desired_revision, "checksum": checksum})
         return True
+
+
+_revision_keep_source = None
+
+
+def set_revision_keep_source(source):
+    """Install (or clear, with None) the live accessor for the revision history length."""
+    global _revision_keep_source
+    _revision_keep_source = source
+
+
+def revision_keep() -> int:
+    if _revision_keep_source is not None:
+        return int(_revision_keep_source())
+    return int(os.getenv("WGOCTOPUS_REVISION_HISTORY_KEEP", "50"))
 
 
 def _bump_hops(session, instance_id, crypto=None, *, actor="system", reason="publish"):

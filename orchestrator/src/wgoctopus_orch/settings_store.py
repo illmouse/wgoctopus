@@ -72,6 +72,11 @@ def _validate(spec: Spec, value):
     return _json_value(raw if spec.secret else parsed)
 
 
+def validate_value(spec_or_key, value):
+    """Validate ``value`` for a key exactly as set_value would, without storing it."""
+    return _validate(_spec(spec_or_key), value)
+
+
 def _trim_history(session, key):
     ids = session.scalars(select(SettingHistory.id).where(SettingHistory.key == key)
                           .order_by(SettingHistory.id.desc()).offset(HISTORY_KEEP)).all()
@@ -82,10 +87,10 @@ def _trim_history(session, key):
 def _record(session, spec, old, new, actor, source):
     if spec.secret:
         history = {"old_value": None, "new_value": None}
-        data = {"key": spec.key, "changed": True}
+        data = {"key": spec.key, "actor": actor, "changed": True}
     else:
         history = {"old_value": old, "new_value": new}
-        data = {"key": spec.key, "actor": actor, "old": old, "new": new}
+        data = {"key": spec.key, "actor": actor}  # values live only in settings_history, never in events
     session.add(SettingHistory(ts=now_utc(), key=spec.key, changed=True, source=source, actor=actor, **history))
     session.flush()
     _trim_history(session, spec.key)
