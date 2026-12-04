@@ -57,6 +57,10 @@ Secrets (private keys, tokens, SSH keys) are never rendered in the UI; the peer 
 With no admin and no configured admin password (and the web UI on) the app shows `/setup`: token (from the log or `<data_dir>/setup.token`), username, password, confirm. Success creates the first admin, signs the browser in and closes setup permanently. Details, limits and the recovery CLI (`reset-admin`, `reset-token`): [configuration.md](configuration.md#zero-env-start-setup-mode-and-recovery-8a3-stages-3-4).
 
 
+### API tokens
+
+Admin page `/ui/api-tokens`: table (name, prefix, created, last used, expiry, status, source; the env token appears as a locked entry), create form (name, optional expiry in days) and a revoke button with confirmation. The creation response renders the page once with the plaintext token (`Cache-Control: no-store`, no redirect, never in a URL, flash or log); reloading never shows it again. REST: `GET /v1/api-tokens`, `POST /v1/api-tokens` `{name, expires_in_days?}` (201, plaintext in `token` once), `DELETE /v1/api-tokens/{id}` (revoke, idempotent; 409 `last_token` for the last active token without an env token). Details: [configuration.md](configuration.md#api-token-without-env).
+
 ## Bootstrap YAML
 
 Mounted as a file (`WGOCTOPUS_BOOTSTRAP_FILE`). Applied on start when `WGOCTOPUS_BOOTSTRAP_APPLY=true` (default) and via `POST /v1/bootstrap/apply` (supports `dry_run`). Secrets are referenced, never inlined: `{env: NAME}` or `{file: /path}`.

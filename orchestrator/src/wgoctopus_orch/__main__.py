@@ -72,6 +72,8 @@ def _recovery_command(name, argv):
     from .settings_live import LiveSettings
     parser = argparse.ArgumentParser(prog=f"wgoctopus-orch {name}")
     parser.add_argument("--db", default=database_url())
+    if name == "reset-token":
+        parser.add_argument("--revoke-others", action="store_true", help="revoke every other stored API token")
     if name == "reset-admin":
         parser.add_argument("--username", default="admin")
         parser.add_argument("--password-file")
@@ -96,11 +98,24 @@ def _recovery_command(name, argv):
         try:
             factory = make_session_factory(engine)
             live = LiveSettings(os.environ)
-            live.attach_db(factory, keystore.crypto_for_url(args.db))
+            crypto = keystore.crypto_for_url(args.db)
+            live.attach_db(factory, crypto)
             if name == "reset-token":
+                import secrets
+                from datetime import UTC, datetime
+                api_tokens.adopt_legacy_hash(factory, crypto)
+                with factory.begin() as session:
+                    token_name = "cli-" + datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+                    if session.scalar(select(api_tokens.ApiToken.id).where(api_tokens.ApiToken.name == token_name)):
+                        token_name += "-" + secrets.token_hex(2)  # two runs within one second
+                    row, plaintext = api_tokens.create_token(session, token_name, "cli")
+                    revoked = api_tokens.revoke_others(session, row.id, "cli") if args.revoke_others else 0
                 print("new API token (shown once, store it now):", file=sys.stderr)
-                print(api_tokens.mint_api_token(live, "cli"))
-                print("the previous stored token is no longer valid; WGOCTOPUS_API_TOKEN(_FILE) values, if set, stay valid", file=sys.stderr)
+                print(plaintext)
+                if args.revoke_others:
+                    print(f"revoked {revoked} other stored token(s); WGOCTOPUS_API_TOKEN(_FILE) values, if set, stay valid", file=sys.stderr)
+                else:
+                    print("other tokens were not revoked (use --revoke-others); WGOCTOPUS_API_TOKEN(_FILE) values, if set, stay valid", file=sys.stderr)
                 return 0
             with factory.begin() as session:
                 account = session.scalar(select(WebAccount).where(WebAccount.username == username))
@@ -120,7 +135,7 @@ def _recovery_command(name, argv):
             return 0
         finally:
             engine.dispose()
-    except (RuntimeError, OSError) as exc:
+    except (RuntimeError, OSError, api_tokens.TokenError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

@@ -218,6 +218,21 @@ class Setting(Base):
     updated_by: Mapped[str | None] = mapped_column(String)
 
 
+class ApiToken(Base):
+    """Named API token: only the SHA-256 hex of the secret is stored (never the plaintext)."""
+    __tablename__ = "api_tokens"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    prefix: Mapped[str] = mapped_column(String(8), nullable=False)  # display only, never used for lookup
+    scope: Mapped[str | None] = mapped_column(String, default="full")  # reserved; not enforced
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+    created_by: Mapped[str] = mapped_column(String, nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class SettingHistory(Base):
     __tablename__ = "settings_history"
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)

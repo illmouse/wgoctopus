@@ -1,7 +1,6 @@
 """HTTP API for the orchestrator service."""
 # ruff: noqa: B008, C408, BLE001
 import asyncio
-import hmac
 import ipaddress
 import logging
 import os
@@ -476,6 +475,10 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             if defer_crypto:
                 cipher.bind(load_crypto(sessions, data_dir_for(database_url())))
                 app.state.key_info = cipher.info
+            try:
+                api_tokens.adopt_legacy_hash(sessions, cipher)  # needs the key; must precede the first request
+            except Exception:  # an unmigrated or unavailable database is reported by the readiness checks
+                log.exception("could not adopt a legacy API token hash")
             alert_settings.attach_db(sessions, cipher)
             service.set_revision_keep_source(lambda: alert_settings.revision_history_keep)
             if alert_settings.web_enabled and alert_settings.web_admin_password:
@@ -638,11 +641,11 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 session.close()
 
     def auth(authorization: str | None = Header(default=None)):
-        if not api_tokens.has_tokens(alert_settings, token):
+        if not api_tokens.has_tokens(token, sessions):
             if allow_no_auth:
                 return
         elif authorization and authorization.startswith("Bearer ") and api_tokens.verify_api_token(
-                authorization[7:], token, alert_settings):
+                authorization[7:], token, sessions):
             return
         raise HTTPException(401, "authentication required", headers={"WWW-Authenticate": "Bearer"})
 
@@ -778,13 +781,44 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         response.delete_cookie("wgoctopus_session", path="/", secure=alert_settings.web_cookie_secure, httponly=True, samesite="lax")
         return Response(status_code=204)
 
-    def account_admin(request: Request, authorization: str | None = Header(default=None), x_csrf_token: str | None = Header(default=None)):
-        if token and authorization and authorization.startswith("Bearer ") and hmac.compare_digest(authorization[7:], token):
-            return None
+    def admin_actor(request: Request, authorization: str | None, x_csrf_token: str | None):
+        """(web info or None, bearer token name or None): any valid API token, else an admin web session."""
+        if authorization and authorization.startswith("Bearer "):
+            name = api_tokens.authenticate(authorization[7:], token, sessions)
+            if name:
+                return None, name
         info = web_actor("admin", request)
         if request.method != "GET" and not webauth.check_csrf(info, x_csrf_token):
             raise HTTPException(403, detail={"error": "csrf"})
-        return info
+        return info, None
+
+    def account_admin(request: Request, authorization: str | None = Header(default=None), x_csrf_token: str | None = Header(default=None)):
+        return admin_actor(request, authorization, x_csrf_token)[0]
+
+    def token_admin(request: Request, authorization: str | None = Header(default=None), x_csrf_token: str | None = Header(default=None)):
+        info, bearer = admin_actor(request, authorization, x_csrf_token)
+        return info.username if info else bearer
+
+    def token_error(exc):
+        status = {"invalid": 422, "conflict": 409, "too_many_tokens": 409, "last_token": 409, "not_found": 404}[exc.code]
+        raise HTTPException(status, detail={"error": exc.code}) from None
+
+    @web_router.get("/v1/api-tokens", dependencies=[Depends(token_admin)])
+    def api_tokens_list(s: Session = Depends(db)):
+        return api_tokens.list_tokens(s, token)
+
+    @web_router.post("/v1/api-tokens", status_code=201)
+    def api_token_create(body: dict, actor=Depends(token_admin), s: Session = Depends(db)):
+        try:
+            row, plaintext = api_tokens.create_token(s, body.get("name"), actor, body.get("expires_in_days"))
+        except api_tokens.TokenError as exc: token_error(exc)
+        return {**api_tokens.token_json(row), "token": plaintext}
+
+    @web_router.delete("/v1/api-tokens/{token_id}")
+    def api_token_revoke(token_id: int, actor=Depends(token_admin), s: Session = Depends(db)):
+        try:
+            return api_tokens.token_json(api_tokens.revoke_token(s, token_id, actor, token, allow_no_auth))
+        except api_tokens.TokenError as exc: token_error(exc)
 
     @web_router.get("/v1/web-accounts", dependencies=[Depends(account_admin)])
     def web_accounts(s: Session = Depends(db)):
@@ -1896,11 +1930,11 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 node_revisions=node_revisions,
                 node_revision_diff=node_revision_diff,
                 restore_node_revision=restore_web_revision,
-                unpin_node=unpin_web_node)
+                unpin_node=unpin_web_node, env_token=lambda: token, allow_no_auth=allow_no_auth)
 
     app.state.setup = setup_state
     setup_mode.install(app, state=setup_state, sessions=sessions, sessions_store=app_web_sessions, live=alert_settings,
-                       api_open=lambda: allow_no_auth or api_tokens.has_tokens(alert_settings, token))
+                       api_open=lambda: allow_no_auth or api_tokens.has_tokens(token, sessions))
 
     def user_json(u, s):
         return dict(username=u.username, tg_id=u.tg_id, tg_username=u.tg_username, role=u.role, config_limit=u.config_limit,

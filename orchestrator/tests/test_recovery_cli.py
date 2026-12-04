@@ -11,8 +11,7 @@ from wgoctopus_orch import api_tokens, keystore, webauth
 from wgoctopus_orch.__main__ import main
 from wgoctopus_orch.api import create_app
 from wgoctopus_orch.db import make_engine, make_session_factory, upgrade_to_head
-from wgoctopus_orch.models import Event, WebAccount, WebSession
-from wgoctopus_orch.settings_live import LiveSettings
+from wgoctopus_orch.models import ApiToken, Event, WebAccount, WebSession
 
 PW = "recovered-password-12"
 CLEAR = ("WGOCTOPUS_API_TOKEN", "WGOCTOPUS_API_TOKEN_FILE", "WGOCTOPUS_API_ALLOW_NO_AUTH", "WGOCTOPUS_WEB_ADMIN_PASSWORD",
@@ -125,17 +124,26 @@ def test_reset_admin_rejects_weak_password(cli):
     assert run("reset-admin", "--password-file", str(pwfile.parent / "missing"))[0] == 1
 
 
-def test_reset_token_replaces_hash_and_prints_once(cli, caplog):
-    run, sessions, _data, _pwfile, _app, url, _mp = cli
+def test_reset_token_creates_named_token_and_keeps_others(cli, caplog):
+    run, sessions, _data, _pwfile, _app, _url, _mp = cli
     caplog.set_level(logging.DEBUG)
     code, out, err = run("reset-token")
     token = out.strip()
-    assert code == 0 and len(token) >= 40 and token not in err and "env" in err.lower()
-    live = LiveSettings({})
-    live.attach_db(sessions, keystore.crypto_for_url(url))
-    assert api_tokens.verify_api_token(token, None, live)
+    assert code == 0 and token.startswith("wgo_") and token not in err and "env" in err.lower()
+    assert api_tokens.verify_api_token(token, None, sessions)
     code, out2, _err = run("reset-token")
     new = out2.strip()
-    live.reload()
-    assert new != token and api_tokens.verify_api_token(new, None, live) and not api_tokens.verify_api_token(token, None, live)
+    assert new != token and api_tokens.verify_api_token(new, None, sessions) and api_tokens.verify_api_token(token, None, sessions)
+    with sessions() as s:
+        names = [r.name for r in s.scalars(select(ApiToken))]
+    assert len(names) == 2 and all(n.startswith("cli-") and n[:4] == "cli-" for n in names)
     assert token not in caplog.text and new not in caplog.text
+
+
+def test_reset_token_revoke_others(cli):
+    run, sessions, _data, _pwfile, _app, _url, _mp = cli
+    old = api_tokens.mint_api_token(sessions, "keep-me-not")
+    code, out, err = run("reset-token", "--revoke-others")
+    new = out.strip()
+    assert code == 0 and "revoked 1" in err and "env" in err.lower()
+    assert api_tokens.verify_api_token(new, None, sessions) and not api_tokens.verify_api_token(old, None, sessions)

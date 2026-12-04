@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% from "_components.html" import page_header, data_table, form_field, form_actions, empty_state %}
+{% block title %}{{ t("api_tokens.title") }} - wgoctopus{% endblock %}
+{% block body %}
+{% call page_header(t("api_tokens.title"), t("api_tokens.description")) %}{% endcall %}
+{% if error %}<div class="alert alert-danger" role="alert">{{ error }}</div>{% endif %}
+{% if reveal %}<section class="card"><div class="card-header"><h2 class="card-title">{{ t("api_tokens.reveal_title") }}: {{ reveal.name }}</h2></div><div class="card-body">
+<p><code id="new-api-token">{{ reveal.token }}</code></p>
+<p class="text-secondary">{{ t("api_tokens.reveal_hint") }}</p>
+</div></section>{% endif %}
+<section class="card"><div class="card-header"><h2 class="card-title">{{ t("api_tokens.create") }}</h2></div><div class="card-body">
+<form method="post" action="/ui/api-tokens">
+<input type="hidden" name="_csrf" value="{{ info.csrf }}">
+{% call form_field(t("api_tokens.name"), "name") %}<input class="form-control" name="name" maxlength="64" required>{% endcall %}
+{% call form_field(t("api_tokens.expires_in_days"), "expires_in_days") %}<input class="form-control" type="number" name="expires_in_days" min="1" max="3650">{% endcall %}
+{% call form_actions() %}<button class="btn btn-primary" type="submit">{{ t("api_tokens.create") }}</button>{% endcall %}
+</form></div></section>
+{% call data_table([t("api_tokens.name"), t("api_tokens.prefix"), t("api_tokens.created"), t("api_tokens.last_used"), t("api_tokens.expires"), t("api_tokens.status"), t("api_tokens.source"), t("common.actions")]) %}
+{% for tok in tokens %}<tr>
+<td data-label="{{ t('api_tokens.name') }}">{{ tok.name }}</td>
+<td data-label="{{ t('api_tokens.prefix') }}">{% if tok.prefix %}<code>{{ tok.prefix }}…</code>{% else %}—{% endif %}</td>
+<td data-label="{{ t('api_tokens.created') }}">{% if tok.created_at %}<time data-relative-time="{{ tok.created_at|iso_utc }}" title="{{ tok.created_at|ts }}">{{ tok.created_at|ts }}</time>{% else %}—{% endif %}</td>
+<td data-label="{{ t('api_tokens.last_used') }}">{% if tok.last_used_at %}<time data-relative-time="{{ tok.last_used_at|iso_utc }}" title="{{ tok.last_used_at|ts }}">{{ tok.last_used_at|ts }}</time>{% else %}—{% endif %}</td>
+<td data-label="{{ t('api_tokens.expires') }}">{% if tok.expires_at %}{{ tok.expires_at|ts }}{% else %}{{ t("api_tokens.never") }}{% endif %}</td>
+<td data-label="{{ t('api_tokens.status') }}">{% if tok.status == "active" %}{{ t("api_tokens.status.active") }}{% elif tok.status == "expired" %}{{ t("api_tokens.status.expired") }}{% else %}{{ t("api_tokens.status.revoked") }}{% endif %}</td>
+<td data-label="{{ t('api_tokens.source') }}">{% if tok.source == "env" %}{{ t("api_tokens.source.env") }}{% else %}{{ t("api_tokens.source.db") }}{% endif %}</td>
+<td data-label="{{ t('common.actions') }}">{% if tok.revocable and tok.status != "revoked" %}<form method="post" action="/ui/api-tokens/{{ tok.id }}/revoke" data-confirm-form="{{ t('api_tokens.revoke_confirm') }}"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-outline-danger btn-sm">{{ t("api_tokens.revoke") }}</button></form>{% endif %}</td></tr>
+{% else %}<tr><td colspan="8">{{ empty_state(t("api_tokens.empty"), t("api_tokens.empty_description")) }}</td></tr>{% endfor %}
+{% endcall %}
+{% endblock %}

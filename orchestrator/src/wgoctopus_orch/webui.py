@@ -18,7 +18,7 @@ from qrcode.image.svg import SvgPathImage
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from . import agent_images, awgcps, awgparams, service, service_users, webauth
+from . import agent_images, api_tokens, awgcps, awgparams, service, service_users, webauth
 from .device_stats import format_bytes, handshake_age
 from .i18n import pick_language, set_language, t
 from .i18n.en.fleet import (
@@ -75,6 +75,7 @@ def nav_items(role):
         items += [("/ui/users", t("py.nav_users")), ("/ui/devices", t("py.nav_devices"))]
     if role == "admin":
         items.append(("/ui/agent-images", t("agent_images.title")))
+        items.append(("/ui/api-tokens", t("py.nav_api_tokens")))
     return items
 
 
@@ -264,7 +265,8 @@ def event_view(session, event):
 def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instances, instance_view, peers_page, ops,
           failovers, failover_info, requests, bootstrap_info, save_failover_settings=None, crypto=None, kick=None,
           revoke_account=None, refresh_peer_stats=None, peer_stats=None, node_revisions=None,
-          node_revision_diff=None, restore_node_revision=None, unpin_node=None, enabled=lambda: True, password_locked=lambda username: False):
+          node_revision_diff=None, restore_node_revision=None, unpin_node=None, enabled=lambda: True, password_locked=lambda username: False,
+          env_token=lambda: None, allow_no_auth=False):
     """Register UI routes.
 
     `lookup(cookie)` returns a session info or None; `status(session)` is the fleet summary;
@@ -1372,6 +1374,56 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 if not peer or peer.user_id != user.id:
                     return info, Response(status_code=404, headers=SECURITY_HEADERS)
         return info, None
+
+    def api_tokens_view(request, info, status_code=200, reveal=None, error=None):
+        with sessions() as s:
+            tokens = api_tokens.list_tokens(s, env_token())
+        return render("api_tokens.html", request, info, status_code=status_code, tokens=tokens, reveal=reveal, error=error)
+
+    @app.get("/ui/api-tokens", include_in_schema=False)
+    def api_tokens_page(request: Request):
+        info, denied = check(request, "admin")
+        if denied:
+            return denied
+        return api_tokens_view(request, info)
+
+    @app.post("/ui/api-tokens", include_in_schema=False)
+    async def api_token_create(request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        raw_days = str(form.get("expires_in_days", "")).strip()
+        try:
+            days = int(raw_days) if raw_days else None
+            with sessions.begin() as s:
+                row, plaintext = api_tokens.create_token(s, str(form.get("name", "")), info.username, days)
+                name = row.name
+        except ValueError:
+            return api_tokens_view(request, info, 422, error=t("api_tokens.invalid"))
+        except api_tokens.TokenError as exc:
+            key = {"conflict": "api_tokens.duplicate", "too_many_tokens": "api_tokens.too_many"}.get(exc.code, "api_tokens.invalid")
+            return api_tokens_view(request, info, 409 if exc.code != "invalid" else 422, error=t(key))
+        return api_tokens_view(request, info, reveal={"name": name, "token": plaintext})
+
+    @app.post("/ui/api-tokens/{token_id}/revoke", include_in_schema=False)
+    async def api_token_revoke(token_id: int, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            with sessions.begin() as s:
+                api_tokens.revoke_token(s, token_id, info.username, env_token(), allow_no_auth)
+        except api_tokens.TokenError as exc:
+            if exc.code == "not_found":
+                return message(request, info, 404, t("api_tokens.not_found"))
+            return api_tokens_view(request, info, 409, error=t("api_tokens.last_token"))
+        return RedirectResponse("/ui/api-tokens", status_code=303, headers=SECURITY_HEADERS)
 
     @app.get("/ui/agent-images", include_in_schema=False)
     def agent_images_page(request: Request):

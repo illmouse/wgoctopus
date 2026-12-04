@@ -9,7 +9,7 @@ from sqlalchemy import select
 from wgoctopus_orch import api_tokens
 from wgoctopus_orch.api import create_app
 from wgoctopus_orch.db import make_engine, make_session_factory, upgrade_to_head
-from wgoctopus_orch.models import Event, Setting, SettingHistory
+from wgoctopus_orch.models import ApiToken, Event, Setting, SettingHistory
 
 ENV_VARS = ("WGOCTOPUS_API_TOKEN", "WGOCTOPUS_API_TOKEN_FILE", "WGOCTOPUS_API_ALLOW_NO_AUTH")
 
@@ -77,63 +77,53 @@ def test_env_token_still_valid(tmp_path, crypto, monkeypatch):
     url = f"sqlite:///{tmp_path / 'e.db'}"
     upgrade_to_head(url)
     engine = make_engine(url)
-    app = create_app(session_factory=make_session_factory(engine), reconciler=RecordingReconciler(), crypto=crypto, migrate=False)
+    sessions = make_session_factory(engine)
+    app = create_app(session_factory=sessions, reconciler=RecordingReconciler(), crypto=crypto, migrate=False)
     with TestClient(app) as client:
         assert client.get("/v1/instances", headers=bearer("env-tok")).status_code == 200
         assert client.get("/v1/instances", headers=bearer("nope")).status_code == 401
         assert client.get("/v1/instances", headers={"Authorization": "env-tok"}).status_code == 401
-        minted = api_tokens.mint_api_token(app.state.settings)
+        minted = api_tokens.mint_api_token(sessions)
         assert client.get("/v1/instances", headers=bearer(minted)).status_code == 200
         assert client.get("/v1/instances", headers=bearer("env-tok")).status_code == 200  # env stays valid
     engine.dispose()
 
 
 def test_minted_token_validates_and_plaintext_is_never_stored_or_leaked(zero, caplog):
-    client, app, sessions, _mp = zero
+    client, _app, sessions, _mp = zero
     caplog.set_level(logging.DEBUG)
-    live = app.state.settings
-    token = api_tokens.mint_api_token(live)
-    assert len(token) >= 43
+    token = api_tokens.mint_api_token(sessions)
+    assert token.startswith("wgo_") and len(token) >= 47
     assert client.get("/v1/instances", headers=bearer(token)).status_code == 200
     assert client.get("/v1/instances", headers=bearer(token + "x")).status_code == 401
     assert client.get("/v1/instances", headers=bearer(token[:-1])).status_code == 401
     digest = api_tokens.hash_token(token)
     with sessions() as s:
-        stored = repr([(r.key, r.value, r.encrypted) for r in s.scalars(select(Setting))])
+        row = s.scalar(select(ApiToken))
+        assert row.token_hash == digest and token not in (row.prefix, row.name) and row.scope == "full"
         history = repr([(h.old_value, h.new_value) for h in s.scalars(select(SettingHistory))])
         events = repr([e.data for e in s.scalars(select(Event))])
-        assert token not in stored + history + events
-        assert digest not in history + events  # hash is a secret setting: encrypted at rest
-        assert s.get(Setting, "api_token_hash").encrypted is True
+        assert token not in history + events and digest not in history + events
+        assert s.get(Setting, "api_token_hash") is None
     texts = [client.get(p, headers=bearer(token)).text for p in ("/v1/instances", "/v1/nodes", "/v1/events", "/healthz", "/readyz")]
     assert not any(token in t or digest in t for t in texts)
     assert token not in caplog.text and digest not in caplog.text
-    assert live.view()["api_token_hash"] == {"source": "db", "locked": False, "restart_required": False, "set": True}
 
 
-def test_remint_replaces_previous(zero):
-    client, app, _sessions, _mp = zero
-    first = api_tokens.mint_api_token(app.state.settings)
-    second = api_tokens.mint_api_token(app.state.settings)
-    assert client.get("/v1/instances", headers=bearer(first)).status_code == 401
+def test_several_tokens_are_valid_at_once(zero):
+    client, _app, sessions, _mp = zero
+    first = api_tokens.mint_api_token(sessions, "one")
+    second = api_tokens.mint_api_token(sessions, "two")
+    assert client.get("/v1/instances", headers=bearer(first)).status_code == 200
     assert client.get("/v1/instances", headers=bearer(second)).status_code == 200
 
 
-def test_every_candidate_is_compared_without_early_exit():
-    live = mock.Mock()
-    live.get.return_value.value = api_tokens.hash_token("stored-tok")
+def test_env_token_uses_constant_time_compare_and_non_ascii_is_invalid(zero):
+    _client, _app, sessions, _mp = zero
+    api_tokens.mint_api_token(sessions)
     with mock.patch.object(api_tokens.hmac, "compare_digest", wraps=api_tokens.hmac.compare_digest) as cmp:
-        assert api_tokens.verify_api_token("env-tok", "env-tok", live) is True  # matches the first candidate
-    assert cmp.call_count == 2
-    with mock.patch.object(api_tokens.hmac, "compare_digest", wraps=api_tokens.hmac.compare_digest) as cmp:
-        assert api_tokens.verify_api_token("stored-tok", "env-tok", live) is True
-        assert api_tokens.verify_api_token("wrong", "env-tok", live) is False
-        assert api_tokens.verify_api_token("", "env-tok", live) is False
-    assert cmp.call_count == 4  # empty presented short-circuits only the empty token
-
-
-def test_non_ascii_token_is_just_invalid(zero):
-    _client, app, _sessions, _mp = zero
-    api_tokens.mint_api_token(app.state.settings)
-    assert api_tokens.verify_api_token("t\u00f6k", "env-t\u00f6k", app.state.settings) is False
-    assert api_tokens.verify_api_token("env-t\u00f6k", "env-t\u00f6k", app.state.settings) is True
+        assert api_tokens.verify_api_token("env-tok", "env-tok", sessions) is True
+    assert cmp.call_count == 1
+    assert api_tokens.verify_api_token("", "env-tok", sessions) is False
+    assert api_tokens.verify_api_token("t\u00f6k", "env-t\u00f6k", sessions) is False
+    assert api_tokens.verify_api_token("env-t\u00f6k", "env-t\u00f6k", sessions) is True

@@ -17,7 +17,7 @@ setup is [`bootstrap.example.yaml`](bootstrap.example.yaml); local setup is in
 - Listens on port 8080; health check at `/healthz`.
 - Runs as non-root uid 10001; make the data dir writable by it.
 - Nothing is strictly required but a persistent volume. For a zero-env start, open the UI: the log shows one WARNING line `Setup required: open /setup and enter the token from <path> (also printed here once: <token>)`; enter that token (also in `/var/lib/wgoctopus/setup.token`) at `/setup` to create the first admin. Until then the UI redirects to `/setup` and the API answers 503 `setup_required` (unless an API token is already configured). A fresh token is generated at each start while setup is needed; treat the log as sensitive. Limits: needs `WEB_ENABLED` (default), a persistent data dir and a single replica.
-- Recovery without the UI (run inside the container, same data dir): `wgoctopus-orch reset-admin [--username admin] [--password-file F]` and `wgoctopus-orch reset-token` (prints a new API token once).
+- Recovery without the UI (run inside the container, same data dir): `wgoctopus-orch reset-admin [--username admin] [--password-file F]` and `wgoctopus-orch reset-token [--revoke-others]` (adds a new named API token and prints it once; other tokens stay valid unless `--revoke-others`). Named tokens are managed in the UI at `/ui/api-tokens`.
 - Optional env pre-configuration (each also accepts a `_FILE` variant for secrets mounted as files), which skips setup mode:
   - `WGOCTOPUS_API_TOKEN` (shared with the bot as `ORCH_TOKEN`)
   - `WGOCTOPUS_WEB_ADMIN_PASSWORD`
