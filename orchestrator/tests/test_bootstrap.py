@@ -282,3 +282,113 @@ def test_bootstrap_node_protected_and_provision(session, crypto, monkeypatch):
         broken["nodes"][0].update(bad)
         with pytest.raises(BootstrapError):
             apply_bootstrap(sessions, broken, crypto=crypto, dry_run=True)
+
+
+# ---- settings.values seeding ----
+
+import logging
+
+from wgoctopus_orch.models import Setting, SettingHistory
+from wgoctopus_orch.settings_live import LiveSettings
+
+
+def sdoc(values, **extra):
+    return {"version": 1, "settings": {"values": values, **extra}}
+
+
+@pytest.mark.parametrize("values,fragment", [
+    ({"nope": 1}, "/settings/values/nope: unknown"),
+    ({"database_url": "x"}, "environment-only"),
+    ({"reconcile_interval": "abc"}, "/settings/values/reconcile_interval"),
+    ({"failover_mode": "bogus"}, "/settings/values/failover_mode"),
+    ({"failover_mode": {"a": 1}}, "invalid value type"),
+    ({"telegram_token": "123:literal"}, "not a literal"),
+    ({"telegram_token": {"env": 5}}, "not a literal"),
+])
+def test_settings_values_validation_errors(values, fragment):
+    with pytest.raises(BootstrapError) as error:
+        validate(sdoc(values))
+    assert any(fragment in e for e in error.value.errors)
+    assert "literal" not in " ".join(error.value.errors) or "123:literal" not in " ".join(error.value.errors)
+
+
+def test_settings_values_accepts_valid_and_secret_refs():
+    validate(sdoc({"reconcile_interval": 30, "failover_mode": "auto", "telegram_chat_id": "-100",
+                   "telegram_token": {"env": "X"}, "web_admin_password": {"file": "/run/secrets/p"}}))
+    with pytest.raises(BootstrapError):
+        validate({"version": 1, "settings": {"values": []}})
+
+
+def rows(factory):
+    with factory() as s:
+        return {r.key: r for r in s.scalars(select(Setting))}
+
+
+def test_settings_seed_once(factory, crypto):
+    doc = sdoc({"failover_mode": "auto", "telegram_chat_id": "-100"})
+    first = apply_bootstrap(factory, doc, crypto=crypto)
+    assert first.created["settings"] == ["failover_mode", "telegram_chat_id"]
+    r = rows(factory)
+    assert r["failover_mode"].source == "bootstrap" and r["failover_mode"].value == "auto"
+    with factory() as s:
+        hist = s.scalars(select(SettingHistory)).all()
+        assert {h.key for h in hist} == {"failover_mode", "telegram_chat_id"}
+        events = s.scalars(select(Event).where(Event.kind == "settings.changed")).all()
+        assert len(events) == 2 and all(set(e.data) == {"key", "actor"} for e in events)
+    second = apply_bootstrap(factory, doc, crypto=crypto)
+    assert "settings" not in second.created and second.unchanged["settings"] == ["failover_mode", "telegram_chat_id"]
+    with factory() as s:
+        assert len(s.scalars(select(SettingHistory)).all()) == 2
+        assert len(s.scalars(select(Event).where(Event.kind == "settings.changed")).all()) == 2
+
+
+def test_settings_seed_does_not_overwrite_db_row(factory, crypto):
+    apply_bootstrap(factory, sdoc({"failover_mode": "auto"}), crypto=crypto)
+    live = LiveSettings({})
+    live.attach_db(factory, crypto)
+    live.write("failover_mode", "off", "alice")
+    report = apply_bootstrap(factory, sdoc({"failover_mode": "auto"}), crypto=crypto, live=live)
+    assert report.unchanged["settings"] == ["failover_mode"]
+    assert rows(factory)["failover_mode"].value == "off" and rows(factory)["failover_mode"].source == "db"
+    assert live.get("failover_mode").value == "off"
+
+
+def test_settings_seed_skips_env_locked(factory, crypto, caplog):
+    live = LiveSettings({"WGOCTOPUS_FAILOVER_MODE": "off"})
+    live.attach_db(factory, crypto)
+    with caplog.at_level(logging.WARNING, logger="wgoctopus.bootstrap"):
+        report = apply_bootstrap(factory, sdoc({"failover_mode": "auto", "telegram_chat_id": "-1"}), crypto=crypto, live=live)
+    assert report.created["settings"] == ["telegram_chat_id"]
+    assert any("failover_mode" in w for w in report.warnings) and "failover_mode" in caplog.text
+    assert "failover_mode" not in rows(factory)
+
+
+def test_settings_seed_secret_encrypted_and_live(factory, crypto, monkeypatch):
+    monkeypatch.setenv("BOOT_TG_TOKEN", "123:plain-secret")
+    live = LiveSettings({})
+    live.attach_db(factory, crypto)
+    apply_bootstrap(factory, sdoc({"telegram_token": {"env": "BOOT_TG_TOKEN"}, "reconcile_interval": 45}), crypto=crypto, live=live)
+    row = rows(factory)["telegram_token"]
+    assert row.encrypted and "plain-secret" not in str(row.value)
+    with factory() as s:
+        dump = str([(h.old_value, h.new_value) for h in s.scalars(select(SettingHistory))]) + str([e.data for e in s.scalars(select(Event))])
+    assert "plain-secret" not in dump
+    assert live.telegram_token == "123:plain-secret"
+    assert live.get("telegram_token").source == "bootstrap"
+    assert live.get("reconcile_interval").source == "bootstrap" and live.reconcile_interval == 45
+
+
+def test_settings_seed_secret_without_crypto_and_missing_ref(factory, crypto):
+    report = apply_bootstrap(factory, sdoc({"telegram_token": {"env": "BOOT_MISSING"}}), crypto=None)
+    assert "telegram_token" not in rows(factory) and report.warnings
+    with pytest.raises(BootstrapError):
+        apply_bootstrap(factory, sdoc({"telegram_token": {"env": "BOOT_MISSING"}}), crypto=crypto)
+    assert rows(factory) == {}
+
+
+def test_settings_dry_run_and_prune(factory, crypto):
+    apply_bootstrap(factory, sdoc({"failover_mode": "auto"}), crypto=crypto, dry_run=True)
+    assert rows(factory) == {}
+    apply_bootstrap(factory, sdoc({"failover_mode": "auto"}, prune=True), crypto=crypto)
+    apply_bootstrap(factory, sdoc({}, prune=True), crypto=crypto)
+    assert "failover_mode" in rows(factory)

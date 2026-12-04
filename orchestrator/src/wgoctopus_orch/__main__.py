@@ -85,6 +85,8 @@ def main():
             for category in ("created", "updated", "unchanged", "pruned"):
                 for kind, names in getattr(report, category).items():
                     print(f"{category}.{kind}: {len(names)} ({', '.join(names)})")
+            for warning in report.warnings:
+                print(f"warning: {warning}", file=sys.stderr)
             return 0
         except BootstrapError as exc:
             print(f"validation_error: {', '.join(exc.errors)}")

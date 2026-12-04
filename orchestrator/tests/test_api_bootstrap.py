@@ -103,3 +103,29 @@ def test_cli_dry_run_and_apply(tmp_path, monkeypatch, capsys):
     assert "unchanged.instances: 1" in capsys.readouterr().out
     path.write_text("version: 1\nbad: 1\n")
     assert entry.main() == 1
+
+
+def test_cli_seeds_settings(tmp_path, monkeypatch, capsys):
+    import sys
+
+    from cryptography.fernet import Fernet
+
+    from wgoctopus_orch import __main__ as entry
+
+    path = tmp_path / "s.yaml"
+    path.write_text(yaml.safe_dump({"version": 1, "settings": {"values": {
+        "failover_mode": "auto", "telegram_token": {"env": "CLI_TG_TOKEN"}}}}))
+    monkeypatch.setenv("WGOCTOPUS_MASTER_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("CLI_TG_TOKEN", "9:cli-secret")
+    db = f"sqlite:///{tmp_path / 'cli2.db'}"
+    monkeypatch.setattr(sys, "argv", ["x", "bootstrap", "--file", str(path), "--db", db])
+    assert entry.main() == 0
+    assert "created.settings: 2" in capsys.readouterr().out
+    assert entry.main() == 0
+    assert "unchanged.settings: 2" in capsys.readouterr().out
+    monkeypatch.setenv("WGOCTOPUS_FAILOVER_MODE", "off")
+    path.write_text(yaml.safe_dump({"version": 1, "settings": {"values": {"failover_mode": "auto"}}}))
+    db2 = f"sqlite:///{tmp_path / 'cli3.db'}"
+    monkeypatch.setattr(sys, "argv", ["x", "bootstrap", "--file", str(path), "--db", db2])
+    assert entry.main() == 0
+    assert "set by environment" in capsys.readouterr().err

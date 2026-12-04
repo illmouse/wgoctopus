@@ -56,6 +56,8 @@ Secrets (private keys, tokens, SSH keys) are never rendered in the UI; the peer 
 
 Mounted as a file (`WGOCTOPUS_BOOTSTRAP_FILE`). Applied on start when `WGOCTOPUS_BOOTSTRAP_APPLY=true` (default) and via `POST /v1/bootstrap/apply` (supports `dry_run`). Secrets are referenced, never inlined: `{env: NAME}` or `{file: /path}`.
 
+`settings.values` seeds application settings by registry key (for example `reconcile_interval`, `failover_mode`, `telegram_chat_id`). Each key is inserted only if the database has no value for it, so edits made later in the UI/API are never overwritten and a re-apply changes nothing; keys set by the environment are skipped with a warning. Unknown keys, environment-only keys, invalid values and literal secrets are validation errors; secret keys (`telegram_token`, `web_admin_password`, `oidc_client_secret`, ...) take `{env: NAME}` or `{file: PATH}`. `prune` does not remove seeded settings. See [configuration.md](configuration.md).
+
 ```yaml
 version: 1
 settings:

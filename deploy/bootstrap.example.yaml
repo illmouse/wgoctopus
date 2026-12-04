@@ -1,6 +1,13 @@
 version: 1
 settings:
   prune: false
+  # Seeded once: a key is inserted only if the database has no value for it; later edits
+  # (UI/API) and environment variables win. Secrets must be {env:} / {file:} references.
+  # values:
+  #   reconcile_interval: 30
+  #   failover_mode: auto
+  #   telegram_chat_id: "-1001234567890"
+  #   telegram_token: {env: TELEGRAM_BOT_TOKEN}
 instances:
   - name: awg-main
     listen_port: 13440

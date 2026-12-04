@@ -1,6 +1,7 @@
 """Declarative, transactional bootstrap configuration."""
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,9 +10,12 @@ import asyncssh
 import yaml
 from sqlalchemy import select
 
-from . import service, service_users
-from .models import BootstrapManaged, BotUser, HopLink, Instance, Node, Placement
+from . import service, service_users, settings_store
+from .models import BootstrapManaged, BotUser, HopLink, Instance, Node, Placement, Setting
 from .provision import ProvisionError, validate_options
+from .settings_registry import REGISTRY
+
+log = logging.getLogger("wgoctopus.bootstrap")
 
 
 class BootstrapError(ValueError):
@@ -34,7 +38,7 @@ class Report:
 
 
 SCHEMA = {
-    "settings": {"prune"}, "instances": {"name", "listen_port", "address", "awg_version", "cps_profile", "intensity", "mtu", "egress_interface", "snat_ip", "endpoint_host", "client_dns", "client_keepalive", "client_allowed_ips"},
+    "settings": {"prune", "values"}, "instances": {"name", "listen_port", "address", "awg_version", "cps_profile", "intensity", "mtu", "egress_interface", "snat_ip", "endpoint_host", "client_dns", "client_keepalive", "client_allowed_ips"},
     "nodes": {"name", "kind", "mgmt_mode", "ssh", "agent_port", "agent_token", "pull_public_key", "egress_interface", "snat_ip", "backend_ip", "wan_interface", "hop_ip", "enabled", "protected", "provision"},
     "placements": {"instance", "node", "role", "weight"}, "hop_links": {"hop", "instance"},
     "users": {"username", "role", "config_limit"},
@@ -55,13 +59,59 @@ def _keys(item, allowed, path, errors, required=()):
     errors.extend(f"{path}/{key}" for key in required if key not in item)
 
 
+def _validate_setting_values(values, errors):
+    if not isinstance(values, dict):
+        errors.append("/settings/values"); return
+    for key, value in values.items():
+        p = f"/settings/values/{key}"
+        spec = REGISTRY.get(key) if isinstance(key, str) else None
+        if spec is None: errors.append(f"{p}: unknown setting")
+        elif spec.cls == "A": errors.append(f"{p}: environment-only setting cannot be seeded")
+        elif spec.secret:
+            if not (isinstance(value, dict) and set(value) in ({"env"}, {"file"}) and isinstance(next(iter(value.values())), str)):
+                errors.append(f"{p}: secret must be given as {{env: NAME}} or {{file: PATH}}, not a literal")
+        elif isinstance(value, (dict, type(None))) or (isinstance(value, list) and not all(isinstance(i, (str, int)) and not isinstance(i, bool) for i in value)):
+            errors.append(f"{p}: invalid value type")
+        else:
+            try: settings_store.validate_value(spec, value)
+            except ValueError as exc: errors.append(f"{p}: {exc}")
+
+
+def _seed_settings(session, values, crypto, env, report):
+    """Insert each key only when no row exists; edits made later through the UI/API own the row."""
+    seeded = []
+    if not values:
+        return seeded
+    for key, value in values.items():
+        spec = REGISTRY[key]
+        if session.get(Setting, key) is not None:
+            report.unchanged.setdefault("settings", []).append(key); continue
+        if spec.secret:
+            if crypto is None:
+                report.warnings.append(f"settings/{key}: skipped, no master key available"); log.warning("bootstrap setting %s skipped: no master key available", key); continue
+            value = _secret(value, f"/settings/values/{key}")
+        try:
+            with session.begin_nested():
+                settings_store.set_value(session, spec, value, "bootstrap", source="bootstrap", crypto=crypto, env=env)
+        except settings_store.Locked:
+            report.warnings.append(f"settings/{key}: skipped, set by environment"); log.warning("bootstrap setting %s skipped: set by environment", key); continue
+        except ValueError as exc:
+            raise BootstrapError([f"/settings/values/{key}: {exc}"]) from None
+        report.created.setdefault("settings", []).append(key); seeded.append(key)
+    return seeded
+
+
 def validate(document):
     errors = []
     _keys(document, {"version", *SCHEMA}, "", errors, ("version",))
     if not isinstance(document, dict):
         raise BootstrapError(errors)
     if document.get("version") != 1: errors.append("/version")
-    if "settings" in document: _keys(document["settings"], {"prune"}, "/settings", errors)
+    if "settings" in document:
+        _keys(document["settings"], SCHEMA["settings"], "/settings", errors)
+        if isinstance(document["settings"], dict):
+            if "prune" in document["settings"] and not isinstance(document["settings"]["prune"], bool): errors.append("/settings/prune")
+            if "values" in document["settings"]: _validate_setting_values(document["settings"]["values"], errors)
     collections = {key: document.get(key, []) for key in SCHEMA if key != "settings"}
     for key, rows in collections.items():
         if not isinstance(rows, list): errors.append(f"/{key}"); continue
@@ -143,10 +193,11 @@ def _public_key(value, path):
         raise BootstrapError([path]) from None
 
 
-def apply_bootstrap(session_factory, document, *, crypto, dry_run=False):
+def apply_bootstrap(session_factory, document, *, crypto, dry_run=False, live=None):
     document = validate(document)
     report = Report()
     categories = {k: document.get(k, []) for k in ("instances", "nodes", "placements", "hop_links", "users")}
+    seeded = []
     with session_factory() as session:
         try:
             with session.begin():
@@ -224,6 +275,7 @@ def apply_bootstrap(session_factory, document, *, crypto, dry_run=False):
                     exists=session.scalar(select(HopLink.id).where(HopLink.instance_id==inst.id,HopLink.hop_id==hop.id))
                     if exists: report.unchanged.setdefault("hop_links",[]).append(f"{row['hop']}:{row['instance']}")
                     else: service.create_hop_link(session,hop.id,inst.id,crypto); report.created.setdefault("hop_links",[]).append(f"{row['hop']}:{row['instance']}")
+                seeded = _seed_settings(session, document.get("settings", {}).get("values", {}), crypto, getattr(live, "_env", None), report)
                 if document.get("settings",{}).get("prune"):
                     keep={k:{r.get("name",r.get("username")) for r in categories[k]} for k in ("instances","nodes","users")}
                     for managed in session.scalars(select(BootstrapManaged)).all():
@@ -236,4 +288,6 @@ def apply_bootstrap(session_factory, document, *, crypto, dry_run=False):
             session.rollback()
         except Exception:
             session.rollback(); raise
+    if seeded and not dry_run and live is not None:
+        live.reload()
     return report

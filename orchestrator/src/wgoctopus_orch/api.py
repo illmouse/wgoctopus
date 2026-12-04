@@ -489,7 +489,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             if alert_settings.bootstrap_file and alert_settings.bootstrap_apply:
                 try:
                     doc = bootstrap.load_yaml(Path(alert_settings.bootstrap_file).read_text())
-                    result = bootstrap.apply_bootstrap(sessions, doc, crypto=cipher)
+                    result = bootstrap.apply_bootstrap(sessions, doc, crypto=cipher, live=alert_settings)
                     app.state.bootstrap_last_apply = {"at": time.time(), "ok": True, "summary": {k: sum(map(len, getattr(result, k).values())) for k in ("created", "updated", "unchanged", "pruned")}}
                 except Exception as exc:
                     paths = exc.errors if isinstance(exc, bootstrap.BootstrapError) else ["/"]
@@ -808,7 +808,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             return JSONResponse(status_code=422, content={"error": "validation_error", "detail": exc.errors})
 
     def bootstrap_run(document, dry_run):
-        result = bootstrap.apply_bootstrap(sessions, document, crypto=cipher, dry_run=dry_run)
+        result = bootstrap.apply_bootstrap(sessions, document, crypto=cipher, dry_run=dry_run, live=alert_settings)
         report = {key: getattr(result, key) for key in ("created", "updated", "unchanged", "pruned", "warnings")}
         if not dry_run:
             with sessions() as session:
