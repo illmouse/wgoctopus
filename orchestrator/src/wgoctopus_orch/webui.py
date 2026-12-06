@@ -1526,22 +1526,22 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return ssh_keys_error(request, info, exc)
         return RedirectResponse("/ui/ssh-keys", status_code=303, headers=SECURITY_HEADERS)
 
-    def settings_view(request, info, status_code=200, error=None, notice=None, field_errors=None):
+    def settings_view(request, info, status_code=200, error=None, notice=None, field_errors=None, entered=None):
         groups = {}
         for entry in settings_api.list_items(live):
             groups.setdefault(entry["group"], []).append(entry)
         with sessions() as s:
             ssh_key_choices = [(k["id"], k["name"]) for k in ssh_keys.list_keys(s)]
         return render("settings.html", request, info, status_code=status_code, groups=groups, error=error,
-                      notice=notice, field_errors=field_errors or {}, ssh_key_choices=ssh_key_choices)
+                      notice=notice, field_errors=field_errors or {}, entered=entered or {}, ssh_key_choices=ssh_key_choices)
 
     def setting_error_text(exc):
         return {"locked_by_env": t("settings.locked_by_env"), "would_lock_out": t("settings.would_lock_out"),
                 "not_editable": t("settings.not_editable"), "unknown_key": t("settings.unknown_key")}.get(
                     exc.code, t("settings.invalid"))
 
-    @app.post("/ui/settings-group/{group}", include_in_schema=False)
-    async def settings_group_save(group: str, request: Request):
+    async def save_settings(request, group):
+        """Save changed fields of one group (group=None: every group) all-or-nothing."""
         info, denied = check(request, "admin", page=False)
         if denied:
             return denied
@@ -1550,9 +1550,9 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return Response(status_code=403, headers=SECURITY_HEADERS)
         posted = parse_qs((await request.body()).decode("utf-8", "replace"))
         has_access = lambda: allow_no_auth or api_tokens.has_tokens(env_token(), sessions)
-        errors, status = {}, 200
+        errors, status, todo = {}, 200, []
         for it in settings_api.list_items(live):
-            if it["group"] != group or not it["editable"]:
+            if (group is not None and it["group"] != group) or not it["editable"]:
                 continue
             values = posted.get("v." + it["key"])
             if values is None and it["key"] == "alert_kinds":
@@ -1569,13 +1569,30 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             if not changed:
                 continue
             try:
-                settings_api.write(live, it["key"], value, info.username, has_access)
+                settings_api.check(it["key"], value, has_access)
+                todo.append((it["key"], value))
             except settings_api.SettingError as exc:
                 errors[it["key"]] = setting_error_text(exc)
                 status = max(status, exc.status)
+        if not errors:
+            try:
+                for key, value in todo:  # shortcut: a cross-key rejection at write time can leave earlier keys saved
+                    settings_api.write(live, key, value, info.username, has_access)
+            except settings_api.SettingError as exc:
+                errors[key] = setting_error_text(exc)
+                status = exc.status
         if errors:
-            return settings_view(request, info, status, field_errors=errors)
+            return settings_view(request, info, status, field_errors=errors, entered={
+                k[2:]: v for k, v in posted.items() if k.startswith("v.")})
         return RedirectResponse("/ui/settings?saved=1", status_code=303, headers=SECURITY_HEADERS)
+
+    @app.post("/ui/settings-group/{group}", include_in_schema=False)
+    async def settings_group_save(group: str, request: Request):
+        return await save_settings(request, group)
+
+    @app.post("/ui/settings-all", include_in_schema=False)
+    async def settings_all_save(request: Request):
+        return await save_settings(request, None)
 
     @app.get("/ui/settings", include_in_schema=False)
     def settings_page(request: Request):

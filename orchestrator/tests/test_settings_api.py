@@ -94,7 +94,7 @@ def test_ui_page_renders_and_edit_requires_csrf(web):
     page = client.get("/ui/settings")
     assert page.status_code == 200 and "failover_mode" in page.text and "tg-SECRET-123" not in page.text
     assert "••••• (set)" in page.text and "/ui/settings" in page.text
-    assert 'id="settings-bar"' in page.text and "/ui/settings-group/failover" in page.text
+    assert 'id="settings-bar"' in page.text and 'action="/ui/settings-all"' in page.text
     assert client.post("/ui/settings/failover_mode", data={"value": "off"}).status_code == 403
     r = client.post("/ui/settings/failover_mode", data={"value": "off", "_csrf": csrf})
     assert r.status_code == 303
@@ -156,3 +156,23 @@ def test_group_save_posts_only_changed_fields_and_shows_field_errors(web):
     bad = client.post(f"/ui/settings-group/{group}", content=f"v.failover_mode=bogus&_csrf={csrf}", headers=hdr)
     assert bad.status_code == 422 and "Invalid value" in bad.text
     assert client.post(f"/ui/settings-group/{group}", content="v.failover_mode=off", headers=hdr).status_code == 403
+
+
+def test_settings_all_saves_every_group_or_nothing(web):
+    client, _s, _mp = web
+    assert login(client).status_code == 200
+    csrf = client.get("/auth/me").json()["csrf_token"]
+    hdr = {"content-type": "application/x-www-form-urlencoded"}
+    keys = by_key(client)
+    k1, k2 = "failover_mode", "alert_max_per_minute"
+    assert keys[k1]["group"] != keys[k2]["group"] and keys[k2]["source"] == "default"
+    new1 = "off" if keys[k1]["value"] != "off" else "confirm"
+    new2 = keys[k2]["value"] + 1
+    bad = client.post("/ui/settings-all", content=f"v.{k1}={new1}&v.{k2}=notanumber&_csrf={csrf}", headers=hdr)
+    assert bad.status_code == 422 and 'value="notanumber"' in bad.text and "Invalid value" in bad.text
+    assert by_key(client)[k1]["source"] == "default" and by_key(client)[k2]["source"] == "default"
+    ok = client.post("/ui/settings-all", content=f"v.{k1}={new1}&v.{k2}={new2}&_csrf={csrf}", headers=hdr)
+    assert ok.status_code == 303
+    after = by_key(client)
+    assert after[k1]["value"] == new1 and after[k2]["value"] == new2
+    assert client.post("/ui/settings-all", content=f"v.{k1}=off", headers=hdr).status_code == 403

@@ -88,13 +88,18 @@ def _known(key):
         raise SettingError("unknown_key", 422)
 
 
-def write(live: LiveSettings, key: str, value, actor: str, has_access) -> dict:
-    """Validate and store a value. ``has_access()`` says whether an API token (or no-auth mode) exists."""
+def check(key: str, value, has_access) -> None:
+    """Validate a value without storing it."""
     _known(key)
     if not isinstance(value, SCALARS) or (isinstance(value, list) and not all(isinstance(v, (str, int)) for v in value)):
         raise SettingError("invalid", 422, "value must be a string, number, boolean or list")
     if REGISTRY[key].cls != "A":
         _lockout(key, _run(lambda: settings_store.validate_value(key, value)), has_access)
+
+
+def write(live: LiveSettings, key: str, value, actor: str, has_access) -> dict:
+    """Validate and store a value. ``has_access()`` says whether an API token (or no-auth mode) exists."""
+    check(key, value, has_access)
     _run(lambda: live.write(key, value, str(actor)))
     return get_item(live, key)
 
