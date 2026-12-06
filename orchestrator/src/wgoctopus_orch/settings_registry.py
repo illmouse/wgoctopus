@@ -303,7 +303,8 @@ SPECS: tuple[Spec, ...] = (
     _s("client_endpoint_host", "str", None, parse=_str_or_none, cls="B", group="clients",
        description="Default endpoint host for rendered client configs."),
     # Class A keys that are not (yet) Settings fields: env-only, needed before the database is open.
-    _s("database_url", "str", "sqlite:///./wgoctopus.db", parse=_str, cls="A", group="bootstrap", in_settings=False),
+    _s("database_url", "str", "sqlite:///./wgoctopus.db", parse=_str, cls="A", group="bootstrap", in_settings=False,
+       secret=True),  # the URL may embed a password
     _s("data_dir", "path", None, parse=_str, cls="A", group="bootstrap", in_settings=False),
     _s("master_key", "str", None, parse=_str, cls="A", group="bootstrap", secret=True, in_settings=False,
        file_env="WGOCTOPUS_MASTER_KEY_FILE"),

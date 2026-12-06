@@ -25,6 +25,7 @@ from . import (
     awgparams,
     service,
     service_users,
+    settings_api,
     ssh_keys,
     webauth,
 )
@@ -86,6 +87,7 @@ def nav_items(role):
         items.append(("/ui/agent-images", t("agent_images.title")))
         items.append(("/ui/api-tokens", t("py.nav_api_tokens")))
         items.append(("/ui/ssh-keys", t("py.nav_ssh_keys")))
+        items.append(("/ui/settings", t("py.nav_settings")))
     return items
 
 
@@ -1523,6 +1525,41 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         except ssh_keys.SshKeyError as exc:
             return ssh_keys_error(request, info, exc)
         return RedirectResponse("/ui/ssh-keys", status_code=303, headers=SECURITY_HEADERS)
+
+    def settings_view(request, info, status_code=200, error=None, notice=None):
+        groups = {}
+        for entry in settings_api.list_items(live):
+            groups.setdefault(entry["group"], []).append(entry)
+        return render("settings.html", request, info, status_code=status_code, groups=groups, error=error,
+                      notice=notice)
+
+    @app.get("/ui/settings", include_in_schema=False)
+    def settings_page(request: Request):
+        info, denied = check(request, "admin")
+        if denied:
+            return denied
+        return settings_view(request, info, notice=request.query_params.get("saved") and t("settings.saved"))
+
+    @app.post("/ui/settings/{key}", include_in_schema=False)
+    async def settings_save(key: str, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        has_access = lambda: allow_no_auth or api_tokens.has_tokens(env_token(), sessions)
+        try:
+            if form.get("action") == "revert":
+                settings_api.revert(live, key, info.username)
+            else:
+                settings_api.write(live, key, str(form.get("value", "")), info.username, has_access)
+        except settings_api.SettingError as exc:
+            msg = {"locked_by_env": t("settings.locked_by_env"), "would_lock_out": t("settings.would_lock_out"),
+                   "not_editable": t("settings.not_editable"), "unknown_key": t("settings.unknown_key")}.get(
+                       exc.code, t("settings.invalid"))
+            return settings_view(request, info, exc.status, error=f"{key}: {msg}")
+        return RedirectResponse("/ui/settings?saved=1", status_code=303, headers=SECURITY_HEADERS)
 
     @app.get("/ui/agent-images", include_in_schema=False)
     def agent_images_page(request: Request):

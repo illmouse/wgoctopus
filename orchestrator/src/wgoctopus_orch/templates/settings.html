@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% from "_components.html" import page_header, badge %}
+{% block title %}{{ t("settings.title") }} - wgoctopus{% endblock %}
+{% block body %}
+{% call page_header(t("settings.title"), t("settings.description")) %}{% endcall %}
+{% if error %}<div class="alert alert-danger" role="alert">{{ error }}</div>{% endif %}
+{% if notice %}<div class="alert alert-success" role="status">{{ notice }}</div>{% endif %}
+{% for group, items in groups.items() %}
+<section class="card"><div class="card-header"><h2 class="card-title">{{ group }}</h2></div>
+<div class="table-responsive"><table class="table card-table table-vcenter"><thead><tr>
+<th>{{ t("settings.key") }}</th><th>{{ t("settings.source") }}</th><th>{{ t("settings.value") }}</th></tr></thead><tbody>
+{% for it in items %}<tr>
+<td data-label="{{ t('settings.key') }}"><code>{{ it.key }}</code>{% if it.description %}<div class="text-secondary small">{{ it.description }}</div>{% endif %}</td>
+<td data-label="{{ t('settings.source') }}">{{ badge(t("settings.source." ~ it.source), "info" if it.source in ("env", "file-env") else "muted") }}
+{% if it.locked %}<span title="{{ t('settings.locked') }}" aria-label="{{ t('settings.locked') }}">&#128274;</span>{% endif %}
+{% if it.restart_required %}{{ badge(t("settings.restart"), "warn") }}{% endif %}
+{% if it.db_value_shadowed %}<span class="text-secondary" title="{{ t('settings.shadowed') }}">&#9888;</span>{% endif %}</td>
+<td data-label="{{ t('settings.value') }}">
+{% if not it.editable %}
+{% if it.secret %}{{ t("settings.secret_set") if it.set else t("settings.secret_unset") }}{% else %}<code>{{ it.value if it.value is not none else "—" }}</code>{% endif %}
+{% else %}
+<form method="post" action="/ui/settings/{{ it.key }}" class="d-flex gap-2 flex-wrap" autocomplete="off">
+<input type="hidden" name="_csrf" value="{{ info.csrf }}">
+{% if it.secret %}<input class="form-control" type="password" name="value" autocomplete="new-password" placeholder="{{ t('settings.secret_set') if it.set else t('settings.secret_unset') }}" aria-label="{{ t('settings.replace') }}">
+{% elif it.type == "bool" %}<select class="form-select" name="value" aria-label="{{ it.key }}"><option value="true"{% if it.value %} selected{% endif %}>true</option><option value="false"{% if not it.value %} selected{% endif %}>false</option></select>
+{% else %}<input class="form-control" name="value" value="{% if it.value is iterable and it.value is not string %}{{ it.value|join(',') }}{% elif it.value is not none %}{{ it.value }}{% endif %}" aria-label="{{ it.key }}">{% endif %}
+<button class="btn btn-primary btn-sm" type="submit">{{ t("settings.save") }}</button>
+{% if it.source in ("db", "bootstrap") %}<button class="btn btn-outline-secondary btn-sm" type="submit" name="action" value="revert" formnovalidate>{{ t("settings.revert") }}</button>{% endif %}
+</form>
+{% endif %}
+</td></tr>{% endfor %}
+</tbody></table></div></section>
+{% endfor %}
+{% endblock %}

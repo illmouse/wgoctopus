@@ -61,6 +61,10 @@ With no admin and no configured admin password (and the web UI on) the app shows
 
 Admin page `/ui/ssh-keys`: table (name, public key, fingerprint, source, created, default, delete with confirmation), a generate form (ed25519, name only), an import form (name, private key, optional passphrase; validated, encrypted, never shown again, never echoed back on errors) and "make default"/"clear default" buttons. The button "Import from key file" appears only when `WGOCTOPUS_SSH_KEY_FILE` is set and the file exists, and copies the file into the database only when clicked. While `WGOCTOPUS_SSH_KEY_FILE` is set it takes precedence and the default cannot be changed (the page says so). Deleting the default key or a key referenced by a node is refused. REST and resolution order: [configuration.md](configuration.md#ssh-keys-in-the-database-8a4-part-2-implemented).
 
+### Settings
+
+Admin page `/ui/settings` (nav "Settings"): settings grouped by area with a source badge (`env`, `env file`, `ui`, `bootstrap`, `default`), a lock icon with the tooltip "set via environment" for env-managed and env-only keys (shown read-only), a "restart required" marker, a warning mark when a stored database value is hidden by the environment, and an inline form per key (CSRF-protected; booleans as a select, secrets as a password field with the placeholder "••••• (set)" that replaces the value and never shows it). "Revert to default" removes the stored value. Refused changes show a flash message. REST and rules: [configuration.md](configuration.md#settings-api-and-ui-8a5-implemented).
+
 ### API tokens
 
 Admin page `/ui/api-tokens`: table (name, prefix, created, last used, expiry, status, source; the env token appears as a locked entry), create form (name, optional expiry in days) and a revoke button with confirmation. The creation response renders the page once with the plaintext token (`Cache-Control: no-store`, no redirect, never in a URL, flash or log); reloading never shows it again. REST: `GET /v1/api-tokens`, `POST /v1/api-tokens` `{name, expires_in_days?}` (201, plaintext in `token` once), `DELETE /v1/api-tokens/{id}` (revoke, idempotent; 409 `last_token` for the last active token without an env token). Details: [configuration.md](configuration.md#api-token-without-env).
@@ -75,6 +79,10 @@ Mounted as a file (`WGOCTOPUS_BOOTSTRAP_FILE`). Applied on start when `WGOCTOPUS
 version: 1
 settings:
   prune: false              # delete objects missing from the file (default false)
+  values:                   # seed-once application settings (registry keys; never overwrite UI edits)
+    reconcile_interval: 60
+    failover_mode: confirm
+    telegram_token: {env: TELEGRAM_BOT_TOKEN}   # secrets only by reference: {env: NAME} or {file: PATH}
 instances:
   - name: awg-main
     listen_port: 13440

@@ -39,6 +39,7 @@ from . import (
     api_tokens,
     bootstrap,
     service,
+    settings_api,
     settings_store,
     ssh_keys,
     webauth,
@@ -889,6 +890,35 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             ssh_keys.delete_key(s, key_id, actor, alert_settings.ssh_default_key_id)
         except ssh_keys.SshKeyError as exc: ssh_key_error(exc)
         return Response(status_code=204)
+
+    def settings_error(exc):
+        detail = {"error": exc.code, **({"message": exc.message} if exc.message else {})}
+        raise HTTPException(exc.status, detail=detail) from None
+
+    def has_api_access():
+        return allow_no_auth or api_tokens.has_tokens(token, sessions)
+
+    @web_router.get("/v1/settings", dependencies=[Depends(token_admin)])
+    def settings_list():
+        return settings_api.list_items(alert_settings)
+
+    @web_router.get("/v1/settings/{key}", dependencies=[Depends(token_admin)])
+    def settings_get(key: str):
+        try:
+            return settings_api.get_item(alert_settings, key)
+        except settings_api.SettingError as exc: settings_error(exc)
+
+    @web_router.put("/v1/settings/{key}")
+    def settings_put(key: str, body: dict, actor=Depends(token_admin)):
+        try:
+            return settings_api.write(alert_settings, key, body.get("value"), actor, has_api_access)
+        except settings_api.SettingError as exc: settings_error(exc)
+
+    @web_router.delete("/v1/settings/{key}")
+    def settings_delete(key: str, actor=Depends(token_admin)):
+        try:
+            return settings_api.revert(alert_settings, key, actor)
+        except settings_api.SettingError as exc: settings_error(exc)
 
     @web_router.get("/v1/web-accounts", dependencies=[Depends(account_admin)])
     def web_accounts(s: Session = Depends(db)):

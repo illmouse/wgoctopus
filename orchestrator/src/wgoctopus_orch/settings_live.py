@@ -63,6 +63,10 @@ class LiveSettings:
     def source(self, key: str) -> str:
         return self._state.resolved[key].source
 
+    def stored_keys(self) -> frozenset[str]:
+        """Keys that have a database row (used to flag values shadowed by the environment)."""
+        return frozenset(self._state.rows)
+
     def describe(self) -> list[Described]:
         state = self._state
         return describe(self._env, state.rows)
