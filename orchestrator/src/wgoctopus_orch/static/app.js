@@ -266,12 +266,14 @@ if (generator) {
 const closeMenus = (except) => document.querySelectorAll("details.row-menu[open]").forEach((menu) => { if (menu !== except) menu.open = false; });
 document.addEventListener("toggle", (event) => {
   const menu = event.target;
-  if (!menu.matches?.("details.row-menu") || !menu.open) return;
+  if (!menu.matches?.("details.row-menu")) return;
+  if (!menu.open) { delete menu.dataset.placed; return; }
   closeMenus(menu);
   const rect = menu.querySelector("summary").getBoundingClientRect();
   const panel = menu.querySelector(".row-menu-panel");
   panel.style.top = `${Math.min(rect.bottom + 4, innerHeight - panel.offsetHeight - 8)}px`;
   panel.style.left = `${Math.max(8, Math.min(rect.right - panel.offsetWidth, innerWidth - panel.offsetWidth - 8))}px`;
+  menu.dataset.placed = "1"; // toggle fires after first paint; panel stays hidden until positioned
 }, true);
 document.addEventListener("click", (event) => {
   const inside = event.target.closest("details.row-menu");
