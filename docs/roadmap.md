@@ -58,6 +58,28 @@ All stages are done and shipped in migrations 0016-0021:
 - F. UI fixes (state pairs, generator hints, spacing).
 - G. Agent image delivery to nodes and "Update agent" action.
 
+## Decisions of 2026-12-06
+
+- The test stand is disposable: data may be recreated, and no DB backup is needed before rollouts for now.
+- New priority order: first verify and polish the core functionality (track below). Backup/restore (P0 item 4) moves to the last item of that work; it is still required before production.
+
+## Core verification track
+
+- [ ] (a) First-run setup.
+- [ ] (b) Successful rollout.
+- [ ] (c) Images, host and hop provisioning.
+- [ ] (d) Failover verification.
+- [ ] (e) Peer management via UI and bot.
+- [ ] (f) Bot notifications on problems and failover confirmation.
+- Backup/restore (P0 item 4) follows as the last item.
+
+Browser checks still pending: `/setup`, `/ui/devices`, `/ui/ssh-keys`, `/ui/settings`, `/ui/api-tokens`.
+
+After the track:
+
+- **Alternative control and notification channel.** Telegram depends on the host being reachable and may be blocked in the user's country; a channel not blocked there is needed, self-hosted on the user's own capacity. Evaluate self-hosted alternatives (ntfy, Matrix/Element, Gotify, XMPP, Mattermost, Zulip, Signal-less options). Requirements: lightweight, Android client, push notifications; ideally a bot able to provide the same functionality as the Telegram bot (user/admin flows, failover confirm buttons). Output: a comparison and a decision, then an abstraction of the notifier/bot transport.
+- **Multi-IP nodes.** Check current support first, then design. A node may have several IP addresses: when adding a node (or later) the operator specifies additional IPs and the egress IP. Provisioning must check that all addresses are present on the node and add the missing ones (some may be dynamic/DHCP and must be left alone, others must be added as static, persistently), and configure SNAT rules so traffic exits via the chosen IP (per instance/hop as appropriate).
+
 ## Open items per stage
 
 ### 5.4 Import cutover
@@ -76,7 +98,7 @@ All stages are done and shipped in migrations 0016-0021:
 1. **P0 — Persistent SSH sessions to nodes (done).** One long-lived SSH connection per push-mode node (`ssh_pool.py`) reused by health, reconcile, scrape and stats refresh instead of about 8 fresh logins per node per minute (which flooded sshd/fail2ban). Per-node connect lock, shared reconnect backoff (`SshBackoffError`, 5 s to 300 s with jitter), tightened keepalives, hung-connection detection and a liveness watchdog, per-node `wgoctopus_ssh_*` metrics and an in-memory `ssh_connection` field on the node API. Env: `WGOCTOPUS_SSH_KEEPALIVE_INTERVAL`, `WGOCTOPUS_SSH_KEEPALIVE_COUNT`, `WGOCTOPUS_SSH_WATCHDOG_INTERVAL`. Pull mode and provisioning are unchanged.
 2. **P0 — Keep suites green (baseline 2026-12-02).** Agent (`go test -race`) all pass; orchestrator 531 tests, 91% coverage (floor 85%), `ruff` clean; bot 98 tests, 93% coverage. One orchestrator test was red because it read private `Fernet` fields (broken by the Rust-backed `cryptography`); fixed by passing the key through a `master_key` fixture. Remaining: `make bot-lint`, `orch-test` takes about 6 minutes (consider `pytest-xdist` or splitting), and `webui.py` has the lowest coverage (76%).
 3. Removed: out of scope (deployment manifests are not shipped).
-4. **P0 — Backup and restore (8).** App-level tooling and docs: SQLite online backup command/CLI, master key handling, restore procedure doc, and a tested restore drill.
+4. **P0 — Backup and restore (8), moved to last after the core verification track (2026-12-06).** Still required before production. App-level tooling and docs: SQLite online backup command/CLI, master key handling, restore procedure doc, and a tested restore drill.
 5. **P1 — Import cutover (5.4).** Rehearse on a copy of the real data, then perform cutover with a rollback plan.
 6. **P1 — Provisioning: fail2ban ignoreip.** Done: `WGOCTOPUS_FAIL2BAN_IGNOREIP` (IPs/CIDRs) is written to the node's sshd jail as `ignoreip = 127.0.0.1/8 ::1 <extras>` on each provisioning run, with a fail2ban reload. Restricting node SSH access remains in 6a.
 6a. **P1 — Provisioning: restrict node SSH access.** Reduce the damage of a leaked orchestrator SSH key: restricted `authorized_keys` (`restrict`, `permitopen` only to the agent port, no shell), a separate key per node; evaluate short-lived SSH certificates from an own CA later. Pairs with the `ignoreip` item; see the analysis in configuration.md.

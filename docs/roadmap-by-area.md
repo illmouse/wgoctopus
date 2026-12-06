@@ -338,14 +338,33 @@ Legend: ✅ Done | ⏳ In Progress | 🔲 Not Started | ⚠️ Needs Work
 
 ---
 
+## Core Verification Track (decisions of 2026-12-06)
+
+The test stand is disposable (no DB backup needed before rollouts for now). Verify core functionality first; backup/restore is last but still required before production.
+
+- [ ] (a) First-run setup
+- [ ] (b) Successful rollout
+- [ ] (c) Images, host and hop provisioning
+- [ ] (d) Failover verification
+- [ ] (e) Peer management via UI and bot
+- [ ] (f) Bot notifications on problems and failover confirmation
+- [ ] Backup/restore (last)
+
+Browser checks pending: `/setup`, `/ui/devices`, `/ui/ssh-keys`, `/ui/settings`, `/ui/api-tokens`.
+
+After the track: alternative control and notification channel (self-hosted, not blocked where Telegram may be; compare, decide, then abstract the notifier/bot transport), and multi-IP nodes (check current support first, then design). Details in roadmap.md.
+
+---
+
 ## Pre-Release Checklist
 
 ### Must-Have (Blockers)
 
-1. 🔲 **Backup/restore tooling & docs** (P0 item 4)
-2. 🔲 **Settings API/UI** (8a.5)
+1. 🔲 **Core verification track** (see above)
+2. ✅ **Settings API/UI** (8a.5) — done; browser check pending
 3. 🔲 **Import cutover to real DB** (P1 item 5)
 4. 🔲 **Rollout runbook** (P1 item 8)
+5. 🔲 **Backup/restore tooling & docs** (P0 item 4) — moved last, still required before production
 
 ### Should-Have (High Priority)
 
@@ -387,13 +406,14 @@ Legend: ✅ Done | ⏳ In Progress | 🔲 Not Started | ⚠️ Needs Work
 
 ## Recommended Pre-Release Sequence
 
-1. **8a.5 Settings API/UI** (1-2 days) — completes configuration management
-2. **Backup/restore tooling** (2-3 days) — P0 blocker
-3. **Import cutover** (1 day) — migrate production data
-4. **Rollout runbook** (1 day) — document upgrade procedure
+1. **Core verification track** — first-run setup, rollout, provisioning, failover, peer management, bot notifications
+2. **Import cutover** (1 day) — migrate production data
+3. **Rollout runbook** (1 day) — document upgrade procedure
+4. **Backup/restore tooling** (2-3 days) — P0 blocker, moved last of the core work (2026-12-06)
 5. **Restricted SSH keys** (1-2 days) — security hardening
 6. **Alert rules + dashboard** (1-2 days) — operational visibility
 7. **Russian i18n** (1 day) — user-facing polish
 8. **User self-service verification** (half day) — test existing code
+9. **Alternative control/notification channel; multi-IP nodes** — after the verification track
 
 **Estimated time to pre-release: 10-14 days** (assuming focused work, no blockers).
