@@ -6,8 +6,10 @@ import logging
 import re
 import time
 
+from sqlalchemy import select
+
 from .failover import FailoverError
-from .models import AlertState
+from .models import AlertState, User
 
 log = logging.getLogger(__name__)
 _CALLBACK = re.compile(r"^fo:(c|r):(\d+)$")
@@ -16,10 +18,10 @@ _ANSWERS = {"not_pending": "Already decided", "expired": "Proposal expired", "st
 
 class TelegramBot:
     def __init__(self, token, chat_id, api_base, client, engine, session_factory,
-                 allowed_user_ids, poll_timeout=25, clock=time.monotonic):
+                 poll_timeout=25, clock=time.monotonic):
         self._token, self.chat_id = token, str(chat_id)
         self.api_base, self.client, self.engine = api_base.rstrip("/"), client, engine
-        self.session_factory, self.allowed_user_ids = session_factory, set(allowed_user_ids)
+        self.session_factory = session_factory
         self.poll_timeout, self.clock = poll_timeout, clock
         with session_factory() as session:
             state = session.get(AlertState, "telegram_update_offset")
@@ -48,6 +50,14 @@ class TelegramBot:
                         state.value = str(self.offset)
                     session.commit()
 
+    def _allowed(self, tg_id):
+        # Access comes from users: an enabled user with this linked Telegram id and an admin/operator role.
+        if not isinstance(tg_id, int):
+            return False
+        with self.session_factory() as session:
+            user = session.scalar(select(User).where(User.tg_id == tg_id))
+            return bool(user and user.status == "enabled" and user.role in ("admin", "operator"))
+
     async def handle_callback(self, update):
         query = update.get("callback_query") or {}
         callback_id = query.get("id")
@@ -59,7 +69,7 @@ class TelegramBot:
             self.results["invalid"] += 1
             await self._answer(callback_id, "Invalid action")
             return
-        if user.get("id") not in self.allowed_user_ids or str((message.get("chat") or {}).get("id")) != self.chat_id:
+        if not self._allowed(user.get("id")) or str((message.get("chat") or {}).get("id")) != self.chat_id:
             self.results["denied"] += 1
             await self._answer(callback_id, "Not allowed")
             return

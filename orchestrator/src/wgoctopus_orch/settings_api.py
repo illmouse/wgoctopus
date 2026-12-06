@@ -6,7 +6,7 @@ read-only. Writes go through ``LiveSettings`` (history, value-free ``settings.ch
 
 from . import settings_store
 from .settings_live import LiveSettings
-from .settings_registry import REGISTRY, Described
+from .settings_registry import CHOICES, LIMITS, REGISTRY, Described
 
 SCALARS = (str, int, float, bool, list)
 
@@ -21,6 +21,21 @@ def _plain(value):
     return list(value) if isinstance(value, tuple) else value
 
 
+def _choices(key):
+    if key == "alert_kinds":
+        from .alerts import RULES
+        return sorted(RULES)
+    return list(CHOICES[key]) if key in CHOICES else None
+
+
+def _unit(key):
+    if key.endswith("_days"):
+        return "days"
+    if key.endswith(("_seconds", "_interval", "_timeout", "_backoff", "_recheck", "_ttl", "_idle")):
+        return "seconds"
+    return None
+
+
 def item(d: Described, live: LiveSettings, stored: frozenset) -> dict:
     resolved = live.get(d.key)
     source = "file-env" if d.source == "env" and resolved.raw_from_file else d.source
@@ -28,6 +43,10 @@ def item(d: Described, live: LiveSettings, stored: frozenset) -> dict:
            "restart_required": d.restart_required, "secret": d.secret, "description": d.description,
            "editable": d.cls != "A" and not d.locked,
            "db_value_shadowed": d.cls != "A" and d.source == "env" and d.key in stored}
+    low, high = LIMITS.get(d.key, (None, None))
+    default = d.spec.default if d.spec and not d.secret else None
+    out.update(choices=_choices(d.key), min=low, max=high, unit=_unit(d.key),
+               default=_plain(default) if default not in (None, ()) else None)
     if d.secret:
         out["set"] = d.is_set
     else:

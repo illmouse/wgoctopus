@@ -586,7 +586,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 from .telegram_bot import TelegramBot
                 app.state.telegram_bot = TelegramBot(alert_settings.telegram_token, alert_settings.telegram_chat_id,
                     alert_settings.telegram_api_base, httpx.AsyncClient(timeout=alert_settings.telegram_poll_timeout + 5),
-                    app.state.failover, sessions, alert_settings.telegram_allowed_user_ids, alert_settings.telegram_poll_timeout)
+                    app.state.failover, sessions, alert_settings.telegram_poll_timeout)
             else:
                 app.state.telegram_bot = None
             bot_task = asyncio.create_task(app.state.telegram_bot.run()) if app.state.telegram_bot else None
@@ -1812,7 +1812,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if not p or p.owner == service.PROBE_OWNER: raise HTTPException(404,"unknown peer")
         if not p.private_key_enc: raise HTTPException(422,"peer has no client private key; client config cannot be rendered")
         instance=s.get(Instance,p.instance_id)
-        endpoint_host=instance.endpoint_host or endpoint_host or alert_settings.client_endpoint_host
+        endpoint_host=instance.endpoint_host or endpoint_host
         if not endpoint_host: raise HTTPException(422,"endpoint_host is required")
         text=service.render_client_config(s,ident,endpoint_host,crypto=cipher)
         s.add(Event(kind="peer.config_issued",subject=str(ident),data={"by":actor} if actor else {}))

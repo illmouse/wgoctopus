@@ -1553,7 +1553,10 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             if form.get("action") == "revert":
                 settings_api.revert(live, key, info.username)
             else:
-                settings_api.write(live, key, str(form.get("value", "")), info.username, has_access)
+                # alert_kinds posts one checkbox per kind; every other key posts a single value
+                values = parse_qs((await request.body()).decode("utf-8", "replace")).get("value", [""])
+                value = ",".join(values) if key == "alert_kinds" else str(form.get("value", ""))
+                settings_api.write(live, key, value, info.username, has_access)
         except settings_api.SettingError as exc:
             msg = {"locked_by_env": t("settings.locked_by_env"), "would_lock_out": t("settings.would_lock_out"),
                    "not_editable": t("settings.not_editable"), "unknown_key": t("settings.unknown_key")}.get(
@@ -1570,7 +1573,8 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             images = [agent_images.image_json(item) for item in s.scalars(
                 select(AgentImage).order_by(AgentImage.created_at.desc())
             )]
-        return render("agent_images.html", request, info, images=images)
+        return render("agent_images.html", request, info, images=images,
+                      default_image=provision().settings.agent_image)
 
     @app.post("/ui/agent-images", include_in_schema=False)
     async def agent_image_upload(request: Request):

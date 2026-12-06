@@ -63,7 +63,6 @@ Install with `pip install .` and run `WGOCTOPUS_MASTER_KEY=<fernet-key> WGOCTOPU
 | `WGOCTOPUS_API_DOCS` | false | Enable OpenAPI and Swagger docs |
 | `WGOCTOPUS_RECONCILER_ENABLED` | true | Run reconciler within API process |
 | `WGOCTOPUS_AUTO_MIGRATE` | true | Migrate on application startup |
-| `WGOCTOPUS_CLIENT_ENDPOINT_HOST` | unset | Default client config endpoint |
 | `WGOCTOPUS_BOOTSTRAP_FILE` | unset | Optional declarative YAML bootstrap file |
 | `WGOCTOPUS_BOOTSTRAP_APPLY` | true | Apply configured bootstrap file at startup |
 | `WGOCTOPUS_AGENT_IMAGE` | ghcr.io/illmouse/wgoctopus-agent:latest | Agent image used by host provisioning (overridable per job with `image`) |
@@ -80,9 +79,8 @@ Offline AmneziaWG and wg-easy imports are available with `python -m wgoctopus_or
 
 | Variable | Default | Description |
 |---|---:|---|
-| `WGOCTOPUS_TELEGRAM_BUTTONS` | `auto` | `auto`, `true`, or `false`; auto requires alerts and a non-empty user allowlist. |
+| `WGOCTOPUS_TELEGRAM_BUTTONS` | `auto` | `auto`, `true`, or `false`; auto follows alerts. Only enabled users with a linked Telegram id and the admin/operator role can press the buttons. |
 | `WGOCTOPUS_TELEGRAM_FAILOVER_BUTTONS` | `auto` | `auto`, `true`, or `false`; attach Confirm/Reject to proposed failover alerts; auto follows alerts. |
-| `WGOCTOPUS_TELEGRAM_ALLOWED_USER_IDS` | empty | Comma-separated Telegram numeric user IDs. Empty disables callbacks; required when buttons are true. |
 | `WGOCTOPUS_TELEGRAM_POLL_TIMEOUT` | `25` | Long-poll timeout in seconds. |
 
 When deploying the separate `bot/` module, keep orchestrator polling off (`WGOCTOPUS_TELEGRAM_BUTTONS=false`) and set `WGOCTOPUS_TELEGRAM_FAILOVER_BUTTONS=true`; only the bot module should poll `getUpdates`.

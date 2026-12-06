@@ -112,3 +112,29 @@ def test_settings_are_admin_only(web):
     assert client.get("/v1/settings", headers={"X-CSRF-Token": token}).status_code == 403
     assert client.get("/ui/settings").status_code == 403
     assert client.post("/ui/settings/failover_mode", data={"value": "off", "_csrf": token}).status_code in (401, 403)
+
+
+def test_every_setting_has_help_and_allowed_values_and_removed_keys_are_gone(web):
+    from wgoctopus_orch.i18n.en import STRINGS
+    from wgoctopus_orch.settings_registry import SPECS
+    assert [s.key for s in SPECS if f"settings.help.{s.key}" not in STRINGS] == []
+    client, _s, _mp = web
+    assert login(client).status_code == 200
+    keys = by_key(client)
+    assert "telegram_allowed_user_ids" not in keys and "client_endpoint_host" not in keys
+    assert keys["alert_kinds"]["choices"] and keys["transport"]["choices"] == ["ssh", "direct"]
+    page = client.get("/ui/settings").text
+    assert 'class="info-tip"' in page and "Allowed:" in page and 'type="checkbox" name="value" value="node.drift"' in page
+
+
+def test_alert_kinds_checkboxes_event_description_and_agent_image_default(web):
+    client, _s, _mp = web
+    assert login(client).status_code == 200
+    csrf = client.get("/auth/me").json()["csrf_token"]
+    r = client.post("/ui/settings/alert_kinds", content=f"value=node.drift&value=probe.down&_csrf={csrf}",
+                    headers={"content-type": "application/x-www-form-urlencoded"})
+    assert r.status_code == 303 and by_key(client)["alert_kinds"]["value"] == ["node.drift", "probe.down"]
+    client.put("/v1/settings/failover_eval_interval", json={"value": 20}, headers=BEARER)
+    page = client.get("/ui/").text
+    assert "Setting failover_eval_interval was changed" in page and "Unrecognized event (settings.changed)" not in page
+    assert "wgoctopus-agent" in client.get("/ui/agent-images").text

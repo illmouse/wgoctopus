@@ -69,7 +69,6 @@ class Settings:
     failover_eval_interval: float = 15
     telegram_buttons: bool = False
     telegram_failover_buttons: bool = False
-    telegram_allowed_user_ids: tuple[int, ...] = ()
     telegram_poll_timeout: int = 25
     pull_listen: str = ""
     pull_host_key_file: str | None = None
@@ -99,7 +98,6 @@ class Settings:
     ssh_keepalive_count: int = 2
     ssh_watchdog_interval: float = 30
     fail2ban_ignoreip: tuple[str, ...] = ()
-    client_endpoint_host: str | None = None
     ssh_default_key_id: int | None = None  # last: the golden test builds Settings positionally
 
     @property
@@ -108,7 +106,7 @@ class Settings:
 
     @property
     def telegram_buttons_enabled(self):
-        return self.telegram_buttons and self.alerts_enabled and bool(self.telegram_allowed_user_ids)
+        return self.telegram_buttons and self.alerts_enabled
 
     @classmethod
     def from_env(cls):

@@ -150,13 +150,6 @@ def _alert_kinds(raw):
     return kinds
 
 
-def _allowed_ids(raw):
-    try:
-        return tuple(int(value.strip()) for value in raw.split(",") if value.strip())
-    except ValueError as exc:
-        raise ValueError("WGOCTOPUS_TELEGRAM_ALLOWED_USER_IDS must be comma-separated integers") from exc
-
-
 def _pull_listen(raw):
     if raw and not re.fullmatch(r"(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}", raw):
         raise ValueError("WGOCTOPUS_PULL_LISTEN must be host:port")
@@ -186,12 +179,6 @@ def _derive_alerts(mode, ctx):
     if mode == "true" and not (ctx["telegram_token"] and ctx["telegram_chat_id"]):
         raise ValueError("WGOCTOPUS_ALERTS_ENABLED=true requires Telegram token and chat ID")
     return mode == "true" or (mode == "auto" and bool(ctx["telegram_token"] and ctx["telegram_chat_id"]))
-
-
-def _derive_buttons(mode, ctx):
-    if mode == "true" and not ctx["telegram_allowed_user_ids"]:
-        raise ValueError("WGOCTOPUS_TELEGRAM_BUTTONS=true requires allowed user IDs")
-    return mode == "true" or (mode == "auto" and ctx["alerts_enabled"] and bool(ctx["telegram_allowed_user_ids"]))
 
 
 def _derive_failover_buttons(mode, ctx):
@@ -260,11 +247,10 @@ SPECS: tuple[Spec, ...] = (
     _s("failover_eval_interval", "float", 15, parse=_float, cls="B", group="failover"),
     _s("telegram_buttons", "enum", "auto", parse=_enum("WGOCTOPUS_TELEGRAM_BUTTONS", _AUTO,
        "WGOCTOPUS_TELEGRAM_BUTTONS must be auto, true, or false", lower=True),
-       cls="B", group="telegram", derive=_derive_buttons),
+       cls="B", group="telegram", derive=_derive_failover_buttons),
     _s("telegram_failover_buttons", "enum", "auto", parse=_enum("WGOCTOPUS_TELEGRAM_FAILOVER_BUTTONS", _AUTO,
        "WGOCTOPUS_TELEGRAM_FAILOVER_BUTTONS must be auto, true, or false", lower=True),
        cls="B", group="telegram", derive=_derive_failover_buttons),
-    _s("telegram_allowed_user_ids", "list", (), parse=_allowed_ids, cls="B", group="telegram"),
     _s("telegram_poll_timeout", "int", 25, parse=_int, cls="B", group="telegram"),
     _s("pull_listen", "str", "", parse=_pull_listen, group="pull", restart_required=True),
     _s("pull_host_key_file", "path", group="pull", restart_required=True, parse=_str),
@@ -300,8 +286,6 @@ SPECS: tuple[Spec, ...] = (
     _s("ssh_keepalive_count", "int", 2, parse=_ssh_numeric(int), group="ssh", restart_required=True),
     _s("ssh_watchdog_interval", "float", 30, parse=_ssh_numeric(float), group="ssh", restart_required=True),
     _s("fail2ban_ignoreip", "list", (), parse=parse_ignoreip, cls="B", group="security"),
-    _s("client_endpoint_host", "str", None, parse=_str_or_none, cls="B", group="clients",
-       description="Default endpoint host for rendered client configs."),
     # Class A keys that are not (yet) Settings fields: env-only, needed before the database is open.
     _s("database_url", "str", "sqlite:///./wgoctopus.db", parse=_str, cls="A", group="bootstrap", in_settings=False,
        secret=True),  # the URL may embed a password
@@ -321,9 +305,29 @@ SPECS: tuple[Spec, ...] = (
     _s("reconciler_enabled", "bool", True, parse=_lower_bool, cls="A", group="bootstrap", in_settings=False),
 )
 
+# Allowed values shown next to each control (min, max) for numbers; enum choices for selects.
+LIMITS = {
+    **RANGES,
+    "ssh_connect_timeout": (1, None), "agent_request_timeout": (1, None), "reconcile_interval": (1, None),
+    "health_interval": (1, None), "health_fail_threshold": (1, None), "reconcile_concurrency": (1, None),
+    "reconcile_max_backoff": (1, None), "reconcile_blocked_recheck": (1, None), "reconcile_node_timeout": (1, None),
+    "scrape_timeout": (1, None), "probe_stale_seconds": (1, None), "probe_grace_seconds": (0, None),
+    "alert_delay_seconds": (0, None), "alert_max_per_minute": (1, None), "alert_poll_seconds": (1, None),
+    "telegram_poll_timeout": (1, 50), "pull_login_timeout": (1, None), "web_session_ttl": (60, None),
+    "web_session_idle": (60, None), "stats_retention_days": (1, None), "revision_history_keep": (1, None),
+    "ssh_keepalive_interval": (0, None), "ssh_keepalive_count": (1, None), "ssh_watchdog_interval": (0, None),
+    "ssh_default_key_id": (1, None), "api_port": (1, 65535),
+}
+CHOICES = {
+    "transport": ("ssh", "direct"), "alerts_enabled": ("auto", "true", "false"),
+    "telegram_buttons": ("auto", "true", "false"), "telegram_failover_buttons": ("auto", "true", "false"),
+    "failover_mode": ("off", "confirm", "auto"), "agent_delivery_mode": ("pull", "push"),
+    "web_cookie_secure": ("auto", "true", "false"),
+}
+
 # Read once at startup (constructor-captured or route-definition-time); a change applies after a restart.
 _STARTUP_CAPTURED = frozenset({
-    "telegram_token", "telegram_chat_id", "telegram_api_base", "telegram_allowed_user_ids", "telegram_poll_timeout",
+    "telegram_token", "telegram_chat_id", "telegram_api_base", "telegram_poll_timeout",
     "alerts_enabled", "alert_delay_seconds", "alert_max_per_minute", "alert_poll_seconds", "alert_kinds",
     "telegram_buttons", "telegram_failover_buttons",  # AlertDispatcher / TelegramBot
 })

@@ -72,9 +72,6 @@ def test_peer_client_config(api, monkeypatch):
     assert f"Endpoint = 203.0.113.10:{port}" in text
     for k, label in [("jc", "Jc"), ("jmin", "Jmin"), ("jmax", "Jmax"), *((f"s{i}", f"S{i}") for i in range(1, 5)), *((f"h{i}", f"H{i}") for i in range(1, 5))]:
         assert f"{label} = {params[k]}" in text
-    monkeypatch.setenv("WGOCTOPUS_CLIENT_ENDPOINT_HOST", "198.51.100.20")
-    client.app.state.settings.reload()
-    assert "Endpoint = 198.51.100.20:" in client.get(f"/v1/peers/{ident}/config").text
     with sessions() as db:
         db.get(Peer, ident).private_key_enc = None
         db.commit()

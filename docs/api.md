@@ -26,7 +26,7 @@ Revision history stores the complete rendered desired state encrypted with the s
 | GET `/v1/pull` | Pull listener status, public host-key fingerprint, connected node IDs, and connection counters |
 | GET `/v1/hops/{hop_id}/links`; PUT/DELETE `/v1/hops/{hop_id}/links/{instance_id}` | Hop routes, linked instance lifecycle |
 | POST/GET `/v1/instances/{id}/peers`; GET/PATCH/DELETE `/v1/peers/{id}` | Peer lifecycle; list supports owner, enabled, limit, and offset |
-| GET `/v1/peers/{id}/config` | Secret-bearing client configuration; requires endpoint_host or `WGOCTOPUS_CLIENT_ENDPOINT_HOST` |
+| GET `/v1/peers/{id}/config` | Secret-bearing client configuration; requires an instance endpoint_host or the `endpoint_host` query parameter |
 | POST `/v1/nodes/{id}/reconcile`; POST `/v1/nodes/{id}/apply-dangerous` | Trigger reconcile (202) or confirm dangerous apply |
 | GET `/v1/events`; GET `/v1/status` | Event history (limit/kind/subject filters) and aggregate status |
 | POST/GET `/v1/probes`; GET/DELETE `/v1/probes/{id}` | Synthetic probe lifecycle |
