@@ -94,6 +94,7 @@ def test_ui_page_renders_and_edit_requires_csrf(web):
     page = client.get("/ui/settings")
     assert page.status_code == 200 and "failover_mode" in page.text and "tg-SECRET-123" not in page.text
     assert "••••• (set)" in page.text and "/ui/settings" in page.text
+    assert 'id="settings-bar"' in page.text and "/ui/settings-group/failover" in page.text
     assert client.post("/ui/settings/failover_mode", data={"value": "off"}).status_code == 403
     r = client.post("/ui/settings/failover_mode", data={"value": "off", "_csrf": csrf})
     assert r.status_code == 303

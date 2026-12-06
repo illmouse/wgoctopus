@@ -284,3 +284,48 @@ document.addEventListener("keydown", (event) => {
 });
 addEventListener("scroll", () => closeMenus(), true);
 addEventListener("resize", () => closeMenus());
+
+/* settings: unsaved-changes bar. Acts on the most recently edited group form. */
+(() => {
+  const bar = document.getElementById("settings-bar");
+  if (!bar) return;
+  let current = null;
+  const changed = (f) => {
+    if (f.type === "checkbox" || f.type === "radio") return f.checked !== f.defaultChecked;
+    if (f.tagName === "SELECT") return f.selectedIndex !== (Math.max(0, [...f.options].findIndex((o) => o.defaultSelected)));
+    return f.value !== f.defaultValue;
+  };
+  const fields = (form) => [...form.elements].filter((f) => f.name && f.name !== "_csrf" && f.type !== "hidden" && f.type !== "submit");
+  const count = (form) => fields(form).filter((f) => {
+    const d = changed(f);
+    const row = f.closest("tr");
+    if (row) row.classList.toggle("is-dirty", fields(row.closest("form")).some((g) => g.closest("tr") === row && changed(g)));
+    return d;
+  }).length;
+  const render = () => {
+    const forms = [...document.querySelectorAll("form[action^='/ui/settings-group/']")];
+    const dirty = forms.filter((f) => count(f) > 0);
+    if (!dirty.length) { current = null; bar.hidden = true; return; }
+    if (!current || !dirty.includes(current)) current = dirty[dirty.length - 1];
+    const n = count(current);
+    const group = current.querySelector(".card-title").textContent;
+    let text = (n === 1 ? bar.dataset.one : bar.dataset.many).replace("{n}", n).replace("{group}", group);
+    if (dirty.length > 1) text += bar.dataset.others;
+    bar.querySelector(".settings-bar-text").textContent = text;
+    bar.hidden = false;
+  };
+  const onEdit = (e) => {
+    const form = e.target.closest && e.target.closest("form[action^='/ui/settings-group/']");
+    if (!form) return;
+    current = form;
+    render();
+  };
+  document.addEventListener("input", onEdit);
+  document.addEventListener("change", onEdit);
+  bar.addEventListener("click", (e) => {
+    const act = e.target.closest("[data-act]");
+    if (!act || !current) return;
+    if (act.dataset.act === "save") current.requestSubmit();
+    else { current.reset(); render(); }
+  });
+})();

@@ -94,3 +94,9 @@ main>.mb-3>.form-field:last-child,.card-body>.form-field:last-child{margin-botto
 .settings-table td:first-child{white-space:nowrap}
 .setting-kinds{display:grid;grid-template-columns:repeat(auto-fill,minmax(13rem,1fr));gap:.25rem 1rem;width:100%}
 @media(min-width:576px){.settings-table{table-layout:fixed}.settings-table th:nth-child(1){width:26%}.settings-table th:nth-child(2){width:20%}.settings-table td:first-child{white-space:normal;overflow-wrap:anywhere}}
+
+/* settings: sticky unsaved-changes bar (shown by app.js only when a group form has edits) */
+.settings-bar{position:sticky;bottom:var(--tblr-spacer-3,1rem);z-index:20;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.75rem;padding:.75rem 1rem;border:1px solid var(--tblr-primary);border-radius:var(--tblr-border-radius-lg,.5rem);background:var(--tblr-bg-surface);color:var(--tblr-body-color);box-shadow:var(--tblr-box-shadow-lg,var(--tblr-box-shadow))}
+.settings-bar[hidden]{display:none}
+.settings-bar-actions{display:flex;gap:.5rem;margin-left:auto}
+.settings-table tr.is-dirty>td:first-child{box-shadow:inset 3px 0 0 var(--tblr-primary)}

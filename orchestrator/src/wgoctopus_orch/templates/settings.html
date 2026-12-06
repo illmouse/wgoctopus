@@ -46,7 +46,11 @@
 {% if not it.secret %}{{ t("settings.default") }}: <code>{{ it.default|join(",") if it.default is iterable and it.default is not string else (it.default if it.default is not none else "—") }}</code>{% endif %}</div>
 </td></tr>{% endfor %}
 </tbody></table></div>
-<div class="card-footer text-end"><button class="btn btn-primary" type="submit">{{ t("settings.save_group") }}</button></div>
+<noscript><div class="card-footer text-end"><button class="btn btn-primary" type="submit">{{ t("settings.save_group") }}</button></div></noscript>
 </section></form>
 {% endfor %}
+<div id="settings-bar" class="settings-bar" role="status" hidden data-one="{{ t('settings.unsaved.one') }}" data-many="{{ t('settings.unsaved.many') }}" data-others="{{ t('settings.unsaved.others') }}">
+<span class="settings-bar-text"></span>
+<span class="settings-bar-actions"><button class="btn" type="button" data-act="discard">{{ t("settings.discard") }}</button><button class="btn btn-primary" type="button" data-act="save">{{ t("settings.save_group") }}</button></span>
+</div>
 {% endblock %}
