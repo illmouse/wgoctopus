@@ -10,11 +10,12 @@
 <dt class="col-sm-2">&#128274;</dt><dd class="col-sm-10 mb-0">{{ t("settings.legend.locked") }}</dd>
 </dl></div></section>
 {% for group, items in groups.items() %}
+<form method="post" action="/ui/settings-group/{{ group|urlencode }}" autocomplete="off"><input type="hidden" name="_csrf" value="{{ info.csrf }}">
 <section class="card"><div class="card-header"><h2 class="card-title">{{ group }}</h2></div>
-<div class="table-responsive"><table class="table card-table table-vcenter"><thead><tr>
+<div class="table-responsive"><table class="table card-table table-vcenter data-table settings-table"><thead><tr>
 <th>{{ t("settings.key") }}</th><th>{{ t("settings.source") }}</th><th>{{ t("settings.value") }}</th></tr></thead><tbody>
-{% for it in items %}<tr>
-<td data-label="{{ t('settings.key') }}"><code>{{ it.key }}</code> <span class="info-tip" tabindex="0" role="img" data-tip="{{ t('settings.help.' ~ it.key) }}" title="{{ t('settings.help.' ~ it.key) }}" aria-label="{{ t('settings.help.' ~ it.key) }}">&#9432;</span></td>
+{% for it in items %}{% set fname = "v." ~ it.key %}<tr>
+<td data-label="{{ t('settings.key') }}"><code>{{ it.key }}</code> <span class="info-tip" tabindex="0" role="img" data-tip="{{ t('settings.help.' ~ it.key) }}" aria-label="{{ t('settings.help.' ~ it.key) }}">&#9432;</span></td>
 <td data-label="{{ t('settings.source') }}"><span title="{{ t('settings.legend.' ~ it.source) }}">{{ badge(t("settings.source." ~ it.source), "info" if it.source in ("env", "file-env") else "muted") }}</span>
 {% if it.locked %}<span title="{{ t('settings.locked') }}" aria-label="{{ t('settings.locked') }}">&#128274;</span>{% endif %}
 {% if it.restart_required %}<span title="{{ t('settings.restart_tip') }}">{{ badge(t("settings.restart"), "warn") }}</span>{% endif %}
@@ -23,18 +24,18 @@
 {% if not it.editable %}
 {% if it.secret %}{{ t("settings.secret_set") if it.set else t("settings.secret_unset") }}{% else %}<code>{{ it.value if it.value is not none else "—" }}</code>{% endif %}
 {% else %}
-<form method="post" action="/ui/settings/{{ it.key }}" class="d-flex gap-2 flex-wrap" autocomplete="off">
-<input type="hidden" name="_csrf" value="{{ info.csrf }}">
-{% if it.secret %}<input class="form-control" type="password" name="value" autocomplete="new-password" placeholder="{{ t('settings.secret_set') if it.set else t('settings.secret_unset') }}" aria-label="{{ t('settings.replace') }}">
-{% elif it.key == "alert_kinds" %}<div class="d-flex flex-column">{% for k in it.choices %}<label class="form-check"><input class="form-check-input" type="checkbox" name="value" value="{{ k }}"{% if it.value is not none and k in it.value %} checked{% endif %}><span class="form-check-label"><code>{{ k }}</code></span></label>{% endfor %}</div>
-{% elif it.type == "bool" %}<label class="form-check form-switch m-0"><input class="form-check-input" type="checkbox" name="value" value="true"{% if it.value %} checked{% endif %} aria-label="{{ it.key }}"></label><input type="hidden" name="value" value="false">
-{% elif it.choices %}<select class="form-select w-auto" name="value" aria-label="{{ it.key }}">{% for c in it.choices %}<option value="{{ c }}"{% if it.value|string|lower == c %} selected{% endif %}>{{ c }}</option>{% endfor %}</select>
-{% elif it.type in ("int", "float") %}<input class="form-control w-auto" type="number" name="value" value="{{ it.value if it.value is not none }}" {% if it.min is not none %}min="{{ it.min }}" {% endif %}{% if it.max is not none %}max="{{ it.max }}" {% endif %}step="{{ 'any' if it.type == 'float' else 1 }}" aria-label="{{ it.key }}">
-{% else %}<input class="form-control" name="value" value="{% if it.value is iterable and it.value is not string %}{{ it.value|join(',') }}{% elif it.value is not none %}{{ it.value }}{% endif %}" aria-label="{{ it.key }}">{% endif %}
-<button class="btn btn-primary btn-sm" type="submit">{{ t("settings.save") }}</button>
-{% if it.source in ("db", "bootstrap") %}<button class="btn btn-outline-secondary btn-sm" type="submit" name="action" value="revert" formnovalidate>{{ t("settings.revert") }}</button>{% endif %}
-</form>
+<div class="setting-field">
+{% if it.secret %}<input class="form-control" type="password" name="{{ fname }}" autocomplete="new-password" placeholder="{{ t('settings.secret_set') if it.set else t('settings.secret_unset') }}" aria-label="{{ t('settings.replace') }}">
+{% elif it.key == "alert_kinds" %}<div class="setting-kinds">{% for k in it.choices %}<label class="form-check"><input class="form-check-input" type="checkbox" name="{{ fname }}" value="{{ k }}"{% if it.value is not none and k in it.value %} checked{% endif %}><span class="form-check-label"><code>{{ k }}</code></span></label>{% endfor %}</div>
+{% elif it.type == "bool" %}<label class="form-check form-switch m-0"><input class="form-check-input" type="checkbox" name="{{ fname }}" value="true"{% if it.value %} checked{% endif %} aria-label="{{ it.key }}"></label><input type="hidden" name="{{ fname }}" value="false">
+{% elif it.key == "ssh_default_key_id" %}<select class="form-select" name="{{ fname }}" aria-label="{{ it.key }}"><option value="">{{ t("settings.none") }}</option>{% for kid, kname in ssh_key_choices %}<option value="{{ kid }}"{% if it.value|string == kid|string %} selected{% endif %}>{{ kname }} (#{{ kid }})</option>{% endfor %}</select>
+{% elif it.choices %}<select class="form-select" name="{{ fname }}" aria-label="{{ it.key }}">{% for c in it.choices %}<option value="{{ c }}"{% if it.value|string|lower == c %} selected{% endif %}>{{ c }}</option>{% endfor %}</select>
+{% elif it.type in ("int", "float") %}<input class="form-control" type="number" name="{{ fname }}" value="{{ it.value if it.value is not none }}" {% if it.min is not none %}min="{{ it.min }}" {% endif %}{% if it.max is not none %}max="{{ it.max }}" {% endif %}step="{{ 'any' if it.type == 'float' else 1 }}" aria-label="{{ it.key }}">
+{% else %}<input class="form-control" name="{{ fname }}" value="{% if it.value is iterable and it.value is not string %}{{ it.value|join(',') }}{% elif it.value is not none %}{{ it.value }}{% endif %}" aria-label="{{ it.key }}">{% endif %}
+{% if it.source in ("db", "bootstrap") %}<button class="btn btn-link btn-sm px-1" type="submit" formaction="/ui/settings/{{ it.key }}" name="action" value="revert" formnovalidate title="{{ t('settings.revert') }}">&#8634; {{ t("settings.revert") }}</button>{% endif %}
+</div>
 {% endif %}
+{% if field_errors.get(it.key) %}<div class="text-danger small mt-1" role="alert">{{ field_errors[it.key] }}</div>{% endif %}
 <div class="form-hint text-secondary small mt-1">{{ t("settings.allowed") }}:
 {%- if it.key == "alert_kinds" %} {{ t("settings.allowed.kinds") }}
 {%- elif it.type == "bool" %} {{ t("settings.allowed.bool") }}
@@ -44,6 +45,8 @@
 {%- else %} {{ t("settings.allowed.str") }}{% endif %}.
 {% if not it.secret %}{{ t("settings.default") }}: <code>{{ it.default|join(",") if it.default is iterable and it.default is not string else (it.default if it.default is not none else "—") }}</code>{% endif %}</div>
 </td></tr>{% endfor %}
-</tbody></table></div></section>
+</tbody></table></div>
+<div class="card-footer text-end"><button class="btn btn-primary" type="submit">{{ t("settings.save_group") }}</button></div>
+</section></form>
 {% endfor %}
 {% endblock %}

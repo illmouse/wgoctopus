@@ -124,7 +124,7 @@ def test_every_setting_has_help_and_allowed_values_and_removed_keys_are_gone(web
     assert "telegram_allowed_user_ids" not in keys and "client_endpoint_host" not in keys
     assert keys["alert_kinds"]["choices"] and keys["transport"]["choices"] == ["ssh", "direct"]
     page = client.get("/ui/settings").text
-    assert 'class="info-tip"' in page and "Allowed:" in page and 'type="checkbox" name="value" value="node.drift"' in page
+    assert 'class="info-tip"' in page and "Allowed:" in page and 'type="checkbox" name="v.alert_kinds" value="node.drift"' in page and 'title="' + "Id of" not in page
 
 
 def test_alert_kinds_checkboxes_event_description_and_agent_image_default(web):
@@ -138,3 +138,20 @@ def test_alert_kinds_checkboxes_event_description_and_agent_image_default(web):
     page = client.get("/ui/").text
     assert "Setting failover_eval_interval was changed" in page and "Unrecognized event (settings.changed)" not in page
     assert "wgoctopus-agent" in client.get("/ui/agent-images").text
+
+
+def test_group_save_posts_only_changed_fields_and_shows_field_errors(web):
+    client, _s, _mp = web
+    assert login(client).status_code == 200
+    csrf = client.get("/auth/me").json()["csrf_token"]
+    hdr = {"content-type": "application/x-www-form-urlencoded"}
+    group = by_key(client)["failover_mode"]["group"]
+    cur = by_key(client)["failover_mode"]["value"]
+    r = client.post(f"/ui/settings-group/{group}", content=f"v.failover_mode={cur}&_csrf={csrf}", headers=hdr)
+    assert r.status_code == 303 and by_key(client)["failover_mode"]["source"] == "default"  # unchanged: not stored
+    new = "confirm" if cur != "confirm" else "off"
+    r = client.post(f"/ui/settings-group/{group}", content=f"v.failover_mode={new}&_csrf={csrf}", headers=hdr)
+    assert r.status_code == 303 and by_key(client)["failover_mode"]["value"] == new
+    bad = client.post(f"/ui/settings-group/{group}", content=f"v.failover_mode=bogus&_csrf={csrf}", headers=hdr)
+    assert bad.status_code == 422 and "Invalid value" in bad.text
+    assert client.post(f"/ui/settings-group/{group}", content="v.failover_mode=off", headers=hdr).status_code == 403

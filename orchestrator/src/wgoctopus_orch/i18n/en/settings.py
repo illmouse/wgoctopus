@@ -18,6 +18,8 @@ S = {
     "settings.secret_unset": "(not set)",
     "settings.replace": "New value",
     "settings.save": "Save",
+    "settings.save_group": "Save changes",
+    "settings.none": "(none)",
     "settings.revert": "Revert to default",
     "settings.readonly": "environment only",
     "settings.locked_by_env": "This setting is managed by the environment and cannot be changed here.",

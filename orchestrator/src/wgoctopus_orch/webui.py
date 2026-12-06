@@ -1526,12 +1526,56 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return ssh_keys_error(request, info, exc)
         return RedirectResponse("/ui/ssh-keys", status_code=303, headers=SECURITY_HEADERS)
 
-    def settings_view(request, info, status_code=200, error=None, notice=None):
+    def settings_view(request, info, status_code=200, error=None, notice=None, field_errors=None):
         groups = {}
         for entry in settings_api.list_items(live):
             groups.setdefault(entry["group"], []).append(entry)
+        with sessions() as s:
+            ssh_key_choices = [(k["id"], k["name"]) for k in ssh_keys.list_keys(s)]
         return render("settings.html", request, info, status_code=status_code, groups=groups, error=error,
-                      notice=notice)
+                      notice=notice, field_errors=field_errors or {}, ssh_key_choices=ssh_key_choices)
+
+    def setting_error_text(exc):
+        return {"locked_by_env": t("settings.locked_by_env"), "would_lock_out": t("settings.would_lock_out"),
+                "not_editable": t("settings.not_editable"), "unknown_key": t("settings.unknown_key")}.get(
+                    exc.code, t("settings.invalid"))
+
+    @app.post("/ui/settings-group/{group}", include_in_schema=False)
+    async def settings_group_save(group: str, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        posted = parse_qs((await request.body()).decode("utf-8", "replace"))
+        has_access = lambda: allow_no_auth or api_tokens.has_tokens(env_token(), sessions)
+        errors, status = {}, 200
+        for it in settings_api.list_items(live):
+            if it["group"] != group or not it["editable"]:
+                continue
+            values = posted.get("v." + it["key"])
+            if values is None and it["key"] == "alert_kinds":
+                values = []  # no checkbox ticked
+            if values is None:
+                continue
+            value = ",".join(values) if it["key"] == "alert_kinds" else values[0]
+            if it.get("secret"):
+                changed = value != ""
+            else:
+                cur = it["value"]
+                cur = ",".join(cur) if isinstance(cur, (list, tuple)) else ("" if cur is None else str(cur))
+                changed = value.strip().lower() != cur.lower()
+            if not changed:
+                continue
+            try:
+                settings_api.write(live, it["key"], value, info.username, has_access)
+            except settings_api.SettingError as exc:
+                errors[it["key"]] = setting_error_text(exc)
+                status = max(status, exc.status)
+        if errors:
+            return settings_view(request, info, status, field_errors=errors)
+        return RedirectResponse("/ui/settings?saved=1", status_code=303, headers=SECURITY_HEADERS)
 
     @app.get("/ui/settings", include_in_schema=False)
     def settings_page(request: Request):
@@ -1558,10 +1602,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 value = ",".join(values) if key == "alert_kinds" else str(form.get("value", ""))
                 settings_api.write(live, key, value, info.username, has_access)
         except settings_api.SettingError as exc:
-            msg = {"locked_by_env": t("settings.locked_by_env"), "would_lock_out": t("settings.would_lock_out"),
-                   "not_editable": t("settings.not_editable"), "unknown_key": t("settings.unknown_key")}.get(
-                       exc.code, t("settings.invalid"))
-            return settings_view(request, info, exc.status, error=f"{key}: {msg}")
+            return settings_view(request, info, exc.status, error=f"{key}: {setting_error_text(exc)}")
         return RedirectResponse("/ui/settings?saved=1", status_code=303, headers=SECURITY_HEADERS)
 
     @app.get("/ui/agent-images", include_in_schema=False)

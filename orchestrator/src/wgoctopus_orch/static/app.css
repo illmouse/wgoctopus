@@ -3,14 +3,6 @@
 :root{--tblr-font-sans-serif:"Inter Variable",system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;--tblr-body-font-family:var(--tblr-font-sans-serif)}
 body{font-feature-settings:"cv11","ss01"}
 .data-table{width:100%}
-.peer-table{table-layout:fixed}
-.data-table:has(#peer-rows){table-layout:fixed}
-.data-table:has(#peer-rows) th,.data-table:has(#peer-rows) td{width:10%;overflow-wrap:anywhere}
-.data-table:has(#peer-rows) th:first-child,.data-table:has(#peer-rows) td:first-child{width:14%}
-.peer-table th,.peer-table td{width:10%;overflow-wrap:anywhere}
-.peer-table th:first-child,.peer-table td:first-child{width:14%}
-@media(max-width:767.98px){.peer-table th,.peer-table td{min-width:8rem}.peer-table th:first-child,.peer-table td:first-child{min-width:10rem}}
-@media(max-width:767.98px){.data-table:has(#peer-rows) th,.data-table:has(#peer-rows) td{min-width:8rem}.data-table:has(#peer-rows) th:first-child,.data-table:has(#peer-rows) td:first-child{min-width:10rem}}
 .data-table .form-footer{margin:0;padding:0;border:0;background:none}
 main{display:flex;flex-direction:column;gap:var(--tblr-spacer-4)}
 main>*:not(dialog){margin-top:0;margin-bottom:0}
@@ -67,7 +59,7 @@ main>.mb-3>.form-field:last-child,.card-body>.form-field:last-child{margin-botto
 .form-field { margin-bottom: 1rem; }
 .row > [class*="col"] > .form-field { margin-bottom: 0; }
 
-/* settings: info icon with a hover/focus tooltip (title attr remains as fallback) */
+/* settings: info icon with a hover/focus tooltip (no title attr: it would show a second native tooltip) */
 .info-tip{position:relative;cursor:help;color:var(--tblr-secondary,#667382);font-size:.9em}
 .info-tip:hover::after,.info-tip:focus::after{content:attr(data-tip);position:absolute;left:1.4em;top:-.2em;z-index:20;width:max-content;max-width:22rem;padding:.4rem .6rem;border-radius:.25rem;background:#1f2937;color:#fff;font-size:.8rem;line-height:1.35;white-space:normal;box-shadow:0 2px 8px rgba(0,0,0,.25)}
 
@@ -79,10 +71,10 @@ main>.mb-3>.form-field:last-child,.card-body>.form-field:last-child{margin-botto
 .btn-outline-danger{--tblr-btn-border-color:var(--tblr-danger);color:var(--tblr-danger)}
 /* tabs on the instance card */
 [data-ui-tab][aria-selected=true]{cursor:default}
-/* row actions: single non-wrapping row + kebab menu */
+/* row actions: single non-wrapping row + kebab menu; the table scrolls horizontally instead of squeezing the cell */
 .row-actions{display:flex;flex-wrap:nowrap;align-items:center;gap:.375rem}
-.data-table:has(#peer-rows) td:last-child,.data-table:has(#device-rows) td:last-child{width:auto;min-width:13rem;overflow-wrap:normal}
-.data-table:has(#device-rows){table-layout:auto}
+.row-actions>*{flex:none}
+.data-table:has(.row-actions) td:last-child{white-space:nowrap;overflow-wrap:normal}
 .row-menu{position:relative;display:inline-block}
 .row-menu>summary{list-style:none;cursor:pointer;user-select:none}
 .row-menu>summary::-webkit-details-marker{display:none}
@@ -90,4 +82,11 @@ main>.mb-3>.form-field:last-child,.card-body>.form-field:last-child{margin-botto
 .row-menu-panel>a,.row-menu-panel>button{display:block;width:100%;padding:.4rem .75rem;border:0;border-radius:var(--tblr-border-radius-sm);background:none;color:var(--tblr-body-color);text-align:left;text-decoration:none;font:inherit;cursor:pointer}
 .row-menu-panel>a:hover,.row-menu-panel>button:hover,.row-menu-panel>a:focus-visible,.row-menu-panel>button:focus-visible{background:var(--tblr-bg-surface-secondary)}
 .row-menu-panel>.text-danger{color:var(--tblr-danger)}
-@media(max-width:575.98px){.data-table:has(#peer-rows) td:last-child,.data-table:has(#device-rows) td:last-child{min-width:0}}
+
+/* settings: one consistent field row; no spinner on number inputs */
+.setting-field{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem}
+.setting-field>.form-control,.setting-field>.form-select{width:100%;max-width:24rem}
+.setting-field>.btn-link{white-space:nowrap}
+.settings-table td:first-child{white-space:nowrap}
+.setting-kinds{display:grid;grid-template-columns:repeat(auto-fill,minmax(13rem,1fr));gap:.25rem 1rem;width:100%}
+@media(min-width:576px){.settings-table{table-layout:fixed}.settings-table th:nth-child(1){width:26%}.settings-table th:nth-child(2){width:20%}.settings-table td:first-child{white-space:normal;overflow-wrap:anywhere}}
