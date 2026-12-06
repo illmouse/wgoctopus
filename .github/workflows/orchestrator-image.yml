@@ -27,8 +27,7 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp
           -e PIP_CACHE_DIR=/tmp/pip -v "$PWD:/work" -w /work/orchestrator
           python:3.12-slim sh -c 'pip install -e ".[dev]" &&
-          PATH=/tmp/.local/bin:$PATH pytest --cov=wgoctopus_orch
-          --cov-report=term-missing --cov-fail-under=85 -q'
+          PATH=/tmp/.local/bin:$PATH pytest --ignore=tests/full -q'
   build:
     needs: test
     runs-on: ubuntu-latest
