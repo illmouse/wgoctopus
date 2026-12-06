@@ -5,6 +5,7 @@ from .en import STRINGS as EN
 
 CATALOGS = {"en": EN}
 DEFAULT = "en"
+NATIVE_NAMES = {"en": "English"}  # native name per catalog code; add with each new catalog
 _lang = ContextVar("lang", default=DEFAULT)
 
 

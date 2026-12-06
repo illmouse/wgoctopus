@@ -6,6 +6,7 @@ S = {
     "base.main_nav": "Main navigation",
     "base.toggle_nav": "Toggle navigation",
     "common.actions": "Actions",
+    "common.more": "More actions",
     "common.cancel": "Cancel",
     "common.close": "Close",
     "common.copy": "Copy",

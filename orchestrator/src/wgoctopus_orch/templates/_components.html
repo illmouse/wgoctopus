@@ -48,3 +48,7 @@
 {% macro empty_state(text, action_html=none) %}
 <div class="empty"><p class="empty-title">{{ text }}</p>{% if action_html %}<div class="empty-action">{{ action_html|safe }}</div>{% endif %}</div>
 {% endmacro %}
+
+{% macro last_seen(value) %}{% if value %}<div class="text-secondary small">{{ value|ts }} · <time data-relative-time="{{ value|iso_utc }}">{{ value|ts }}</time></div>{% endif %}{% endmacro %}
+
+{% macro row_menu(label) %}<details class="row-menu"><summary class="btn btn-sm" aria-label="{{ label }}" title="{{ label }}">&#8943;</summary><div class="row-menu-panel">{% if caller is defined %}{{ caller() }}{% endif %}</div></details>{% endmacro %}

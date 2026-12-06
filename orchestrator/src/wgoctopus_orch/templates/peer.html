@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% from "_components.html" import page_header, form_field, badge, last_seen %}
+{% block title %}{{ peer.name }} - wgoctopus{% endblock %}
+{% block body %}
+{% call page_header(t("peer_card.title", name=peer.name), instance_name ~ " · " ~ peer.allowed_ip) %}<a class="btn" href="/ui/devices">{{ t("peer_card.back") }}</a><a class="btn" href="/ui/peers/{{ peer.id }}/config" download>{{ t("peer.download_config") }}</a><a class="btn" href="/ui/peers/{{ peer.id }}/qr" target="_blank" rel="noopener">{{ t("peer.qr_code") }}</a>{% endcall %}
+<section class="card"><div class="card-header"><h2 class="card-title">{{ t("peer_card.info") }}</h2></div><div class="card-body"><div class="datagrid">
+  <div class="datagrid-item"><div class="datagrid-title">{{ t("devices.instance") }}</div><div class="datagrid-content"><a href="/ui/instances/{{ peer.instance_id }}">{{ instance_name }}</a></div></div>
+  <div class="datagrid-item"><div class="datagrid-title">{{ t("devices.owner") }}</div><div class="datagrid-content">{{ peer.owner or "—" }}</div></div>
+  <div class="datagrid-item"><div class="datagrid-title">{{ t("peer.address") }}</div><div class="datagrid-content"><code>{{ peer.allowed_ip }}</code></div></div>
+  <div class="datagrid-item"><div class="datagrid-title">{{ t("peer.status") }}</div><div class="datagrid-content">{{ badge(t("peer.enabled") if peer.enabled else t("peer.disabled"), 'ok' if peer.enabled else 'muted') }}</div></div>
+  <div class="datagrid-item"><div class="datagrid-title">{{ t("devices.online") }}</div><div class="datagrid-content">{{ badge(t("devices.stale") if stats.stale else t("devices.online") if stats.online else t("devices.offline"), 'muted' if stats.stale else 'ok' if stats.online else 'muted') }}</div></div>
+  <div class="datagrid-item"><div class="datagrid-title">{{ t("devices.handshake") }}</div><div class="datagrid-content">{{ stats.latest_handshake_at|age }}{{ last_seen(stats.latest_handshake_at) }}</div></div>
+  <div class="datagrid-item"><div class="datagrid-title">{{ t("devices.rx") }} / {{ t("devices.tx") }}</div><div class="datagrid-content">{{ stats.rx_total|bytes }} / {{ stats.tx_total|bytes }}</div></div>
+  <div class="datagrid-item"><div class="datagrid-title">{{ t("peer.created_label") }}</div><div class="datagrid-content">{{ peer.created_at|ts }}</div></div>
+</div></div></section>
+{% if can_operate or info.role == 'user' %}
+<section class="card"><div class="card-header"><h2 class="card-title">{{ t("peer_card.rename") }}</h2></div><div class="card-body">
+  <form method="post" action="/ui/peers/{{ peer.id }}/rename"><input type="hidden" name="_csrf" value="{{ info.csrf }}">
+    {% call form_field(t("devices.name"), "name") %}<input class="form-control" id="name" name="name" value="{{ peer.name }}" required maxlength="15" pattern="[A-Za-z0-9_\-]{1,15}">{% endcall %}
+    <div class="btn-list"><button type="submit" class="btn btn-primary">{{ t("common.save") }}</button>
+    <button type="button" class="btn" hx-post="/ui/peers/{{ peer.id }}/enabled?value={{ 'false' if peer.enabled else 'true' }}" hx-target="#peer-result">{{ t("peer.disable") if peer.enabled else t("peer.enable") }}</button></div>
+  </form><div id="peer-result" aria-live="polite"></div>
+</div></section>
+{% endif %}
+{% if info.role == 'admin' %}
+<section class="card"><div class="card-header"><h2 class="card-title">{{ t("devices.change_owner") }}</h2></div><div class="card-body">
+  <form method="post" action="/ui/devices/{{ peer.id }}/owner"><input type="hidden" name="_csrf" value="{{ info.csrf }}">
+    {% call form_field(t("devices.owner"), "owner") %}<select class="form-select" id="owner" name="owner"><option value="">{{ t("devices.unassigned") }}</option>{% for u in users %}<option value="{{ u.username }}" {% if peer.owner == u.username %}selected{% endif %}>{{ u.username }}</option>{% endfor %}</select>{% endcall %}
+    <button type="submit" class="btn btn-primary">{{ t("devices.assign") }}</button>
+  </form>
+</div></section>
+{% endif %}
+{% endblock %}

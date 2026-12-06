@@ -30,7 +30,7 @@ from . import (
     webauth,
 )
 from .device_stats import format_bytes, handshake_age
-from .i18n import pick_language, set_language, t
+from .i18n import NATIVE_NAMES, pick_language, set_language, t
 from .i18n.en.fleet import (
     EVENT_DESCRIPTION_KEYS,
     NODE_CONFIG_HELP_KEYS,
@@ -307,7 +307,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
 
     def render(template, request, info=None, status_code=200, **ctx):
         nav = nav_items(info.role if info else "")
-        body = env.get_template(template).render(info=info, nav=nav, path=request.url.path, state_class=STATE_CLASS, **ctx)
+        body = env.get_template(template).render(info=info, nav=nav, path=request.url.path, state_class=STATE_CLASS, languages=NATIVE_NAMES, **ctx)
         return HTMLResponse(body, status_code=status_code, headers=SECURITY_HEADERS)
 
     def message(request, info, status_code, text):
@@ -350,7 +350,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                     s, username, role="user", tg_id=tg_id,
                     config_limit=int(form.get("config_limit", "3")),
                 )
-                user.language = form.get("language") or None
+                user.language = form.get("language") if form.get("language") in NATIVE_NAMES else None
                 service_users.link_telegram_username(s, user, form.get("tg_username"))
                 status = form.get("status", "enabled")
                 if status not in {"enabled", "disabled"}:
@@ -390,7 +390,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 if form.get("tg_id", ""):
                     user.tg_id = int(form["tg_id"])
                 service_users.link_telegram_username(s, user, form.get("tg_username"))
-                user.language = form.get("language") or None
+                user.language = form.get("language") if form.get("language") in NATIVE_NAMES else None
                 new_username = service_users.normalize_username(form.get("username", user.username))
                 if new_username != user.username:
                     old_username = user.username
@@ -1661,6 +1661,44 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             audit("web.peer_delete", info, {"peer_id": peer_id})
             return Response(status_code=204, headers=SECURITY_HEADERS)
         return refreshed(request, info, error)
+
+    @app.get("/ui/peers/{peer_id}", include_in_schema=False)
+    def peer_page(peer_id: int, request: Request):
+        info, denied = peer_permission(request, peer_id, page=True)
+        if denied:
+            return denied
+        with sessions() as s:
+            peer = s.get(Peer, peer_id)
+            if not peer or peer.owner == service.PROBE_OWNER:
+                return message(request, info, 404, "Peer not found")
+            if refresh_peer_stats:
+                refresh_peer_stats(s, [peer])
+            stats = peer_stats(s, peer_id) if peer_stats else {}
+            instance_name = s.get(Instance, peer.instance_id).name
+            data = {"id": peer.id, "name": peer.name, "owner": peer.owner, "enabled": peer.enabled,
+                    "allowed_ip": peer.allowed_ip, "created_at": peer.created_at, "instance_id": peer.instance_id}
+            users = [{"username": u.username} for u in service_users.list_users(s)] if info.role == "admin" else []
+        return render("peer.html", request, info, peer=data, stats=stats, instance_name=instance_name, users=users,
+                      can_operate=webauth.has_role(info.role, "operator"))
+
+    @app.post("/ui/peers/{peer_id}/rename", include_in_schema=False)
+    async def peer_rename(peer_id: int, request: Request):
+        info, denied = peer_permission(request, peer_id, write=True)
+        if denied:
+            return denied
+        if not webauth.has_role(info.role, "operator") and info.role != "user":
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        form = {k: v[0] for k, v in parse_qs((await request.body()).decode()).items()}
+        if not webauth.check_csrf(info, request.headers.get("x-csrf-token") or form.get("_csrf")):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            with sessions.begin() as s:
+                service_users.rename_device(s, peer_id, (form.get("name") or "").strip())
+        except service_users.UserError as exc:
+            return message(request, info, 409 if exc.code == "conflict" else 404 if exc.code == "not_found" else 400,
+                           t("peer_card.invalid_name") if exc.code == "invalid" else str(exc))
+        audit("web.peer_rename", info, {"peer_id": peer_id})
+        return RedirectResponse(f"/ui/peers/{peer_id}", status_code=303, headers=SECURITY_HEADERS)
 
     @app.get("/ui/peers/{peer_id}/config", include_in_schema=False)
     def peer_config(peer_id: int, request: Request):

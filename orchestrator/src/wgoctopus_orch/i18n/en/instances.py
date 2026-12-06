@@ -69,6 +69,7 @@ S = {
     "peer.enabled": "Enabled",
     "peer.disabled": "Disabled",
     "peer.disable": "Disable",
+    "peer.details": "Details",
     "peer.enable": "Enable",
     "peer.download_config": "Download config",
     "peer.copy_config": "Copy config",

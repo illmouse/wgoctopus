@@ -1173,3 +1173,18 @@ def test_devices_page_survives_stats_refresh_for_user_role(ui):
     r = client.get("/ui/devices")
     assert r.status_code == 200 and fake.calls == 1
     assert "phone" in r.text and "5.0 MiB" in r.text and "7.0 MiB" in r.text
+
+
+def test_language_select_matches_supported_and_peer_card(ui):
+    from wgoctopus_orch.i18n import NATIVE_NAMES
+    client, sessions = ui
+    login(client)
+    page = client.get("/ui/users").text
+    for code, name in NATIVE_NAMES.items():
+        assert f'<option value="{code}"' in page and name in page
+    assert "<option value=\"xx\"" not in page
+    with sessions() as s:
+        pid = s.scalar(select(Peer.id).limit(1))
+    if pid:
+        card = client.get(f"/ui/peers/{pid}")
+        assert card.status_code == 200 and "/rename" in card.text

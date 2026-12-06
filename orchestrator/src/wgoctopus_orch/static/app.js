@@ -32,7 +32,7 @@ document.addEventListener("input", (event) => {
 function selectTab(name, updateUrl = true) {
   const tab = [...document.querySelectorAll("[data-ui-tab]")].find((item) => item.dataset.uiTab === name);
   if (!tab) return;
-  document.querySelectorAll("[data-ui-tab]").forEach((item) => item.setAttribute("aria-selected", String(item === tab)));
+  document.querySelectorAll("[data-ui-tab]").forEach((item) => { item.setAttribute("aria-selected", String(item === tab)); item.classList.toggle("btn-primary", item === tab); });
   document.querySelectorAll("[data-ui-panel]").forEach((panel) => { panel.hidden = panel.dataset.uiPanel !== name; });
   if (updateUrl) history.replaceState(null, "", `#${name}`);
 }
@@ -261,3 +261,26 @@ if (generator) {
     form.elements.mtu.value = generatorForm.get("mtu");
   });
 }
+
+// row action menus: <details class="row-menu"> with a fixed-position panel so table-responsive cannot clip it
+const closeMenus = (except) => document.querySelectorAll("details.row-menu[open]").forEach((menu) => { if (menu !== except) menu.open = false; });
+document.addEventListener("toggle", (event) => {
+  const menu = event.target;
+  if (!menu.matches?.("details.row-menu") || !menu.open) return;
+  closeMenus(menu);
+  const rect = menu.querySelector("summary").getBoundingClientRect();
+  const panel = menu.querySelector(".row-menu-panel");
+  panel.style.top = `${Math.min(rect.bottom + 4, innerHeight - panel.offsetHeight - 8)}px`;
+  panel.style.left = `${Math.max(8, Math.min(rect.right - panel.offsetWidth, innerWidth - panel.offsetWidth - 8))}px`;
+}, true);
+document.addEventListener("click", (event) => {
+  const inside = event.target.closest("details.row-menu");
+  if (!inside || event.target.closest(".row-menu-panel")) closeMenus(inside && event.target.closest(".row-menu-panel") ? null : inside);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  const open = document.querySelector("details.row-menu[open]");
+  if (open) { open.open = false; open.querySelector("summary").focus(); }
+});
+addEventListener("scroll", () => closeMenus(), true);
+addEventListener("resize", () => closeMenus());

@@ -10,7 +10,7 @@
   {% call form_field(t("users.username"), "username") %}<input class="form-control" name="username" required maxlength="64">{% endcall %}
   {% call form_field(t("users.role"), "role") %}<select class="form-select" name="role">{% for role in ['admin','operator','viewer','user'] %}<option>{{ role }}</option>{% endfor %}</select>{% endcall %}
   {% call form_field(t("users.status"), "status") %}<select class="form-select" name="status"><option>enabled</option><option>disabled</option></select>{% endcall %}
-  {% call form_field(t("users.language"), "language") %}<input class="form-control" name="language" maxlength="8">{% endcall %}
+  {% call form_field(t("users.language"), "language") %}<select class="form-select" name="language"><option value="">{{ t("users.language_default") }}</option>{% for code, name in languages.items() %}<option value="{{ code }}">{{ name }}</option>{% endfor %}</select>{% endcall %}
   {% call form_field(t("users.config_limit"), "config_limit") %}<input class="form-control" name="config_limit" type="number" min="-1" value="3">{% endcall %}
   {% call form_field(t("users.tg_username"), "tg_username") %}<input class="form-control" name="tg_username" placeholder="@username">{% endcall %}
   {% call form_field(t("users.telegram_id"), "tg_id") %}<input class="form-control" name="tg_id" type="number">{% endcall %}
@@ -30,14 +30,14 @@
 <td data-label="{{ t("users.telegram_link") }}">{{ ("@" ~ u.tg_username) if u.tg_username else (t("users.bound_by_id") if u.tg_id else "—") }}</td>
 <td data-label="{{ t("users.device_count") }}">{{ u.device_count }}</td>
 <td data-label="{{ t("users.last_login") }}">{{ u.last_login_at|ts }}</td>
-{% if editable %}<td data-label="{{ t("users.actions") }}"><button type="button" class="btn btn-ghost-secondary btn-sm" data-open-dialog="user-{{ u.username }}">{{ t("users.edit") }}</button>
+{% if editable %}<td data-label="{{ t("users.actions") }}"><button type="button" class="btn btn-sm" data-open-dialog="user-{{ u.username }}">{{ t("users.edit") }}</button>
 {% call modal("user-" ~ u.username, t("users.edit_title", name=u.username)) %}
 <form method="post" action="/ui/users/{{ u.username }}/update" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("users.updated") }}">
   <div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}">
   {% call form_field(t("users.username"), "username") %}<input class="form-control" name="username" value="{{ u.username }}" required maxlength="64">{% endcall %}
   {% call form_field(t("users.role"), "role") %}<select class="form-select" name="role">{% for role in ['admin','operator','viewer','user'] %}<option value="{{ role }}" {% if u.role == role %}selected{% endif %}>{{ role }}</option>{% endfor %}</select>{% endcall %}
   {% call form_field(t("users.status"), "status") %}<select class="form-select" name="status"><option value="enabled" {% if u.status == 'enabled' %}selected{% endif %}>enabled</option><option value="disabled" {% if u.status == 'disabled' %}selected{% endif %}>disabled</option></select>{% endcall %}
-  {% call form_field(t("users.language"), "language") %}<input class="form-control" name="language" maxlength="8" value="{{ u.language or '' }}">{% endcall %}
+  {% call form_field(t("users.language"), "language") %}<select class="form-select" name="language"><option value="">{{ t("users.language_default") }}</option>{% for code, name in languages.items() %}<option value="{{ code }}" {% if u.language == code %}selected{% endif %}>{{ name }}</option>{% endfor %}</select>{% endcall %}
   {% call form_field(t("users.config_limit"), "config_limit") %}<input class="form-control" name="config_limit" type="number" min="-1" value="{{ u.config_limit }}">{% endcall %}
   {% call form_field(t("users.tg_username"), "tg_username") %}<input class="form-control" name="tg_username" value="{{ u.tg_username or '' }}" placeholder="@username">{% endcall %}
   {% call form_field(t("users.telegram_id"), "tg_id") %}<input class="form-control" name="tg_id" type="number" value="{{ u.tg_id or '' }}">{% endcall %}
@@ -58,8 +58,8 @@
       <button class="btn btn-sm btn-outline-danger">{{ t("common.delete") }}</button>
     </form></td></tr>{% endfor %}{% endcall %}
   <form class="row g-2 mt-2" method="post" action="/ui/users/{{ u.username }}/access-grant">
-    <div class="col-md-5"><select class="form-select" name="instance_id" required>{% for i in available_instances %}<option value="{{ i.id }}">{{ i.name }}</option>{% endfor %}</select></div>
-    <div class="col-md-3"><input class="form-control" type="number" name="device_limit" min="-1" placeholder="{{ t('users.inherit_limit') }}"></div>
+    <div class="col-md-4"><select class="form-select" name="instance_id" required>{% for i in available_instances %}<option value="{{ i.id }}">{{ i.name }}</option>{% endfor %}</select></div>
+    <div class="col-md-4"><input class="form-control" type="number" name="device_limit" min="-1" placeholder="{{ t('users.inherit_limit') }}"></div>
     <input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-primary col-md-3">{{ t("users.grant_access") }}</button>
   </form>
 </section>
