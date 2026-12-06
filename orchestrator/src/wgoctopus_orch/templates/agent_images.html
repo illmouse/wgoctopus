@@ -18,7 +18,7 @@
 <td data-label="{{ t('agent_images.version') }}">{{ image.version }}</td><td data-label="{{ t('agent_images.reference') }}"><code>{{ image.image_ref }}</code></td>
 <td data-label="{{ t('agent_images.image_id') }}"><code>{{ image.expected_image_id }}</code></td><td data-label="{{ t('agent_images.archive_sha') }}"><code>{{ image.sha256 }}</code></td>
 <td data-label="{{ t('agent_images.size') }}">{{ image.size }}</td><td data-label="{{ t('agent_images.status') }}">{{ t("agent_images.active") if image.active else "—" }}</td>
-<td data-label="{{ t('common.actions') }}"><div class="btn-list">
+<td data-label="{{ t('common.actions') }}"><div class="row-actions">
 {% if not image.active %}<form method="post" action="/ui/agent-images/{{ image.id }}/activate"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-sm">{{ t("agent_images.activate") }}</button></form>{% endif %}
 <form method="post" action="/ui/agent-images/{{ image.id }}/delete" data-confirm-form="{{ t('agent_images.delete_confirm') }}"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-outline-danger btn-sm">{{ t("common.delete") }}</button></form>
 </div></td></tr>

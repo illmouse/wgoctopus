@@ -30,7 +30,7 @@
 <td data-label="{{ t("users.telegram_link") }}">{{ ("@" ~ u.tg_username) if u.tg_username else (t("users.bound_by_id") if u.tg_id else "—") }}</td>
 <td data-label="{{ t("users.device_count") }}">{{ u.device_count }}</td>
 <td data-label="{{ t("users.last_login") }}">{{ u.last_login_at|ts }}</td>
-{% if editable %}<td data-label="{{ t("users.actions") }}"><button type="button" class="btn btn-sm" data-open-dialog="user-{{ u.username }}">{{ t("users.edit") }}</button>
+{% if editable %}<td data-label="{{ t("users.actions") }}"><div class="row-actions"><button type="button" class="btn btn-sm" data-open-dialog="user-{{ u.username }}">{{ t("users.edit") }}</button></div>
 {% call modal("user-" ~ u.username, t("users.edit_title", name=u.username)) %}
 <form method="post" action="/ui/users/{{ u.username }}/update" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("users.updated") }}">
   <div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}">

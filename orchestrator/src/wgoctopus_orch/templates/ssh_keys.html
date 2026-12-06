@@ -36,7 +36,7 @@
 <td data-label="{{ t('ssh_keys.source') }}">{% if key.source == "generated" %}{{ t("ssh_keys.source.generated") }}{% else %}{{ t("ssh_keys.source.imported") }}{% endif %}</td>
 <td data-label="{{ t('ssh_keys.created') }}">{% if key.created_at %}<time data-relative-time="{{ key.created_at|iso_utc }}" title="{{ key.created_at|ts }}">{{ key.created_at|ts }}</time>{% else %}—{% endif %}</td>
 <td data-label="{{ t('ssh_keys.default') }}">{% if key.is_default %}{{ t("ssh_keys.is_default_badge") }}{% elif not locked %}<form method="post" action="/ui/ssh-keys/default"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="id" value="{{ key.id }}"><button class="btn btn-outline-secondary btn-sm">{{ t("ssh_keys.set_default") }}</button></form>{% else %}—{% endif %}</td>
-<td data-label="{{ t('common.actions') }}"><form method="post" action="/ui/ssh-keys/{{ key.id }}/delete" data-confirm-form="{{ t('ssh_keys.delete_confirm') }}"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-outline-danger btn-sm">{{ t("ssh_keys.delete") }}</button></form></td></tr>
+<td data-label="{{ t('common.actions') }}"><div class="row-actions"><form method="post" action="/ui/ssh-keys/{{ key.id }}/delete" data-confirm-form="{{ t('ssh_keys.delete_confirm') }}"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-outline-danger btn-sm">{{ t("ssh_keys.delete") }}</button></form></div></td></tr>
 {% else %}<tr><td colspan="7">{{ empty_state(t("ssh_keys.empty"), t("ssh_keys.empty_description")) }}</td></tr>{% endfor %}
 {% endcall %}
 {% endblock %}

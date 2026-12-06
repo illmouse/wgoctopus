@@ -72,8 +72,12 @@ main>.mb-3>.form-field:last-child,.card-body>.form-field:last-child{margin-botto
 /* tabs on the instance card */
 [data-ui-tab][aria-selected=true]{cursor:default}
 /* row actions: single non-wrapping row + kebab menu; the table scrolls horizontally instead of squeezing the cell */
-.row-actions{display:flex;flex-wrap:nowrap;align-items:center;gap:.375rem}
+.row-actions{display:flex;flex-wrap:nowrap;align-items:center;justify-content:flex-end;gap:.5rem}
+.row-actions form{margin:0}
+@media(min-width:576px){.data-table:has(.row-actions) :is(th,td):last-child{position:sticky;right:0;background:var(--tblr-bg-surface,#fff)}}
+@media(min-width:576px){.data-table:has(td:last-child .btn) th:last-child,.data-table:has(td:last-child .btn) td:last-child{text-align:right}}
 .row-actions>*{flex:none}
+.row-actions.flex-wrap{flex-wrap:wrap}
 .data-table:has(.row-actions) td:last-child{white-space:nowrap;overflow-wrap:normal}
 .row-menu{position:relative;display:inline-block}
 .row-menu>summary{list-style:none;cursor:pointer;user-select:none}
