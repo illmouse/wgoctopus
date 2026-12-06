@@ -34,7 +34,16 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import agent_images, api_tokens, bootstrap, service, settings_store, webauth, webui
+from . import (
+    agent_images,
+    api_tokens,
+    bootstrap,
+    service,
+    settings_store,
+    ssh_keys,
+    webauth,
+    webui,
+)
 from . import oidc as oidc_mod
 from . import service_users as users
 from . import setup as setup_mode
@@ -65,6 +74,7 @@ from .models import (
     PeerStats,
     Placement,
     Probe,
+    SshKey,
     User,
     UserInstanceAccess,
     UserRequest,
@@ -344,6 +354,7 @@ class NodePatch(Strict):
     wan_interface: str | None = None
     hop_ip: str | None = None
     backend_ip: str | None = None
+    ssh_key_id: int | None = Field(default=None, ge=1)  # stored only; not used for connections yet (roadmap 6a)
 
     @field_validator("ssh_public_key")
     @classmethod
@@ -820,6 +831,65 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             return api_tokens.token_json(api_tokens.revoke_token(s, token_id, actor, token, allow_no_auth))
         except api_tokens.TokenError as exc: token_error(exc)
 
+    def ssh_key_error(exc):
+        status = {"invalid": 422, "invalid_key": 422, "conflict": 409, "too_many_keys": 409, "locked": 409,
+                  "is_default": 409, "in_use": 409, "no_key_file": 409, "not_found": 404}[exc.code]
+        raise HTTPException(status, detail={"error": exc.code}) from None
+
+    def ssh_key_state():
+        snap = alert_settings.snapshot()
+        return {"id": snap.ssh_default_key_id, "locked": ssh_keys.default_locked(snap),
+                "env_key_file_configured": bool(snap.ssh_key_file),
+                "env_key_file_available": ssh_keys.env_file_available(snap)}
+
+    @web_router.get("/v1/ssh-keys", dependencies=[Depends(token_admin)])
+    def ssh_keys_list(s: Session = Depends(db)):
+        return ssh_keys.list_keys(s, alert_settings.ssh_default_key_id)
+
+    @web_router.get("/v1/ssh-keys/default", dependencies=[Depends(token_admin)])
+    def ssh_keys_default():
+        return ssh_key_state()
+
+    @web_router.put("/v1/ssh-keys/default")
+    def ssh_keys_set_default(body: dict, actor=Depends(token_admin)):
+        key_id = body.get("id")
+        if key_id is not None and (isinstance(key_id, bool) or not isinstance(key_id, int)):
+            raise HTTPException(422, detail={"error": "invalid"})
+        try:
+            ssh_keys.set_default(alert_settings, key_id, actor)
+        except ssh_keys.SshKeyError as exc: ssh_key_error(exc)
+        return ssh_key_state()
+
+    @web_router.post("/v1/ssh-keys", status_code=201)
+    def ssh_key_create(body: dict, actor=Depends(token_admin), s: Session = Depends(db)):
+        generate = body.get("generate")
+        private_key = body.get("private_key")
+        if generate is not None and not isinstance(generate, bool):
+            raise HTTPException(422, detail={"error": "invalid"})
+        if bool(generate) == (private_key is not None):  # exactly one of generate / private_key
+            raise HTTPException(422, detail={"error": "invalid"})
+        try:
+            if generate:
+                row = ssh_keys.generate_key(s, body.get("name"), actor, cipher)
+            else:
+                row = ssh_keys.import_key(s, body.get("name"), private_key, body.get("passphrase"), actor, cipher)
+        except ssh_keys.SshKeyError as exc: ssh_key_error(exc)
+        return ssh_keys.key_json(row, alert_settings.ssh_default_key_id)
+
+    @web_router.post("/v1/ssh-keys/import-file", status_code=201)
+    def ssh_key_import_file(body: dict, actor=Depends(token_admin), s: Session = Depends(db)):
+        try:
+            row = ssh_keys.import_env_file(s, body.get("name"), alert_settings.snapshot(), actor, cipher)
+        except ssh_keys.SshKeyError as exc: ssh_key_error(exc)
+        return ssh_keys.key_json(row, alert_settings.ssh_default_key_id)
+
+    @web_router.delete("/v1/ssh-keys/{key_id}", status_code=204)
+    def ssh_key_delete(key_id: int, actor=Depends(token_admin), s: Session = Depends(db)):
+        try:
+            ssh_keys.delete_key(s, key_id, actor, alert_settings.ssh_default_key_id)
+        except ssh_keys.SshKeyError as exc: ssh_key_error(exc)
+        return Response(status_code=204)
+
     @web_router.get("/v1/web-accounts", dependencies=[Depends(account_admin)])
     def web_accounts(s: Session = Depends(db)):
         return [account_json(a) for a in webauth.list_accounts(s)]
@@ -1033,6 +1103,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         return dict(id=n.id,name=n.name,ssh_host=n.ssh_host,ssh_port=n.ssh_port,ssh_user=n.ssh_user,
                     ssh_public_key=n.ssh_public_key,
                     ssh_private_key_set=bool(n.ssh_private_key_enc), ssh_password_set=bool(n.ssh_password_enc),
+                    ssh_key_id=n.ssh_key_id,
                     mgmt_mode=n.mgmt_mode,agent_port=n.agent_port,egress_interface=n.egress_interface,snat_ip=n.snat_ip,
                     protected=n.protected, provision=n.provision_options,
                     agent_version=n.agent_version, agent_image_id=n.agent_image_id,
@@ -1547,6 +1618,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             raise HTTPException(422, "hop nodes require wan_interface and hop_ip")
         if proposed["kind"] == "awg" and (proposed["wan_interface"] is not None or proposed["hop_ip"] is not None):
             raise HTTPException(422, "awg nodes cannot set wan_interface or hop_ip")
+        if body.get("ssh_key_id") is not None and s.get(SshKey, body["ssh_key_id"]) is None:
+            raise HTTPException(422, "unknown ssh_key_id")
         for k,v in body.items():
             if k == "agent_token":
                 n.agent_token_enc = cipher.encrypt(v)
@@ -1930,7 +2003,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 node_revisions=node_revisions,
                 node_revision_diff=node_revision_diff,
                 restore_node_revision=restore_web_revision,
-                unpin_node=unpin_web_node, env_token=lambda: token, allow_no_auth=allow_no_auth)
+                unpin_node=unpin_web_node, env_token=lambda: token, allow_no_auth=allow_no_auth,
+                live=alert_settings)
 
     app.state.setup = setup_state
     setup_mode.install(app, state=setup_state, sessions=sessions, sessions_store=app_web_sessions, live=alert_settings,

@@ -100,6 +100,7 @@ class Settings:
     ssh_watchdog_interval: float = 30
     fail2ban_ignoreip: tuple[str, ...] = ()
     client_endpoint_host: str | None = None
+    ssh_default_key_id: int | None = None  # last: the golden test builds Settings positionally
 
     @property
     def oidc_enabled(self):

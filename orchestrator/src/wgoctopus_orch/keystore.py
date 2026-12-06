@@ -33,6 +33,8 @@ ENCRYPTED_COLUMNS = (
     ("nodes", "agent_token_enc"),
     ("nodes", "ssh_private_key_enc"),
     ("nodes", "ssh_password_enc"),
+    ("ssh_keys", "private_key"),
+    ("ssh_keys", "passphrase"),
     ("peers", "private_key_enc"),
     ("peers", "preshared_key_enc"),
     ("node_revision_history", "encrypted_state"),

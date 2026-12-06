@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% from "_components.html" import page_header, data_table, form_field, form_actions, empty_state %}
+{% block title %}{{ t("ssh_keys.title") }} - wgoctopus{% endblock %}
+{% block body %}
+{% call page_header(t("ssh_keys.title"), t("ssh_keys.description")) %}{% endcall %}
+{% if error %}<div class="alert alert-danger" role="alert">{{ error }}</div>{% endif %}
+{% if locked %}<div class="alert alert-info" role="status">{{ t("ssh_keys.default_locked") }}</div>{% endif %}
+<section class="card"><div class="card-header"><h2 class="card-title">{{ t("ssh_keys.generate") }}</h2></div><div class="card-body">
+<form method="post" action="/ui/ssh-keys">
+<input type="hidden" name="_csrf" value="{{ info.csrf }}">
+<input type="hidden" name="mode" value="generate">
+{% call form_field(t("ssh_keys.name"), "name") %}<input class="form-control" name="name" maxlength="64" required>{% endcall %}
+{% call form_actions() %}<button class="btn btn-primary" type="submit">{{ t("ssh_keys.generate") }}</button>{% endcall %}
+</form></div></section>
+<section class="card"><div class="card-header"><h2 class="card-title">{{ t("ssh_keys.import") }}</h2></div><div class="card-body">
+<form method="post" action="/ui/ssh-keys" autocomplete="off">
+<input type="hidden" name="_csrf" value="{{ info.csrf }}">
+<input type="hidden" name="mode" value="import">
+{% call form_field(t("ssh_keys.name"), "import_name") %}<input class="form-control" name="name" maxlength="64" required>{% endcall %}
+{% call form_field(t("ssh_keys.private_key"), "private_key", t("ssh_keys.import_hint")) %}<textarea class="form-control" name="private_key" rows="6" spellcheck="false" autocomplete="off" required></textarea>{% endcall %}
+{% call form_field(t("ssh_keys.passphrase"), "passphrase") %}<input class="form-control" type="password" name="passphrase" autocomplete="off">{% endcall %}
+{% call form_actions() %}<button class="btn btn-primary" type="submit">{{ t("ssh_keys.import") }}</button>{% endcall %}
+</form></div></section>
+{% if file_available %}<section class="card"><div class="card-header"><h2 class="card-title">{{ t("ssh_keys.import_file") }}</h2></div><div class="card-body">
+<form method="post" action="/ui/ssh-keys/import-file">
+<input type="hidden" name="_csrf" value="{{ info.csrf }}">
+{% call form_field(t("ssh_keys.name"), "file_name", t("ssh_keys.import_file_hint")) %}<input class="form-control" name="name" maxlength="64" value="{{ default_name }}" required>{% endcall %}
+{% call form_actions() %}<button class="btn btn-outline-primary" type="submit">{{ t("ssh_keys.import_file") }}</button>{% endcall %}
+</form></div></section>{% endif %}
+{% if not locked and default_id is not none %}<form method="post" action="/ui/ssh-keys/default" class="mb-3"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="id" value=""><button class="btn btn-outline-secondary btn-sm">{{ t("ssh_keys.clear_default") }}</button></form>{% elif default_id is none and not locked %}<p class="text-secondary">{{ t("ssh_keys.no_default") }}</p>{% endif %}
+{% call data_table([t("ssh_keys.name"), t("ssh_keys.public_key"), t("ssh_keys.fingerprint"), t("ssh_keys.source"), t("ssh_keys.created"), t("ssh_keys.default"), t("common.actions")]) %}
+{% for key in keys %}<tr>
+<td data-label="{{ t('ssh_keys.name') }}">{{ key.name }}</td>
+<td data-label="{{ t('ssh_keys.public_key') }}"><code class="text-break">{{ key.public_key }}</code></td>
+<td data-label="{{ t('ssh_keys.fingerprint') }}"><code>{{ key.fingerprint }}</code></td>
+<td data-label="{{ t('ssh_keys.source') }}">{% if key.source == "generated" %}{{ t("ssh_keys.source.generated") }}{% else %}{{ t("ssh_keys.source.imported") }}{% endif %}</td>
+<td data-label="{{ t('ssh_keys.created') }}">{% if key.created_at %}<time data-relative-time="{{ key.created_at|iso_utc }}" title="{{ key.created_at|ts }}">{{ key.created_at|ts }}</time>{% else %}—{% endif %}</td>
+<td data-label="{{ t('ssh_keys.default') }}">{% if key.is_default %}{{ t("ssh_keys.is_default_badge") }}{% elif not locked %}<form method="post" action="/ui/ssh-keys/default"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="id" value="{{ key.id }}"><button class="btn btn-outline-secondary btn-sm">{{ t("ssh_keys.set_default") }}</button></form>{% else %}—{% endif %}</td>
+<td data-label="{{ t('common.actions') }}"><form method="post" action="/ui/ssh-keys/{{ key.id }}/delete" data-confirm-form="{{ t('ssh_keys.delete_confirm') }}"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-outline-danger btn-sm">{{ t("ssh_keys.delete") }}</button></form></td></tr>
+{% else %}<tr><td colspan="7">{{ empty_state(t("ssh_keys.empty"), t("ssh_keys.empty_description")) }}</td></tr>{% endfor %}
+{% endcall %}
+{% endblock %}

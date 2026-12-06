@@ -10,7 +10,7 @@ Design
   authentication therefore happen once per connect, not once per operation.
 * The cache key is the node id (or host/port/user for id-less nodes); a
   fingerprint of everything that influences the connection (host, port, user,
-  agent port, node key/password, global key file, passphrase file,
+  agent port, node key/password, global key file, passphrase file, database default key id,
   known_hosts, TOFU) is stored with the entry and a mismatch drops and
   re-dials the connection.
 * A per-node ``asyncio.Lock`` serialises connect/reconnect; concurrent callers
@@ -35,11 +35,11 @@ import os
 import random
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import asyncssh
 from sqlalchemy import select
 
+from . import ssh_keys
 from .config import Settings
 from .crypto import Crypto
 from .models import Node
@@ -84,11 +84,12 @@ class SshEntry:
 
 
 class SshPool:
-    def __init__(self, settings: Settings | None = None, crypto: Crypto | None = None, *,
+    def __init__(self, settings: Settings | None = None, crypto: Crypto | None = None, *, session_factory=None,
                  clock=time.monotonic, wall=time.time, random_fn=random.random,
                  backoff_min=BACKOFF_MIN, backoff_max=BACKOFF_MAX):
         self.settings = settings or Settings.from_env()
         self._crypto = crypto
+        self.session_factory = session_factory  # needed to read the database default SSH key
         self.clock, self.wall, self.random_fn = clock, wall, random_fn
         self.backoff_min, self.backoff_max = backoff_min, backoff_max
         self._entries: dict[object, SshEntry] = {}
@@ -123,7 +124,9 @@ class SshPool:
         return (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port,
                 getattr(node, "ssh_private_key_enc", None), getattr(node, "ssh_password_enc", None),
                 settings.ssh_key_file, key_mtime, settings.ssh_key_passphrase_file,
-                settings.ssh_known_hosts, settings.ssh_tofu)
+                settings.ssh_known_hosts, settings.ssh_tofu,
+                # key rows are immutable and ids are never reused, so the id identifies the key material
+                None if settings.ssh_key_file else getattr(settings, "ssh_default_key_id", None))
 
     @staticmethod
     def _alive(entry):
@@ -190,19 +193,15 @@ class SshPool:
     async def _dial(self, node):
         settings, crypto = self.settings, self.crypto
         from .transport import host_key_client  # late import: transport imports this module
-        passphrase = None
-        if settings.ssh_key_passphrase_file:
-            passphrase = Path(settings.ssh_key_passphrase_file).read_text().strip()
-        node_key = getattr(node, "ssh_private_key_enc", None)
         password_enc = getattr(node, "ssh_password_enc", None)
-        client_keys = [asyncssh.import_private_key(crypto.decrypt(node_key))] if node_key else settings.ssh_key_file
+        resolved = ssh_keys.resolve_client_key(node, settings, crypto, self.session_factory)
+        client_keys = [resolved.key] if resolved else None
         if not client_keys and not password_enc:
             raise ValueError("node SSH key or WGOCTOPUS_SSH_KEY_FILE is required")
         conn = await asyncssh.connect(
             node.ssh_host, port=node.ssh_port, username=node.ssh_user,
             client_keys=client_keys,
             password=crypto.decrypt(password_enc) if password_enc else None,
-            passphrase=passphrase,
             known_hosts=(), client_factory=host_key_client(node, settings),
             connect_timeout=settings.ssh_connect_timeout,
             keepalive_interval=settings.ssh_keepalive_interval,

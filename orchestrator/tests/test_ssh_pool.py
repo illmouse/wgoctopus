@@ -103,7 +103,9 @@ def setup(tmp_path, clock, dialer, fake_agent_factory):
     async def build(**settings_kw):
         agent, = await fake_agent_factory()
         dialer.agent_port = agent.port
-        settings = Settings(ssh_key_file="/unused", ssh_known_hosts=str(tmp_path / "kh"), ssh_tofu=True,
+        key_file = tmp_path / "id"
+        key_file.write_bytes(asyncssh.generate_private_key("ssh-ed25519").export_private_key())
+        settings = Settings(ssh_key_file=str(key_file), ssh_known_hosts=str(tmp_path / "kh"), ssh_tofu=True,
                             ssh_connect_timeout=.3, agent_request_timeout=3.0, **settings_kw)
         pool = SshPool(settings, CRYPTO, clock=lambda: clock.now, wall=lambda: clock.now + 5000,
                        random_fn=lambda: .5)

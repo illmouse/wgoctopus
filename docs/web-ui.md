@@ -57,6 +57,10 @@ Secrets (private keys, tokens, SSH keys) are never rendered in the UI; the peer 
 With no admin and no configured admin password (and the web UI on) the app shows `/setup`: token (from the log or `<data_dir>/setup.token`), username, password, confirm. Success creates the first admin, signs the browser in and closes setup permanently. Details, limits and the recovery CLI (`reset-admin`, `reset-token`): [configuration.md](configuration.md#zero-env-start-setup-mode-and-recovery-8a3-stages-3-4).
 
 
+### SSH keys
+
+Admin page `/ui/ssh-keys`: table (name, public key, fingerprint, source, created, default, delete with confirmation), a generate form (ed25519, name only), an import form (name, private key, optional passphrase; validated, encrypted, never shown again, never echoed back on errors) and "make default"/"clear default" buttons. The button "Import from key file" appears only when `WGOCTOPUS_SSH_KEY_FILE` is set and the file exists, and copies the file into the database only when clicked. While `WGOCTOPUS_SSH_KEY_FILE` is set it takes precedence and the default cannot be changed (the page says so). Deleting the default key or a key referenced by a node is refused. REST and resolution order: [configuration.md](configuration.md#ssh-keys-in-the-database-8a4-part-2-implemented).
+
 ### API tokens
 
 Admin page `/ui/api-tokens`: table (name, prefix, created, last used, expiry, status, source; the env token appears as a locked entry), create form (name, optional expiry in days) and a revoke button with confirmation. The creation response renders the page once with the plaintext token (`Cache-Control: no-store`, no redirect, never in a URL, flash or log); reloading never shows it again. REST: `GET /v1/api-tokens`, `POST /v1/api-tokens` `{name, expires_in_days?}` (201, plaintext in `token` once), `DELETE /v1/api-tokens/{id}` (revoke, idempotent; 409 `last_token` for the last active token without an env token). Details: [configuration.md](configuration.md#api-token-without-env).
@@ -98,7 +102,7 @@ users:                      # bot users
   - {username: alice, role: admin}
 ```
 
-Rules: strict schema validation runs before writes; re-applying unchanged data is a no-op; imported private keys are only accepted through the offline import CLI. Node entries also accept `protected: true` and `provision: {...}` (options listed in api.md, `auto: true` provisions the node at start). The SSH key used by the orchestrator is global (`WGOCTOPUS_SSH_KEY_FILE`, host keys via known_hosts or `WGOCTOPUS_SSH_TOFU`); the agent image comes from `WGOCTOPUS_AGENT_IMAGE` or the `image`/`image_archive` options.
+Rules: strict schema validation runs before writes; re-applying unchanged data is a no-op; imported private keys are only accepted through the offline import CLI. Node entries also accept `protected: true` and `provision: {...}` (options listed in api.md, `auto: true` provisions the node at start). The SSH key used by the orchestrator is global (`WGOCTOPUS_SSH_KEY_FILE` or the default key in `/ui/ssh-keys`, host keys via known_hosts or `WGOCTOPUS_SSH_TOFU`); the agent image comes from `WGOCTOPUS_AGENT_IMAGE` or the `image`/`image_archive` options.
 
 ## Host provisioning over SSH
 

@@ -388,7 +388,7 @@ def build_reconciler(settings, session_factory=None, pull_server=None):
         session_factory = make_session_factory(make_engine())
     from .ssh_pool import SshPool
     from .transport import RoutingTransport
-    pool = SshPool(settings) if settings.transport == "ssh" else None
+    pool = SshPool(settings, session_factory=session_factory) if settings.transport == "ssh" else None
     reconciler = Reconciler(session_factory, lambda _node: RoutingTransport(settings, pull_server, pool=pool), settings)
     reconciler.ssh_pool = pool
     return reconciler

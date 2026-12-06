@@ -64,6 +64,8 @@ class Node(Base):
     ssh_private_key_enc: Mapped[str | None] = mapped_column(Text)
     ssh_public_key: Mapped[str | None] = mapped_column(Text)
     ssh_password_enc: Mapped[str | None] = mapped_column(Text)
+    # Reserved for per-node key selection (roadmap 6a); stored and exposed, not used in key resolution yet.
+    ssh_key_id: Mapped[int | None] = mapped_column(ForeignKey("ssh_keys.id", ondelete="RESTRICT"), index=True)
     pull_public_key: Mapped[str | None] = mapped_column(Text)
     protected: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     provision_options: Mapped[dict | None] = mapped_column(JSON)
@@ -231,6 +233,21 @@ class ApiToken(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SshKey(Base):
+    """A management SSH key kept in the database; the private key and passphrase are encrypted."""
+    __tablename__ = "ssh_keys"
+    __table_args__ = ({"sqlite_autoincrement": True},)  # ids are never reused, so an id identifies key material
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    public_key: Mapped[str] = mapped_column(Text, nullable=False)
+    private_key: Mapped[str] = mapped_column(Text, nullable=False)  # encrypted
+    passphrase: Mapped[str | None] = mapped_column(Text)  # encrypted
+    fingerprint: Mapped[str] = mapped_column(String, nullable=False)
+    source: Mapped[str] = mapped_column(String, nullable=False)  # generated | imported
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+    created_by: Mapped[str] = mapped_column(String, nullable=False)
 
 
 class SettingHistory(Base):

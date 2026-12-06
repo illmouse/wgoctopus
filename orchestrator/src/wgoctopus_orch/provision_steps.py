@@ -7,6 +7,7 @@ from pathlib import Path
 
 import asyncssh
 
+from . import ssh_keys
 from .provision import ProvisionError, Step
 
 AGENT_DIR = "/etc/wgoctopus"
@@ -109,12 +110,10 @@ async def mgmt_user(ctx):
             ctx.node.ssh_user = original_user
     ctx.extra["new_ssh_user"] = name
     # Keep bootstrap access until the per-node key has been proven usable.
-    if ctx.settings.ssh_key_file:
-        bootstrap_key = asyncssh.import_private_key(
-            Path(ctx.settings.ssh_key_file).read_bytes(),
-            passphrase=(Path(ctx.settings.ssh_key_passphrase_file).read_text().strip()
-                        if ctx.settings.ssh_key_passphrase_file else None),
-        )
+    loader = ctx.global_key_loader or (lambda: ssh_keys.resolve_global_key(ctx.settings))
+    bootstrap = loader()
+    if bootstrap is not None:
+        bootstrap_key = bootstrap.key
         keypart = bootstrap_key.export_public_key().decode().split()[1]
         user = shlex.quote(ctx.node.ssh_user)
         key = shlex.quote(keypart)

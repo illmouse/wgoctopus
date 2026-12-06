@@ -143,15 +143,26 @@ class LiveSettings:
             changed = self._swap(self._build(rows))
         self._notify(changed)
 
-    def write(self, key: str, value, actor: str, source: str = "db"):
-        """Validate and store a value, then swap the snapshot. Raises Locked, NotEditable or ValueError."""
-        self._mutate(lambda session: settings_store.set_value(
-            session, key, value, actor, source, crypto=self._crypto, env=self._env))
+    def write(self, key: str, value, actor: str, source: str = "db", also=None):
+        """Validate and store a value, then swap the snapshot. Raises Locked, NotEditable or ValueError.
 
-    def delete(self, key: str, actor: str, source: str = "db") -> bool:
-        """Reset a key to its default. Returns False when nothing was stored."""
-        return self._mutate(lambda session: settings_store.delete_value(
-            session, key, actor, source, env=self._env))
+        ``also(session)`` runs in the same transaction (an audit event, a referential check); raising rolls back.
+        """
+        def action(session):
+            result = settings_store.set_value(session, key, value, actor, source, crypto=self._crypto, env=self._env)
+            if also is not None:
+                also(session)
+            return result
+        self._mutate(action)
+
+    def delete(self, key: str, actor: str, source: str = "db", also=None) -> bool:
+        """Reset a key to its default. Returns False when nothing was stored (``also`` then does not run)."""
+        def action(session):
+            removed = settings_store.delete_value(session, key, actor, source, env=self._env)
+            if removed and also is not None:
+                also(session)
+            return removed
+        return self._mutate(action)
 
     def _mutate(self, action):
         if self._sessions is None:

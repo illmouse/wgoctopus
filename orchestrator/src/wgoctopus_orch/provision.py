@@ -9,6 +9,7 @@ from typing import Protocol
 import asyncssh
 from sqlalchemy import select
 
+from . import ssh_keys
 from .models import Event, Node, ProvisionJob, ProvisionStep, now_utc
 from .transport import host_key_client
 
@@ -84,19 +85,18 @@ class SshExecutor:
             await conn.wait_closed()
 
 
-async def open_executor(node, settings, crypto=None):
-    passphrase = Path(settings.ssh_key_passphrase_file).read_text().strip() if settings.ssh_key_passphrase_file else None
-    node_key = getattr(node, "ssh_private_key_enc", None)
+async def open_executor(node, settings, crypto=None, session_factory=None):
     password_enc = getattr(node, "ssh_password_enc", None)
-    if (node_key or password_enc) and crypto is None:
+    if (getattr(node, "ssh_private_key_enc", None) or password_enc or session_factory is not None) and crypto is None:
         from .crypto import Crypto
         crypto = Crypto()
-    client_keys = [asyncssh.import_private_key(crypto.decrypt(node_key))] if node_key else settings.ssh_key_file
-    if not client_keys and not getattr(node, "ssh_password_enc", None):
+    resolved = ssh_keys.resolve_client_key(node, settings, crypto, session_factory)
+    client_keys = [resolved.key] if resolved else None
+    if not client_keys and not password_enc:
         raise ProvisionError("node SSH credentials are required")
     conn = await asyncssh.connect(node.ssh_host, port=node.ssh_port, username=node.ssh_user,
         client_keys=client_keys, password=(crypto.decrypt(password_enc) if password_enc else None),
-        passphrase=passphrase, known_hosts=(),
+        known_hosts=(),
         client_factory=host_key_client(node, settings), connect_timeout=settings.ssh_connect_timeout)
     return SshExecutor(conn, node.ssh_user != "root", crypto)
 
@@ -112,6 +112,7 @@ class StepContext:
     extra: dict = field(default_factory=dict)
     _lines: list[str] = field(default_factory=list, repr=False)
     save_ssh_key: object | None = field(default=None, repr=False)
+    global_key_loader: object | None = field(default=None, repr=False)
 
     def log(self, msg):
         self._lines.append(redact(str(msg), self.secrets))
@@ -207,7 +208,7 @@ class ProvisionRunner:
             node_obj = SimpleNamespace(**snapshot)
             with self.session_factory() as s:
                 token = self.crypto.decrypt(s.get(Node, snapshot["id"]).agent_token_enc)
-            executor = (self.executor_factory(node_obj, self.settings, self.crypto)
+            executor = (self.executor_factory(node_obj, self.settings, self.crypto, self.session_factory)
                         if self.executor_factory is open_executor
                         else self.executor_factory(node_obj, self.settings))
             if asyncio.iscoroutine(executor) or isinstance(executor, asyncio.Future):
@@ -227,7 +228,9 @@ class ProvisionRunner:
                 extra["ssh_password"] = self.crypto.decrypt(snapshot["ssh_password_enc"])
             ctx = StepContext(node_obj, self.settings, executor, options, token,
                               [token, extra.get("ssh_private_key", ""), extra.get("ssh_password", "")], extra,
-                              save_ssh_key=save_ssh_key)
+                              save_ssh_key=save_ssh_key,
+                              global_key_loader=lambda: ssh_keys.resolve_global_key(
+                                  self.settings, self.crypto, self.session_factory))
             for seq, step in enumerate(self.steps):
                 with self.session_factory.begin() as s:
                     row = s.scalar(select(ProvisionStep).where(ProvisionStep.job_id == job_id, ProvisionStep.seq == seq))

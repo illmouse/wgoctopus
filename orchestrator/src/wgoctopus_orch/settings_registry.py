@@ -124,6 +124,16 @@ def _ssh_numeric(kind):
     return parse
 
 
+def _key_id(raw):
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError("WGOCTOPUS_SSH_DEFAULT_KEY_ID must be a positive integer") from exc
+    if value < 1:
+        raise ValueError("WGOCTOPUS_SSH_DEFAULT_KEY_ID must be a positive integer")
+    return value
+
+
 def _chat_id(raw):
     chat_ids = [value.strip() for value in raw.split(",")]
     if not all(chat_ids):
@@ -210,6 +220,8 @@ SPECS: tuple[Spec, ...] = (
     _s("ssh_key_file", "path", group="ssh", restart_required=True, parse=_str, description="SSH private key file."),
     _s("ssh_key_passphrase_file", "path", group="ssh", restart_required=True, parse=_str,
        description="File with the SSH key passphrase."),
+    _s("ssh_default_key_id", "int", None, parse=_key_id, cls="B", group="ssh",
+       description="Id of the SSH key in the database used as the default management key."),
     _s("ssh_known_hosts", "path", group="ssh", restart_required=True, parse=_str, description="known_hosts file."),
     _s("ssh_tofu", "bool", False, parse=_lower_bool, group="ssh", restart_required=True,
        description="Trust host keys on first use."),

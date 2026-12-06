@@ -18,7 +18,16 @@ from qrcode.image.svg import SvgPathImage
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from . import agent_images, api_tokens, awgcps, awgparams, service, service_users, webauth
+from . import (
+    agent_images,
+    api_tokens,
+    awgcps,
+    awgparams,
+    service,
+    service_users,
+    ssh_keys,
+    webauth,
+)
 from .device_stats import format_bytes, handshake_age
 from .i18n import pick_language, set_language, t
 from .i18n.en.fleet import (
@@ -76,6 +85,7 @@ def nav_items(role):
     if role == "admin":
         items.append(("/ui/agent-images", t("agent_images.title")))
         items.append(("/ui/api-tokens", t("py.nav_api_tokens")))
+        items.append(("/ui/ssh-keys", t("py.nav_ssh_keys")))
     return items
 
 
@@ -266,7 +276,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
           failovers, failover_info, requests, bootstrap_info, save_failover_settings=None, crypto=None, kick=None,
           revoke_account=None, refresh_peer_stats=None, peer_stats=None, node_revisions=None,
           node_revision_diff=None, restore_node_revision=None, unpin_node=None, enabled=lambda: True, password_locked=lambda username: False,
-          env_token=lambda: None, allow_no_auth=False):
+          env_token=lambda: None, allow_no_auth=False, live=None):
     """Register UI routes.
 
     `lookup(cookie)` returns a session info or None; `status(session)` is the fleet summary;
@@ -1424,6 +1434,95 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 return message(request, info, 404, t("api_tokens.not_found"))
             return api_tokens_view(request, info, 409, error=t("api_tokens.last_token"))
         return RedirectResponse("/ui/api-tokens", status_code=303, headers=SECURITY_HEADERS)
+
+    SSH_KEY_ERRORS = {"invalid": ("ssh_keys.invalid", 422), "invalid_key": ("ssh_keys.invalid_key", 422),
+                      "conflict": ("ssh_keys.duplicate", 409), "too_many_keys": ("ssh_keys.too_many", 409),
+                      "locked": ("ssh_keys.locked", 409), "is_default": ("ssh_keys.is_default", 409),
+                      "in_use": ("ssh_keys.in_use", 409), "no_key_file": ("ssh_keys.no_key_file", 409),
+                      "not_found": ("ssh_keys.not_found", 404)}
+
+    def ssh_keys_view(request, info, status_code=200, error=None, notice=None):
+        snap = live.snapshot()
+        with sessions() as s:
+            keys = ssh_keys.list_keys(s, snap.ssh_default_key_id)
+        return render("ssh_keys.html", request, info, status_code=status_code, keys=keys, error=error, notice=notice,
+                      default_id=snap.ssh_default_key_id, locked=ssh_keys.default_locked(snap),
+                      file_available=ssh_keys.env_file_available(snap), default_name=ssh_keys.DEFAULT_FILE_KEY_NAME)
+
+    def ssh_keys_error(request, info, exc):
+        key, status = SSH_KEY_ERRORS.get(exc.code, ("ssh_keys.invalid", 422))
+        return ssh_keys_view(request, info, status, error=t(key))  # never echoes submitted key material
+
+    async def ssh_key_form(request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return info, None, denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return info, None, Response(status_code=403, headers=SECURITY_HEADERS)
+        return info, form, None
+
+    @app.get("/ui/ssh-keys", include_in_schema=False)
+    def ssh_keys_page(request: Request):
+        info, denied = check(request, "admin")
+        if denied:
+            return denied
+        return ssh_keys_view(request, info)
+
+    @app.post("/ui/ssh-keys", include_in_schema=False)
+    async def ssh_key_create(request: Request):
+        info, form, denied = await ssh_key_form(request)
+        if denied:
+            return denied
+        try:
+            with sessions.begin() as s:
+                if form.get("mode") == "import":
+                    ssh_keys.import_key(s, str(form.get("name", "")), str(form.get("private_key", "")),
+                                        str(form.get("passphrase", "")) or None, info.username, crypto)
+                else:
+                    ssh_keys.generate_key(s, str(form.get("name", "")), info.username, crypto)
+        except ssh_keys.SshKeyError as exc:
+            return ssh_keys_error(request, info, exc)
+        return RedirectResponse("/ui/ssh-keys", status_code=303, headers=SECURITY_HEADERS)
+
+    @app.post("/ui/ssh-keys/import-file", include_in_schema=False)
+    async def ssh_key_import_file(request: Request):
+        info, form, denied = await ssh_key_form(request)
+        if denied:
+            return denied
+        try:
+            with sessions.begin() as s:
+                ssh_keys.import_env_file(s, str(form.get("name", "")).strip() or None, live.snapshot(),
+                                         info.username, crypto)
+        except ssh_keys.SshKeyError as exc:
+            return ssh_keys_error(request, info, exc)
+        return RedirectResponse("/ui/ssh-keys", status_code=303, headers=SECURITY_HEADERS)
+
+    @app.post("/ui/ssh-keys/default", include_in_schema=False)
+    async def ssh_key_default(request: Request):
+        info, form, denied = await ssh_key_form(request)
+        if denied:
+            return denied
+        raw = str(form.get("id", "")).strip()
+        try:
+            ssh_keys.set_default(live, int(raw) if raw else None, info.username)
+        except ValueError:
+            return ssh_keys_view(request, info, 422, error=t("ssh_keys.invalid"))
+        except ssh_keys.SshKeyError as exc:
+            return ssh_keys_error(request, info, exc)
+        return RedirectResponse("/ui/ssh-keys", status_code=303, headers=SECURITY_HEADERS)
+
+    @app.post("/ui/ssh-keys/{key_id}/delete", include_in_schema=False)
+    async def ssh_key_delete(key_id: int, request: Request):
+        info, _form, denied = await ssh_key_form(request)
+        if denied:
+            return denied
+        try:
+            with sessions.begin() as s:
+                ssh_keys.delete_key(s, key_id, info.username, live.snapshot().ssh_default_key_id)
+        except ssh_keys.SshKeyError as exc:
+            return ssh_keys_error(request, info, exc)
+        return RedirectResponse("/ui/ssh-keys", status_code=303, headers=SECURITY_HEADERS)
 
     @app.get("/ui/agent-images", include_in_schema=False)
     def agent_images_page(request: Request):
