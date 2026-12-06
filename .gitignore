@@ -24,3 +24,6 @@ orchestrator/**/__pycache__/
 # Build output
 build/
 dist/
+
+# first-run setup token written by the orchestrator (secret)
+setup.token

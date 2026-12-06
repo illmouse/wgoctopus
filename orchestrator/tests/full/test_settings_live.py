@@ -164,6 +164,7 @@ def test_events_carry_no_values_and_secrets_do_not_leak(db, crypto):
         assert "super-secret" not in dump
 
 
+@pytest.mark.slow
 def test_concurrent_reads_while_writing(db, crypto):
     settings = live(db, crypto)
     errors, stop = [], threading.Event()

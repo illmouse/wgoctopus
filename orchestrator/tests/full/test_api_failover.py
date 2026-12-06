@@ -182,6 +182,7 @@ async def test_failover_responses_exclude_secret_material(session, fake_agent_fa
 
 
 @pytest.mark.asyncio
+@pytest.mark.slow
 async def test_failover_loop_creates_proposal(session, fake_agent_factory, crypto, monkeypatch):
     client, sessions, rec, active, _, _, _, standby, probe = await _setup(
         session, fake_agent_factory, crypto, monkeypatch)

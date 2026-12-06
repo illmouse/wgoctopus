@@ -1,4 +1,5 @@
 import os
+import shutil
 
 import pytest
 import pytest_asyncio
@@ -10,6 +11,31 @@ from wgoctopus_orch.crypto import Crypto
 from wgoctopus_orch.db import make_engine, make_session_factory, upgrade_to_head
 
 os.environ.setdefault("USER", "tester")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _migrated_template_db(tmp_path_factory):
+    """Run the full migration chain once; later `upgrade head` on a missing file copies the result."""
+    from alembic import command
+
+    real_upgrade = command.upgrade
+    template = tmp_path_factory.mktemp("tpl") / "template.db"
+
+    def upgrade(config, revision, *args, **kwargs):
+        url = config.get_main_option("sqlalchemy.url") or ""
+        prefix = "sqlite:///"
+        target = url[len(prefix):] if url.startswith(prefix) else None
+        if revision != "head" or not target or target == ":memory:" or os.path.exists(target):
+            return real_upgrade(config, revision, *args, **kwargs)
+        if not template.exists():
+            config.set_main_option("sqlalchemy.url", f"{prefix}{template}")
+            real_upgrade(config, "head")
+            config.set_main_option("sqlalchemy.url", url)
+        shutil.copyfile(template, target)
+
+    command.upgrade = upgrade
+    yield
+    command.upgrade = real_upgrade
 
 
 @pytest.fixture

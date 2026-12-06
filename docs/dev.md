@@ -22,7 +22,8 @@ Run these sequentially. Each `*-test` and `*-lint` target runs in Docker (Python
 
 ```sh
 make agent-test
-make orch-test   # pytest with migrations and coverage; fails below 85%
+make orch-test   # fast pytest (-m "not slow"), no coverage gate
+make orch-test-full   # all tests with migrations and coverage; fails below 85%
 make orch-lint
 make bot-test    # pytest with coverage; fails below 85%
 make bot-lint
