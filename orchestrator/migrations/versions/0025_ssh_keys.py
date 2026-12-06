@@ -29,16 +29,13 @@ def upgrade():
         sa.Column("created_by", sa.String(), nullable=False),
         sqlite_autoincrement=True,
     )
-    with op.batch_alter_table("nodes", naming_convention={"fk": "%(table_name)s_%(column_0_name)s_fkey"}) as batch:
-        batch.add_column(sa.Column("ssh_key_id", sa.Integer(), nullable=True))
-        batch.create_foreign_key("fk_nodes_ssh_key_id_ssh_keys", "ssh_keys", ["ssh_key_id"], ["id"],
-                                 ondelete="RESTRICT")
-        batch.create_index("ix_nodes_ssh_key_id", ["ssh_key_id"])
+    # Plain ALTER, not batch_alter_table: a batch rebuild drops `nodes`, and with foreign_keys=ON the
+    # ON DELETE CASCADE children (revisions, observed state, placements, provision jobs) are wiped.
+    op.execute("ALTER TABLE nodes ADD COLUMN ssh_key_id INTEGER REFERENCES ssh_keys(id) ON DELETE RESTRICT")
+    op.create_index("ix_nodes_ssh_key_id", "nodes", ["ssh_key_id"])
 
 
 def downgrade():
-    with op.batch_alter_table("nodes", naming_convention={"fk": "%(table_name)s_%(column_0_name)s_fkey"}) as batch:
-        batch.drop_index("ix_nodes_ssh_key_id")
-        batch.drop_constraint("fk_nodes_ssh_key_id_ssh_keys", type_="foreignkey")
-        batch.drop_column("ssh_key_id")
+    op.drop_index("ix_nodes_ssh_key_id", table_name="nodes")
+    op.execute("ALTER TABLE nodes DROP COLUMN ssh_key_id")
     op.drop_table("ssh_keys")
