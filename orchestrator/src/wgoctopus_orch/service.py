@@ -92,6 +92,18 @@ def validate_endpoint_host(value):
         raise ValueError("invalid endpoint_host") from None
 
 
+def check_endpoint_host(session, instance_id, value):
+    """Validated endpoint; with hop links it must be the IP of one of the linked hops, else clients bypass the hop."""
+    value = validate_endpoint_host(value)
+    hops = [ip for ip in session.scalars(select(Node.hop_ip).join(HopLink, HopLink.hop_id == Node.id)
+                                         .where(HopLink.instance_id == instance_id)) if ip]
+    if value and hops:
+        host = value.rsplit(":", 1)[0] if value.count(":") == 1 and value.rsplit(":", 1)[1].isdigit() else value
+        if host not in hops:
+            raise ValueError("endpoint_host must be the hop IP of a linked hop: " + ", ".join(hops))
+    return value
+
+
 def _ip_list(value, parser, field):
     if value is None:
         return None

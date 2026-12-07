@@ -1240,3 +1240,18 @@ def test_node_create_form_hop_fields(ui):
     assert all(client.get(f"/ui/nodes/{i}").status_code == 200 for i in ids)
     page = client.get("/ui/nodes/new").text
     assert 'name="wan_interface"' in page and 'name="backend_ip"' in page
+
+
+def test_instance_endpoint_must_be_hop_ip_when_linked(ui):
+    client, sessions = ui
+    instance, _a, _b = make_instance(client)
+    hop = add_node(client, "hop-ep", kind="hop", hop_ip="10.0.0.1", wan_interface="eth0")
+    login(client)
+    csrf = {"_csrf": csrf_of(client)["X-CSRF-Token"]}
+    url = f"/ui/instances/{instance['id']}/endpoint"
+    assert client.post(url, data=csrf | {"endpoint_host": "203.0.113.5"}).status_code == 303
+    assert client.post("/ui/failover/links", data=csrf | {"hop_id": str(hop["id"]), "instance_id": str(instance["id"])}).status_code == 303
+    assert client.post(url, data=csrf | {"endpoint_host": "203.0.113.5"}).status_code == 422
+    assert client.post(url, data=csrf | {"endpoint_host": "10.0.0.1:51820"}).status_code == 303
+    with sessions() as s:
+        assert s.get(Instance, instance["id"]).endpoint_host == "10.0.0.1:51820"

@@ -18,6 +18,8 @@ S = {
     "instance.connection_details": "Connection details",
     "instance.public_key": "Public key",
     "instance.endpoint_host": "Endpoint host",
+    "instance.endpoint_saved": "Endpoint saved",
+    "instance.endpoint_hint": "Address clients put in their configs (host or host:port). With a hop link it must be the hop IP, otherwise clients bypass the hop and failover does not help them. Already issued client configs keep the old value.",
     "instance.awg_version_mtu": "AWG version / MTU",
     "instance.egress_snat": "Egress / SNAT",
     "instance.client_dns": "Client DNS",

@@ -1424,11 +1424,12 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         i=s.get(Instance,ident)
         if not i: raise HTTPException(404,"unknown instance")
         changes = body.model_dump(exclude_unset=True)
-        for key, validator in (("endpoint_host", service.validate_endpoint_host),
+        for key, validator in (("endpoint_host", lambda v: service.check_endpoint_host(s, ident, v)),
                                ("client_dns", service.validate_client_dns),
                                ("client_allowed_ips", service.validate_client_allowed_ips)):
             if key in changes:
-                changes[key] = validator(changes[key])
+                try: changes[key] = validator(changes[key])
+                except ValueError as exc: raise HTTPException(422, str(exc)) from None
         if changes.get("snat_ip"): service.check_instance_snat(s, ident, changes["snat_ip"])
         for k,v in changes.items(): setattr(i,k,v)
         nodes=placed_nodes(s,ident); s.flush()

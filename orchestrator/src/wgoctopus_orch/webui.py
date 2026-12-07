@@ -1391,6 +1391,24 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         except (ValueError, TypeError):
             return render("_error.html", request, info, text=t("py.invalid_placement_details"))
 
+    @app.post("/ui/instances/{instance_id}/endpoint", include_in_schema=False)
+    async def instance_endpoint(instance_id: int, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = {key: values[0] for key, values in parse_qs((await request.body()).decode("utf-8", "replace")).items()}
+        if not webauth.check_csrf(info, request.headers.get("x-csrf-token") or form.get("_csrf")):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            with sessions.begin() as s:
+                instance = s.get(Instance, instance_id)
+                if instance is None:
+                    raise ValueError("unknown instance")
+                instance.endpoint_host = service.check_endpoint_host(s, instance_id, str(form.get("endpoint_host", "")).strip() or None)
+            return Response(status_code=303, headers={**SECURITY_HEADERS, "Location": f"/ui/instances/{instance_id}"})
+        except ValueError as exc:
+            return message(request, info, 422, str(exc))
+
     @app.get("/ui/instances/{instance_id}", include_in_schema=False)
     def instance_page(instance_id: int, request: Request, offset: int = 0):
         info, denied = check(request, "user")
