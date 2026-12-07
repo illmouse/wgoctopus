@@ -927,7 +927,9 @@ def test_failover_ui_probe_and_link_crud(ui):
     assert client.post("/ui/failover/links", data=link).status_code == 303
     with sessions() as s:
         assert s.scalar(select(HopLink).where(HopLink.hop_id == hop["id"])) is not None
-    probe = link | {"runner_node_id": str(node_a["id"])}
+    assert client.post("/ui/failover/probes", data=link | {"runner_node_id": str(node_a["id"])}).status_code == 400
+    runner = add_node(client, "runner-ui")
+    probe = link | {"runner_node_id": str(runner["id"])}
     assert client.post("/ui/failover/probes", data=probe).status_code == 303
     with sessions() as s:
         probe_id = s.scalar(select(Probe.id).where(Probe.hop_id == hop["id"]))

@@ -405,6 +405,8 @@ def place(session: Session, instance_id, node_id, role="active", weight=1, crypt
         node = session.get(Node, node_id)
         if node is not None and node.kind == "hop":
             raise ValueError("cannot place an instance on a hop node")
+        if session.scalar(select(Probe.id).where(Probe.instance_id == instance_id, Probe.runner_node_id == node_id)):
+            raise ValueError("node runs a probe of this instance; it cannot also host the instance")
         placement = Placement(instance_id=instance_id, node_id=node_id, role=role, weight=weight)
         session.add(placement)
         session.flush()
@@ -441,6 +443,10 @@ def create_probe(session: Session, hop_id, instance_id, runner_node_id, *, crypt
         runner = session.get(Node, runner_node_id)
         if runner is None or runner.kind != "awg" or not runner.enabled:
             raise ValueError("probe runner must be an enabled awg node")
+        if session.scalar(select(Placement.id).where(
+            Placement.instance_id == instance_id, Placement.node_id == runner_node_id
+        )) is not None:
+            raise ValueError("probe runner must not host the instance (it would test itself)")
         if session.scalar(select(Probe.id).where(
             Probe.hop_id == hop_id, Probe.instance_id == instance_id
         )) is not None:

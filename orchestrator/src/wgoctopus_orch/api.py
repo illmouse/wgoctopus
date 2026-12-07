@@ -1452,7 +1452,9 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if not s.get(Node, node_id): raise HTTPException(404,"unknown node")
         p=s.scalar(select(Placement).where(Placement.instance_id==ident,Placement.node_id==node_id))
         if p: p.role=body.get("role","active"); p.weight=body.get("weight",1); s.flush(); service.bump_revision(s,node_id,cipher)
-        else: p=service.place(s,ident,node_id,body.get("role","active"),body.get("weight",1),cipher)
+        else:
+            try: p=service.place(s,ident,node_id,body.get("role","active"),body.get("weight",1),cipher)
+            except ValueError as exc: raise HTTPException(422,str(exc)) from None
         kick(s,[node_id]); return dict(instance_id=ident,node_id=node_id,role=p.role,weight=p.weight)
 
     @app.delete("/v1/instances/{ident}/placements/{node_id}",dependencies=[Depends(auth)],status_code=204)
