@@ -7,6 +7,7 @@ The single-process FastAPI service is mounted under `/v1`. Supply `Authorization
 | Method/path | Purpose |
 |---|---|
 | POST/GET `/v1/instances`; GET/PATCH/DELETE `/v1/instances/{id}` | Instance lifecycle; patch allows mtu, egress_interface, snat_ip only |
+| GET/POST `/v1/nodes/{id}/addresses`; PATCH/DELETE `/v1/nodes/{id}/addresses/{addr_id}` | Registered node IPs (multi-IP, stage 1). POST body `{address, prefix_len?, interface?, mode? (static\|dynamic\|unknown, default static), gateway?, note?}`; response adds `id, node_id, source, state, created_at`. Rejects invalid/loopback/multicast/unspecified/link-local addresses (422) and duplicates per node (409). DELETE returns 409 while the address is the `snat_ip` of the node or one of its instances. PATCH changes everything except `address`. Node create also takes `addresses: [...]`; node responses include `addresses`. Once a node has registered addresses, `snat_ip` on the node (POST/PATCH) and on its instances (PATCH) must be one of them (422), otherwise `snat_ip` stays free-form. Audit events `node.address_added/updated/deleted`. |
 | GET `/v1/bootstrap`; POST `/v1/bootstrap/apply` | Bootstrap status and admin-authenticated transactional apply (`{"dry_run":true}` or inline `{"document":{...}}`); validation errors return JSON-pointer paths. |
 | POST `/v1/nodes/{id}/provision`; GET `/v1/provision/jobs[?node_id=]`, `/v1/provision/jobs/{id}`; POST `/v1/provision/jobs/{id}/cancel` | Host provisioning over SSH, see below. |
 

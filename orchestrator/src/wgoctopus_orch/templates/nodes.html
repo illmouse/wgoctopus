@@ -21,6 +21,7 @@
     {% call form_field(t("nodes.agent_port"), "agent_port") %}<input class="form-control" id="agent_port" name="agent_port" type="number" min="1" max="65535" value="18080">{% endcall %}
     <label class="form-check mb-3"><input class="form-check-input" id="harden" type="checkbox" name="harden" checked><span class="form-check-label">{{ t("nodes.harden_hint") }}</span></label>
     {% call form_field(t("nodes.kind"), "kind") %}<select class="form-select" id="kind" name="kind"><option>awg</option><option>hop</option></select>{% endcall %}
+    {% call form_field(t("nodes.addresses"), "addresses", t("nodes.addresses_hint")) %}<textarea class="form-control" id="addresses" name="addresses" rows="3" placeholder="203.0.113.5/24"></textarea>{% endcall %}
     <label class="form-check mb-3"><input class="form-check-input" id="enabled" type="checkbox" name="enabled" checked><span class="form-check-label">{{ t("nodes.enabled") }}</span></label>
   {% call form_actions() %}<button type="submit" class="btn btn-primary">{{ t("nodes.create") }}</button>{% endcall %}
 </form>

@@ -150,6 +150,23 @@ class RefsIn(Strict):
     refs: list[tuple[int, int]]
 
 
+class AddressIn(Strict):
+    address: str
+    prefix_len: int | None = Field(default=None, ge=0, le=128)
+    interface: str | None = None
+    mode: str = Field(default="static", pattern="^(static|dynamic|unknown)$")
+    gateway: str | None = None
+    note: str | None = None
+
+
+class AddressPatch(Strict):
+    prefix_len: int | None = Field(default=None, ge=0, le=128)
+    interface: str | None = None
+    mode: str | None = Field(default=None, pattern="^(static|dynamic|unknown)$")
+    gateway: str | None = None
+    note: str | None = None
+
+
 class InstanceIn(Strict):
     name: str = Field(pattern=r"^[a-z][a-z0-9-]{0,14}$")
     listen_port: int = Field(ge=1, le=65535)
@@ -282,6 +299,7 @@ class NodeIn(Strict):
     backend_ip: str | None = None
     protected: bool = False
     provision: dict | None = None
+    addresses: list[AddressIn] | None = None
 
     @field_validator("hop_ip", "backend_ip")
     @classmethod
@@ -1127,6 +1145,10 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             last_error=state.last_error, reconnect_count=state.reconnect_count,
             consecutive_failures=state.consecutive_failures)
 
+    def address_json(a):
+        return dict(id=a.id,node_id=a.node_id,address=a.address,prefix_len=a.prefix_len,interface=a.interface,mode=a.mode,
+                    gateway=a.gateway,source=a.source,state=a.state,note=a.note,created_at=a.created_at)
+
     def node(n, session):
         rev=session.get(NodeRevision,n.id); obs=session.get(NodeObserved,n.id)
         status=(app.state.reconciler.status().get(n.id) if app.state.reconciler else None)
@@ -1135,6 +1157,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                     ssh_private_key_set=bool(n.ssh_private_key_enc), ssh_password_set=bool(n.ssh_password_enc),
                     ssh_key_id=n.ssh_key_id,
                     mgmt_mode=n.mgmt_mode,agent_port=n.agent_port,egress_interface=n.egress_interface,snat_ip=n.snat_ip,
+                    addresses=[address_json(a) for a in n.addresses],
                     protected=n.protected, provision=n.provision_options,
                     agent_version=n.agent_version, agent_image_id=n.agent_image_id,
                     pull_public_key=n.pull_public_key, pull_connected=bool(app.state.pull_server and app.state.pull_server.is_connected(n.id)),
@@ -1157,7 +1180,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     async def value_error(_, exc):
         detail = str(exc)
         unknown = detail.startswith("unknown ")
-        conflict = "no placement" in detail
+        conflict = "no placement" in detail or isinstance(exc, service.AddressConflict)
         return JSONResponse(status_code=404 if unknown else 409 if conflict else 422,
                             content={"error":"not_found" if unknown else "conflict" if conflict else "validation_error","detail":detail})
 
@@ -1406,6 +1429,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                                ("client_allowed_ips", service.validate_client_allowed_ips)):
             if key in changes:
                 changes[key] = validator(changes[key])
+        if changes.get("snat_ip"): service.check_instance_snat(s, ident, changes["snat_ip"])
         for k,v in changes.items(): setattr(i,k,v)
         nodes=placed_nodes(s,ident); s.flush()
         if {"listen_port", "mtu", "egress_interface", "snat_ip"} & changes.keys():
@@ -1538,7 +1562,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @app.post("/v1/nodes",dependencies=[Depends(auth)],status_code=201)
     def create_node(body:NodeIn,s:Session=Depends(db)):
-        n=service.create_node(s,body.name,body.ssh_host or "-",body.ssh_user or "pull",ssh_port=body.ssh_port,mgmt_mode=body.mgmt_mode,agent_port=body.agent_port,agent_token=body.agent_token,egress_interface=body.egress_interface,snat_ip=body.snat_ip,enabled=body.enabled,kind=body.kind,wan_interface=body.wan_interface,hop_ip=body.hop_ip,backend_ip=body.backend_ip,pull_public_key=body.pull_public_key,ssh_private_key=body.ssh_private_key,ssh_public_key=body.ssh_public_key,ssh_password=body.ssh_password,protected=body.protected,provision_options=valid_options(body.provision) if body.provision is not None else None,crypto=cipher)
+        n=service.create_node(s,body.name,body.ssh_host or "-",body.ssh_user or "pull",ssh_port=body.ssh_port,mgmt_mode=body.mgmt_mode,agent_port=body.agent_port,agent_token=body.agent_token,egress_interface=body.egress_interface,snat_ip=body.snat_ip,enabled=body.enabled,kind=body.kind,wan_interface=body.wan_interface,hop_ip=body.hop_ip,backend_ip=body.backend_ip,pull_public_key=body.pull_public_key,ssh_private_key=body.ssh_private_key,ssh_public_key=body.ssh_public_key,ssh_password=body.ssh_password,protected=body.protected,provision_options=valid_options(body.provision) if body.provision is not None else None,crypto=cipher,addresses=[a.model_dump() for a in body.addresses] if body.addresses else None)
         return node(n,s)
 
     @app.get("/v1/nodes",dependencies=[Depends(auth)])
@@ -1549,6 +1573,25 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         n=s.get(Node,ident)
         if not n: raise HTTPException(404,"unknown node")
         return node(n,s)
+    @app.get("/v1/nodes/{ident}/addresses", dependencies=[Depends(auth)])
+    def list_node_addresses(ident: int, s: Session = Depends(db)):
+        n = s.get(Node, ident)
+        if not n: raise HTTPException(404, "unknown node")
+        return [address_json(a) for a in n.addresses]
+
+    @app.post("/v1/nodes/{ident}/addresses", dependencies=[Depends(auth)], status_code=201)
+    def add_node_address(ident: int, body: AddressIn, s: Session = Depends(db)):
+        return address_json(service.add_node_address(s, ident, body.model_dump(), actor="api"))
+
+    @app.patch("/v1/nodes/{ident}/addresses/{address_id}", dependencies=[Depends(auth)])
+    def patch_node_address(ident: int, address_id: int, body: AddressPatch, s: Session = Depends(db)):
+        return address_json(service.update_node_address(s, ident, address_id, body.model_dump(exclude_unset=True), actor="api"))
+
+    @app.delete("/v1/nodes/{ident}/addresses/{address_id}", dependencies=[Depends(auth)], status_code=204)
+    def delete_node_address(ident: int, address_id: int, s: Session = Depends(db)):
+        service.delete_node_address(s, ident, address_id, actor="api")
+        return Response(status_code=204)
+
     @app.get("/v1/nodes/{ident}/revisions", dependencies=[Depends(auth)])
     def list_node_revisions(ident: int, s: Session = Depends(db)):
         if not s.get(Node, ident):
@@ -1648,6 +1691,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             raise HTTPException(422, "hop nodes require wan_interface and hop_ip")
         if proposed["kind"] == "awg" and (proposed["wan_interface"] is not None or proposed["hop_ip"] is not None):
             raise HTTPException(422, "awg nodes cannot set wan_interface or hop_ip")
+        if body.get("snat_ip"): service.check_node_snat(s, ident, body["snat_ip"])
         if body.get("ssh_key_id") is not None and s.get(SshKey, body["ssh_key_id"]) is None:
             raise HTTPException(422, "unknown ssh_key_id")
         for k,v in body.items():

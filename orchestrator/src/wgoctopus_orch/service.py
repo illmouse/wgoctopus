@@ -21,6 +21,7 @@ from .models import (
     HopLink,
     Instance,
     Node,
+    NodeAddress,
     NodeObserved,
     NodeRevision,
     Peer,
@@ -163,11 +164,129 @@ def create_instance(session: Session, name, listen_port, address, *, obfuscation
     return instance
 
 
+class AddressConflict(ValueError):
+    """Raised when an address cannot be changed because it is duplicated or in use (HTTP 409)."""
+
+
+ADDRESS_MODES = {"static", "dynamic", "unknown"}
+
+
+def _addr(value, field="address"):
+    try:
+        ip = ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        raise ValueError(f"invalid {field}") from None
+    if ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip.is_link_local:
+        raise ValueError(f"{field} must be a routable unicast address")
+    return ip
+
+
+def parse_address_line(line):
+    """'ip' or 'ip/prefix' -> dict for add_node_address (UI textarea / bootstrap shorthand)."""
+    address, _, prefix = str(line).strip().partition("/")
+    return {"address": address, "prefix_len": int(prefix) if prefix else None}
+
+
+def _address_row(session, node_id, item):
+    if isinstance(item, str):
+        item = parse_address_line(item)
+    ip = _addr(item.get("address"))
+    prefix = item.get("prefix_len")
+    if prefix is not None and (isinstance(prefix, bool) or not isinstance(prefix, int) or not 0 <= prefix <= ip.max_prefixlen):
+        raise ValueError("invalid prefix_len")
+    mode = item.get("mode") or "static"
+    if mode not in ADDRESS_MODES:
+        raise ValueError("invalid mode")
+    gateway = item.get("gateway")
+    if gateway:
+        gateway = str(_addr(gateway, "gateway"))
+    interface = (item.get("interface") or "").strip() or None
+    if interface is not None and not re.fullmatch(r"[A-Za-z0-9_=+.:@-]{1,15}", interface):
+        raise ValueError("invalid interface")
+    return NodeAddress(node_id=node_id, address=str(ip), prefix_len=prefix, interface=interface, mode=mode,
+                       gateway=gateway or None, note=item.get("note") or None)
+
+
+def add_node_address(session: Session, node_id, item, *, actor="system"):
+    with _transaction(session):
+        if session.get(Node, node_id) is None:
+            raise ValueError(f"unknown node {node_id}")
+        row = _address_row(session, node_id, item)
+        if session.scalar(select(NodeAddress.id).where(NodeAddress.node_id == node_id, NodeAddress.address == row.address)):
+            raise AddressConflict("address already registered on this node")
+        session.add(row)
+        session.flush()
+        _event(session, "node.address_added", str(node_id), {"address": row.address, "actor": actor})
+    return row
+
+
+def update_node_address(session: Session, node_id, address_id, changes, *, actor="system"):
+    with _transaction(session):
+        row = session.get(NodeAddress, address_id)
+        if row is None or row.node_id != node_id:
+            raise ValueError(f"unknown address {address_id}")
+        merged = {"address": row.address, "prefix_len": row.prefix_len, "interface": row.interface, "mode": row.mode,
+                  "gateway": row.gateway, "note": row.note, **changes}
+        new = _address_row(session, node_id, merged)
+        if new.address != row.address:
+            raise ValueError("address cannot be changed")
+        for key in ("prefix_len", "interface", "mode", "gateway", "note"):
+            setattr(row, key, getattr(new, key))
+        _event(session, "node.address_updated", str(node_id), {"address": row.address, "actor": actor})
+    return row
+
+
+def _snat_users(session, node_id, address):
+    node = session.get(Node, node_id)
+    names = [f"node {node.name}"] if _same_ip(node.snat_ip, address) else []
+    for inst in session.scalars(select(Instance).join(Placement, Placement.instance_id == Instance.id)
+                                .where(Placement.node_id == node_id)):
+        if _same_ip(inst.snat_ip, address):
+            names.append(f"instance {inst.name}")
+    return names
+
+
+def _same_ip(a, b):
+    try:
+        return bool(a) and ipaddress.ip_address(a) == ipaddress.ip_address(b)
+    except ValueError:
+        return a == b
+
+
+def delete_node_address(session: Session, node_id, address_id, *, actor="system"):
+    with _transaction(session):
+        row = session.get(NodeAddress, address_id)
+        if row is None or row.node_id != node_id:
+            raise ValueError(f"unknown address {address_id}")
+        used = _snat_users(session, node_id, row.address)
+        if used:
+            raise AddressConflict("address is used as snat_ip by " + ", ".join(used))
+        session.delete(row)
+        _event(session, "node.address_deleted", str(node_id), {"address": row.address, "actor": actor})
+
+
+def check_node_snat(session: Session, node_id, snat_ip, pending=()):
+    """snat_ip must be a registered address of the node when it has any (none registered: free-form, as before)."""
+    if not snat_ip:
+        return
+    registered = [*session.scalars(select(NodeAddress.address).where(NodeAddress.node_id == node_id)), *pending] if node_id else list(pending)
+    if registered and not any(_same_ip(snat_ip, a) for a in registered):
+        raise ValueError("snat_ip must be one of the node's registered addresses")
+
+
+def check_instance_snat(session: Session, instance_id, snat_ip):
+    """Validate against every node the instance is placed on that has no own snat_ip override."""
+    for node in session.scalars(select(Node).join(Placement, Placement.node_id == Node.id)
+                                .where(Placement.instance_id == instance_id)):
+        if not node.snat_ip:
+            check_node_snat(session, node.id, snat_ip)
+
+
 def create_node(session: Session, name, ssh_host, ssh_user, *, ssh_port=22, mgmt_mode="push",
                 agent_port=18080, agent_token=None, egress_interface=None, snat_ip=None,
                 enabled=True, kind="awg", wan_interface=None, hop_ip=None, backend_ip=None, pull_public_key=None,
                 ssh_private_key=None, ssh_public_key=None, ssh_password=None, protected=False,
-                provision_options=None, crypto=None):
+                provision_options=None, crypto=None, addresses=None):
     if mgmt_mode not in {"push", "pull", "auto"}:
         raise ValueError("mgmt_mode must be 'push', 'pull', or 'auto'")
     if ssh_private_key and not ssh_public_key:
@@ -181,6 +300,11 @@ def create_node(session: Session, name, ssh_host, ssh_user, *, ssh_port=22, mgmt
                                       .export_public_key().decode().split()[:2])
         except (ValueError, asyncssh.Error):
             raise ValueError("invalid SSH public key") from None
+    pending = [_address_row(session, None, item) for item in addresses or []]
+    if len({a.address for a in pending}) != len(pending):
+        raise ValueError("duplicate address")
+    if pending and snat_ip:
+        check_node_snat(session, None, snat_ip, [a.address for a in pending])
     node = Node(name=name, ssh_host=ssh_host, ssh_port=ssh_port, ssh_user=ssh_user,
                 mgmt_mode=mgmt_mode, agent_port=agent_port,
                 agent_token_enc=_crypto(crypto).encrypt(agent_token or secrets.token_urlsafe(32)),
@@ -195,6 +319,9 @@ def create_node(session: Session, name, ssh_host, ssh_user, *, ssh_port=22, mgmt
         session.add(node)
         session.flush()
         session.add_all([NodeRevision(node_id=node.id), NodeObserved(node_id=node.id)])
+        for a in pending:
+            a.node_id = node.id
+        session.add_all(pending)
         _event(session, "node.created", str(node.id), {"name": name})
     return node
 

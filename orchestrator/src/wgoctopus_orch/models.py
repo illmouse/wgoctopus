@@ -15,7 +15,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, synonym
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, synonym
 from sqlalchemy.types import JSON
 
 
@@ -76,6 +76,24 @@ class Node(Base):
     agent_version: Mapped[str | None] = mapped_column(String(128))
     agent_image_id: Mapped[str | None] = mapped_column(String(80))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+    addresses: Mapped[list["NodeAddress"]] = relationship(cascade="all, delete-orphan", passive_deletes=True, order_by="NodeAddress.id")
+
+class NodeAddress(Base):
+    """An IP address registered on a node (manual or discovered); egress snat_ip must be one of them when any exist."""
+    __tablename__ = "node_addresses"
+    __table_args__ = (UniqueConstraint("node_id", "address"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False, index=True)
+    address: Mapped[str] = mapped_column(String, nullable=False)
+    prefix_len: Mapped[int | None] = mapped_column(Integer)
+    interface: Mapped[str | None] = mapped_column(String)
+    mode: Mapped[str] = mapped_column(String, default="static", server_default="static", nullable=False)
+    gateway: Mapped[str | None] = mapped_column(String)
+    source: Mapped[str] = mapped_column(String, default="manual", server_default="manual", nullable=False)
+    state: Mapped[str] = mapped_column(String, default="unknown", server_default="unknown", nullable=False)
+    note: Mapped[str | None] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+
 
 class HopLink(Base):
     __tablename__ = "hop_links"

@@ -3,6 +3,7 @@
 Pages authenticate with the session cookie only (never the static bearer token) and
 never expose /v1 to cookie sessions; they call the same service functions as the API.
 """
+import ipaddress
 import json
 from datetime import UTC, datetime
 from io import BytesIO
@@ -263,6 +264,7 @@ def event_view(session, event):
         "mode": data.get("mode", "unknown"),
         "revision": data.get("revision", "?"),
         "username": data.get("username", "—"),
+        "address": data.get("address", "—"),
         "instance": resolved,
         "from_node": data.get("from_node_name", data.get("from", "—")),
         "to_node": data.get("to_node_name", data.get("to", "—")),
@@ -801,6 +803,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                     agent_port=agent_port, enabled=val("enabled") == "on",
                     kind=kind, crypto=crypto,
                     provision_options={"harden": form.get("harden") == "on"},
+                    addresses=[service.parse_address_line(line) for line in str(form.get("addresses", "")).splitlines() if line.strip()],
                 )
                 ident = node.id
             return Response(status_code=303, headers={**SECURITY_HEADERS, "Location": f"/ui/nodes/{ident}"})
@@ -869,6 +872,55 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         except ValueError:
             return message(request, info, 404, t("py.node_not_found"))
         return RedirectResponse(f"/ui/nodes/{node_id}", status_code=303, headers=SECURITY_HEADERS)
+
+    async def node_address_action(request, node_id, action):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied, None, None
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS), None, None
+        try:
+            with sessions.begin() as s:
+                action(s, info.username, form)
+        except service.AddressConflict as exc:
+            return message(request, info, 409, str(exc)), None, None
+        except (ValueError, TypeError) as exc:
+            code = 404 if str(exc).startswith("unknown ") else 422
+            return message(request, info, code, t("py.node_not_found") if code == 404 else t("node.address_invalid")), None, None
+        return RedirectResponse(f"/ui/nodes/{node_id}", status_code=303, headers=SECURITY_HEADERS), info, form
+
+    @app.post("/ui/nodes/{node_id}/addresses", include_in_schema=False)
+    async def node_address_add(node_id: int, request: Request):
+        def do(s, actor, form):
+            prefix = str(form.get("prefix_len", "")).strip()
+            service.add_node_address(s, node_id, {
+                "address": form.get("address", ""), "prefix_len": int(prefix) if prefix else None,
+                "interface": form.get("interface"), "mode": form.get("mode") or "static",
+                "gateway": form.get("gateway")}, actor=actor)
+        return (await node_address_action(request, node_id, do))[0]
+
+    @app.post("/ui/nodes/{node_id}/addresses/{address_id}/delete", include_in_schema=False)
+    async def node_address_delete(node_id: int, address_id: int, request: Request):
+        return (await node_address_action(
+            request, node_id, lambda s, actor, form: service.delete_node_address(s, node_id, address_id, actor=actor)))[0]
+
+    @app.post("/ui/nodes/{node_id}/snat", include_in_schema=False)
+    async def node_snat_set(node_id: int, request: Request):
+        def do(s, actor, form):
+            snat = str(form.get("snat_ip", "")).strip() or None
+            node = s.get(Node, node_id)
+            if node is None:
+                raise ValueError("unknown node")
+            if snat:
+                snat = str(ipaddress.ip_address(snat))
+                service.check_node_snat(s, node_id, snat)
+            if node.snat_ip != snat:
+                node.snat_ip = snat
+                s.flush()
+                service.bump_revision(s, node_id, crypto, actor=actor, reason="snat_ip")
+                if kick: kick([node_id])
+        return (await node_address_action(request, node_id, do))[0]
 
     @app.post("/ui/nodes/{node_id}/delete", include_in_schema=False)
     async def node_delete(node_id: int, request: Request):

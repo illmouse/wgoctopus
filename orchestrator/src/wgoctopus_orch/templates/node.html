@@ -29,6 +29,44 @@
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_seen") }}</div><div class="datagrid-content">{% if node.observed and node.observed.last_seen_at %}<time data-relative-time="{{ node.observed.last_seen_at|iso_utc }}" title="{{ node.observed.last_seen_at|ts }}">{{ node.observed.last_seen_at|ts }}</time>{% else %}—{% endif %}</div></div>
     {% if node.observed and node.observed.last_error %}<div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_error") }}</div><div class="datagrid-content text-danger">{{ node.observed.last_error }}</div></div>{% endif %}
 </div></div></div>
+<h2 class="mb-3">{{ t("node.addresses") }}</h2>
+<p class="text-secondary">{{ t("node.addresses_hint") }}</p>
+{% call data_table([t("node.address"), t("node.address_interface"), t("node.address_mode"), t("node.address_state"), t("node.address_gateway"), t("node.address_source"), t("common.actions")]) %}
+{% for a in node.addresses %}
+<tr>
+  <td data-label="{{ t('node.address') }}"><code>{{ a.address }}{% if a.prefix_len is not none %}/{{ a.prefix_len }}{% endif %}</code></td>
+  <td data-label="{{ t('node.address_interface') }}">{{ a.interface or "—" }}</td>
+  <td data-label="{{ t('node.address_mode') }}"><span title="{{ t('node.address_mode_help') }}">{{ badge(a.mode, {'static': 'ok', 'dynamic': 'warn'}.get(a.mode, 'muted')) }}</span></td>
+  <td data-label="{{ t('node.address_state') }}">{{ badge(a.state, {'present': 'ok', 'added': 'info', 'missing': 'bad'}.get(a.state, 'muted')) }}</td>
+  <td data-label="{{ t('node.address_gateway') }}">{{ a.gateway or "—" }}</td>
+  <td data-label="{{ t('node.address_source') }}">{{ a.source }}</td>
+  <td data-label="{{ t('common.actions') }}"><div class="row-actions">
+    {% if can_provision %}<form method="post" action="/ui/nodes/{{ node.id }}/addresses/{{ a.id }}/delete" class="d-inline"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-danger" title="{{ t('node.address_delete') }}">{{ t("common.delete") }}</button></form>{% endif %}
+  </div></td>
+</tr>
+{% else %}<tr><td colspan="7" class="text-secondary">{{ t("node.address_none") }}</td></tr>{% endfor %}
+{% endcall %}
+{% if can_provision %}
+<div class="card mb-3 mt-3"><div class="card-body">
+<form method="post" action="/ui/nodes/{{ node.id }}/addresses" class="row g-2 align-items-end">
+  <input type="hidden" name="_csrf" value="{{ info.csrf }}">
+  <div class="col-12 col-md"><label class="form-label" for="addr-address">{{ t("node.address") }}</label><input class="form-control" id="addr-address" name="address" required placeholder="203.0.113.5"></div>
+  <div class="col-6 col-md-1"><label class="form-label" for="addr-prefix">{{ t("node.address_prefix") }}</label><input class="form-control" id="addr-prefix" name="prefix_len" type="number" min="0" max="128"></div>
+  <div class="col-6 col-md"><label class="form-label" for="addr-interface">{{ t("node.address_interface") }}</label><input class="form-control" id="addr-interface" name="interface" maxlength="15"></div>
+  <div class="col-6 col-md"><label class="form-label" for="addr-mode" title="{{ t('node.address_mode_help') }}">{{ t("node.address_mode") }}</label><select class="form-select" id="addr-mode" name="mode"><option value="static">static</option><option value="dynamic">dynamic</option></select></div>
+  <div class="col-6 col-md"><label class="form-label" for="addr-gateway" title="{{ t('node.address_gateway_help') }}">{{ t("node.address_gateway") }}</label><input class="form-control" id="addr-gateway" name="gateway"></div>
+  <div class="col-12 col-md-auto"><button class="btn btn-primary" type="submit" title="{{ t('node.address_add') }}">{{ t("node.address_add") }}</button></div>
+</form>
+{% if node.addresses %}
+<form method="post" action="/ui/nodes/{{ node.id }}/snat" class="row g-2 align-items-end mt-2">
+  <input type="hidden" name="_csrf" value="{{ info.csrf }}">
+  <div class="col-12 col-md-4"><label class="form-label" for="snat-ip">{{ t("node.snat_ip") }}</label>
+    <select class="form-select" id="snat-ip" name="snat_ip"><option value="">{{ t("node.snat_auto") }}</option>{% for a in node.addresses %}<option value="{{ a.address }}" {% if node.snat_ip == a.address %}selected{% endif %}>{{ a.address }}</option>{% endfor %}</select></div>
+  <div class="col-12 col-md-auto"><button class="btn btn-primary" type="submit">{{ t("node.snat_save") }}</button></div>
+</form>
+{% endif %}
+</div></div>
+{% endif %}
 <h2 class="mb-3">{{ t("node.revisions") }}</h2>
 {% call data_table([t("node.revision"), t("node.revision_time"), t("node.revision_actor"), t("node.revision_reason"), t("node.revision_summary"), t("common.actions")]) %}
 {% for revision in revisions %}

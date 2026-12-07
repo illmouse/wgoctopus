@@ -71,3 +71,7 @@ AWG 3.x interfaces may include header protection, content padding, rekey/reject/
 `provision_jobs` stores node-linked jobs (`queued`, `running`, `succeeded`, `failed`, `cancelled`), options, error, and lifecycle timestamps. `provision_steps` stores ordered per-job steps (`pending`, `running`, `ok`, `skipped`, `failed`) with logs and timestamps. Deleting a node cascades to its jobs, and deleting a job cascades to its steps.
 
 Nodes additionally carry `protected` (provisioning requires explicit confirmation) and `provision_options` (JSON; same keys as the job options, `auto` marks unattended provisioning).
+
+## Node addresses
+`node_addresses` (migration 0027): `id`, `node_id` (FK nodes, ON DELETE CASCADE), `address` (IP without prefix, unique per node), `prefix_len`, `interface`, `mode` (`static|dynamic|unknown`, default `static`), `gateway` (manual source-routing override), `source` (`manual|discovered`), `state` (`unknown|present|missing|added`), `note`, `created_at`. Clients may connect to any node IP; only the egress `snat_ip` (node, instance) is constrained: when a node has registered addresses it must be one of them. Nodes without addresses keep the old free-form behaviour. Agent desired state is unchanged in stage 1.
+Bootstrap: a node entry may carry `addresses: [{address, prefix_len?, interface?, mode?, gateway?}]` (or plain `"ip/prefix"` strings); applied only when the node is created, existing nodes are not changed.

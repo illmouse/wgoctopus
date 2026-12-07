@@ -126,6 +126,8 @@ Input: node record with SSH access (host, port, user, key reference). Steps (eac
 
 After provisioning the root key is no longer needed. Jobs are stored in the DB (`provision_jobs`, `provision_steps`), visible in the UI with live log, and never log secrets. Production hosts can be protected with `protected: true` in the node record; provisioning them requires explicit confirmation.
 
+The node card has an "IP addresses" section (admin can add/delete addresses: address, prefix, interface, static/dynamic mode, optional gateway; badges for mode and state) and, once addresses exist, an "Egress source IP (SNAT)" dropdown (`auto (MASQUERADE)` or a registered address). The node create form has an "Additional IPs" textarea (one per line, optional `/prefix`). Routes (admin, CSRF): `POST /ui/nodes/{id}/addresses`, `POST /ui/nodes/{id}/addresses/{addr_id}/delete`, `POST /ui/nodes/{id}/snat`. Instances have no snat edit form in the UI; set it via the API.
+
 Egress (secondary IP, policy routing) stays an optional step driven by node fields (`egress_interface`, `snat_ip`, `gateway`).
 
 ## Stages

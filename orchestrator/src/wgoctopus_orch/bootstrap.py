@@ -39,7 +39,7 @@ class Report:
 
 SCHEMA = {
     "settings": {"prune", "values"}, "instances": {"name", "listen_port", "address", "awg_version", "cps_profile", "intensity", "mtu", "egress_interface", "snat_ip", "endpoint_host", "client_dns", "client_keepalive", "client_allowed_ips"},
-    "nodes": {"name", "kind", "mgmt_mode", "ssh", "agent_port", "agent_token", "pull_public_key", "egress_interface", "snat_ip", "backend_ip", "wan_interface", "hop_ip", "enabled", "protected", "provision"},
+    "nodes": {"name", "kind", "mgmt_mode", "ssh", "agent_port", "agent_token", "pull_public_key", "egress_interface", "snat_ip", "backend_ip", "wan_interface", "hop_ip", "enabled", "protected", "provision", "addresses"},
     "placements": {"instance", "node", "role", "weight"}, "hop_links": {"hop", "instance"},
     "users": {"username", "role", "config_limit"},
 }
@@ -217,7 +217,7 @@ def apply_bootstrap(session_factory, document, *, crypto, dry_run=False, live=No
                                     if isinstance(params.get(key), list): params[key] = ", ".join(params[key])
                                 obj=service.create_instance(session,name,row["listen_port"],row["address"],crypto=crypto,**params)
                             elif kind == "nodes":
-                                ssh=row.get("ssh",{}); obj=service.create_node(session,name,ssh.get("host","-"),ssh.get("user","pull"),ssh_port=ssh.get("port",22),mgmt_mode=row.get("mgmt_mode","push"),agent_port=row.get("agent_port",18080),agent_token=_secret(row["agent_token"]) if row.get("agent_token") is not None else None,ssh_private_key=_secret(ssh["private_key"], f"/nodes/{name}/ssh/private_key") if ssh.get("private_key") is not None else None,ssh_public_key=ssh.get("public_key"),ssh_password=_secret(ssh["password"], f"/nodes/{name}/ssh/password") if ssh.get("password") is not None else None,kind=row.get("kind","awg"),pull_public_key=row.get("pull_public_key"),egress_interface=row.get("egress_interface"),snat_ip=row.get("snat_ip"),backend_ip=row.get("backend_ip"),wan_interface=row.get("wan_interface"),hop_ip=row.get("hop_ip"),enabled=row.get("enabled",True),protected=row.get("protected",False),provision_options=row.get("provision"),crypto=crypto)
+                                ssh=row.get("ssh",{}); obj=service.create_node(session,name,ssh.get("host","-"),ssh.get("user","pull"),ssh_port=ssh.get("port",22),mgmt_mode=row.get("mgmt_mode","push"),agent_port=row.get("agent_port",18080),agent_token=_secret(row["agent_token"]) if row.get("agent_token") is not None else None,ssh_private_key=_secret(ssh["private_key"], f"/nodes/{name}/ssh/private_key") if ssh.get("private_key") is not None else None,ssh_public_key=ssh.get("public_key"),ssh_password=_secret(ssh["password"], f"/nodes/{name}/ssh/password") if ssh.get("password") is not None else None,kind=row.get("kind","awg"),pull_public_key=row.get("pull_public_key"),egress_interface=row.get("egress_interface"),snat_ip=row.get("snat_ip"),backend_ip=row.get("backend_ip"),wan_interface=row.get("wan_interface"),hop_ip=row.get("hop_ip"),enabled=row.get("enabled",True),protected=row.get("protected",False),provision_options=row.get("provision"),crypto=crypto,addresses=row.get("addresses"))
                             else:
                                 obj=service_users.ensure_admin(session,name) if row.get("role","user")=="admin" else service_users.ensure_user(session,name,config_limit=row.get("config_limit",3))
                             report.created.setdefault(kind,[]).append(name)
