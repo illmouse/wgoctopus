@@ -800,6 +800,16 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             if not name or len(name) > 64 or not 1 <= ssh_port <= 65535 or not 1 <= agent_port <= 65535 \
                     or mode not in {"push", "pull", "auto"} or kind not in {"awg", "hop"}:
                 raise ValueError
+            wan, hop_ip, backend_ip = val("wan_interface"), val("hop_ip"), val("backend_ip")
+            if kind == "hop":
+                if not wan or not hop_ip:
+                    return node_form_error(request, info, t("py.hop_fields_required"))
+                backend_ip = None
+            else:
+                wan = hop_ip = None
+            for ip in (hop_ip, backend_ip):
+                if ip and ipaddress.ip_address(ip).version != 4:
+                    raise ValueError
             ssh_user = val("ssh_user")
             if not ssh_user and mode != "pull":
                 return node_form_error(request, info, t("py.ssh_user_required"))
@@ -815,7 +825,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                     ssh_private_key=val("ssh_private_key"), ssh_public_key=val("ssh_public_key"),
                     ssh_password=val("ssh_password"),
                     agent_port=agent_port, enabled=val("enabled") == "on",
-                    kind=kind, crypto=crypto,
+                    kind=kind, crypto=crypto, wan_interface=wan, hop_ip=hop_ip, backend_ip=backend_ip,
                     provision_options={"harden": form.get("harden") == "on"},
                     addresses=[service.parse_address_line(line) for line in str(form.get("addresses", "")).splitlines() if line.strip()],
                 )

@@ -25,6 +25,13 @@
     <label class="form-check mb-3"><input class="form-check-input" id="harden" type="checkbox" name="harden" checked><span class="form-check-label">{{ t("nodes.harden_hint") }}</span></label>
     <div class="form-hint mb-3" id="harden_note">{{ t("nodes.harden_note") }}</div>
     {% call form_field(t("nodes.kind"), "kind", t("nodes.kind_hint")) %}<select class="form-select" id="kind" name="kind"><option>awg</option><option>hop</option></select>{% endcall %}
+    <div id="hop_fields">
+    {% call form_field(t("nodes.wan_interface"), "wan_interface", t("nodes.wan_interface_hint")) %}<input class="form-control" id="wan_interface" name="wan_interface" maxlength="15" placeholder="eth0">{% endcall %}
+    {% call form_field(t("nodes.hop_ip"), "hop_ip", t("nodes.hop_ip_hint")) %}<input class="form-control" id="hop_ip" name="hop_ip" placeholder="203.0.113.10">{% endcall %}
+    </div>
+    <div id="awg_fields">
+    {% call form_field(t("nodes.backend_ip"), "backend_ip", t("nodes.backend_ip_hint")) %}<input class="form-control" id="backend_ip" name="backend_ip" placeholder="10.0.0.5">{% endcall %}
+    </div>
     {% call form_field(t("nodes.addresses"), "addresses", t("nodes.addresses_hint")) %}<textarea class="form-control" id="addresses" name="addresses" rows="3" placeholder="203.0.113.5/24"></textarea>{% endcall %}
     <label class="form-check mb-3"><input class="form-check-input" id="enabled" type="checkbox" name="enabled" checked><span class="form-check-label">{{ t("nodes.enabled") }}</span></label>
     <div class="form-hint mb-3">{{ t("nodes.enabled_hint") }}</div>

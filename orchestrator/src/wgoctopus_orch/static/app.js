@@ -373,6 +373,18 @@ addEventListener("resize", () => closeMenus());
     [harden, document.getElementById("harden_note")].forEach((el) => { (el.closest("label") || el).hidden = pull; });
     harden.disabled = pull;
   };
+  const kind = document.getElementById("kind");
+  const syncKind = () => {
+    const hop = kind.value === "hop";
+    [["hop_fields", hop], ["awg_fields", !hop]].forEach(([id, show]) => {
+      const box = document.getElementById(id);
+      box.hidden = !show;
+      box.querySelectorAll("input").forEach((el) => { el.disabled = !show; });
+    });
+    ["wan_interface", "hop_ip"].forEach((id) => { document.getElementById(id).required = hop; });
+  };
+  kind.addEventListener("change", syncKind);
+  syncKind();
   mode.addEventListener("change", sync);
   key.addEventListener("change", sync);
   sync();

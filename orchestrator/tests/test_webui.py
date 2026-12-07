@@ -1215,3 +1215,16 @@ def test_language_select_matches_supported_and_peer_card(ui):
     if pid:
         card = client.get(f"/ui/peers/{pid}")
         assert card.status_code == 200 and "/rename" in card.text
+
+
+def test_node_create_form_hop_fields(ui):
+    client, _ = ui
+    login(client)
+    token = csrf_of(client)["X-CSRF-Token"]
+    base = {"name": "h1", "_csrf": token, "mgmt_mode": "pull", "kind": "hop"}
+    r = client.post("/ui/nodes/create", data=base)
+    assert r.status_code == 422 and "WAN interface" in r.text
+    assert client.post("/ui/nodes/create", data={**base, "wan_interface": "eth0", "hop_ip": "::1"}).status_code == 422
+    assert client.post("/ui/nodes/create", data={**base, "wan_interface": "eth0", "hop_ip": "203.0.113.10"}).status_code == 303
+    page = client.get("/ui/nodes/new").text
+    assert 'name="wan_interface"' in page and 'name="backend_ip"' in page
