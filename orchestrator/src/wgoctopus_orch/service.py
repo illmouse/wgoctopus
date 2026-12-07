@@ -306,6 +306,11 @@ def create_node(session: Session, name, ssh_host, ssh_user, *, ssh_port=22, mgmt
         raise ValueError("duplicate address")
     if pending and snat_ip:
         check_node_snat(session, None, snat_ip, [a.address for a in pending])
+    if kind == "hop" and not hop_ip:
+        try:  # an IPv4 SSH host is the natural public address of a hop
+            hop_ip = str(ipaddress.IPv4Address(ssh_host))
+        except ValueError:
+            pass
     node = Node(name=name, ssh_host=ssh_host, ssh_port=ssh_port, ssh_user=ssh_user,
                 mgmt_mode=mgmt_mode, agent_port=agent_port,
                 agent_token_enc=_crypto(crypto).encrypt(agent_token or secrets.token_urlsafe(32)),

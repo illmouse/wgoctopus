@@ -237,3 +237,36 @@ def test_api_scan_endpoint(api_client):
     assert [u["address"] for u in body["unregistered"]] == ["198.51.100.77"]
     assert {a["address"]: a["state"] for a in body["addresses"]} == {"198.51.100.10": "present", "203.0.113.5": "missing"}
     assert client.post("/v1/nodes/999/addresses/scan").status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_hop_network_discovers_wan_interface_and_hop_ip(session, crypto):
+    import json
+    from types import SimpleNamespace
+
+    from wgoctopus_orch.models import Node
+    from wgoctopus_orch.provision_addresses import hop_network
+    from wgoctopus_orch.service import create_node
+
+    node = create_node(session, "hop-auto", "-", "root", crypto=crypto, kind="hop", mgmt_mode="pull")
+    session.commit()
+    ip = json.dumps([{"ifname": "ens3", "addr_info": [{"local": "198.51.100.7", "prefixlen": 24, "family": "inet"}]}])
+
+    class Ex:
+        async def run(self, cmd, **_):
+            return SimpleNamespace(rc=0, out=ip, err="")
+
+    ns = SimpleNamespace(id=node.id, kind="hop", ssh_host="198.51.100.7", wan_interface=None, hop_ip=None)
+    from sqlalchemy.orm import sessionmaker
+
+    from wgoctopus_orch.crypto import set_default_crypto
+    ctx = SimpleNamespace(node=ns, session_factory=sessionmaker(session.get_bind()), executor=Ex(), log=lambda m: None)
+    set_default_crypto(crypto)
+    try:
+        await hop_network(ctx)
+    finally:
+        set_default_crypto(None)
+    session.expire_all()
+    row = session.get(Node, node.id)
+    assert (row.wan_interface, row.hop_ip) == ("ens3", "198.51.100.7")
+    assert await hop_network(ctx) == "skipped"

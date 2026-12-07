@@ -381,7 +381,6 @@ addEventListener("resize", () => closeMenus());
       box.hidden = !show;
       box.querySelectorAll("input").forEach((el) => { el.disabled = !show; });
     });
-    ["wan_interface", "hop_ip"].forEach((id) => { document.getElementById(id).required = hop; });
   };
   kind.addEventListener("change", syncKind);
   syncKind();

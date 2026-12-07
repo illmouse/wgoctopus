@@ -802,8 +802,6 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 raise ValueError
             wan, hop_ip, backend_ip = val("wan_interface"), val("hop_ip"), val("backend_ip")
             if kind == "hop":
-                if not wan or not hop_ip:
-                    return node_form_error(request, info, t("py.hop_fields_required"))
                 backend_ip = None
             else:
                 wan = hop_ip = None

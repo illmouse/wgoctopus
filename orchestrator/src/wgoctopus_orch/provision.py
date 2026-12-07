@@ -194,7 +194,7 @@ class ProvisionRunner:
             if not job or job.state != "queued":
                 return
             node = s.get(Node, job.node_id)
-            snapshot = {k: getattr(node, k) for k in ("id", "name", "kind", "ssh_host", "ssh_port", "ssh_user", "mgmt_mode", "agent_port", "agent_token_enc", "ssh_private_key_enc", "ssh_public_key", "ssh_password_enc", "ssh_key_id")}
+            snapshot = {k: getattr(node, k) for k in ("id", "name", "kind", "ssh_host", "ssh_port", "ssh_user", "mgmt_mode", "agent_port", "agent_token_enc", "ssh_private_key_enc", "ssh_public_key", "wan_interface", "hop_ip", "ssh_password_enc", "ssh_key_id")}
             job.state, job.started_at = "running", now_utc()
             options = dict(job.options or {})
             node_po = dict(node.provision_options or {})

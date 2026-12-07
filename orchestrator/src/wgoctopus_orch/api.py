@@ -317,8 +317,6 @@ class NodeIn(Strict):
             self.ssh_user = self.ssh_user or "pull"
         elif not self.ssh_host or not self.ssh_user:
             raise ValueError("ssh_host and ssh_user are required unless mgmt_mode is pull")
-        if self.kind == "hop" and (not self.wan_interface or not self.hop_ip):
-            raise ValueError("hop nodes require wan_interface and hop_ip")
         if self.kind == "awg" and (self.wan_interface is not None or self.hop_ip is not None):
             raise ValueError("awg nodes cannot set wan_interface or hop_ip")
         return self
@@ -1702,8 +1700,6 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if mode == "pull" and n.mgmt_mode != "pull":
             if "ssh_host" not in body: n.ssh_host = "-"
             if "ssh_user" not in body: n.ssh_user = "pull"
-        if proposed["kind"] == "hop" and (not proposed["wan_interface"] or not proposed["hop_ip"]):
-            raise HTTPException(422, "hop nodes require wan_interface and hop_ip")
         if proposed["kind"] == "awg" and (proposed["wan_interface"] is not None or proposed["hop_ip"] is not None):
             raise HTTPException(422, "awg nodes cannot set wan_interface or hop_ip")
         if body.get("snat_ip"): service.check_node_snat(s, ident, body["snat_ip"])

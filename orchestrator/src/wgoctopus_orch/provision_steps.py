@@ -9,7 +9,7 @@ import asyncssh
 
 from . import ssh_keys
 from .provision import ProvisionError, Step
-from .provision_addresses import addresses
+from .provision_addresses import addresses, hop_network
 
 AGENT_DIR = "/etc/wgoctopus"
 CONTAINER = "wgoctopus-agent"
@@ -355,7 +355,7 @@ async def wait_healthy(ctx):
     raise ProvisionError("agent did not become healthy")
 
 
-STEPS = [Step("detect", detect), Step("addresses", addresses), Step("packages", packages), Step("docker", docker),
+STEPS = [Step("detect", detect), Step("addresses", addresses), Step("hop network", hop_network), Step("packages", packages), Step("docker", docker),
          Step("management user", mgmt_user), Step("host security", harden),
          Step("agent token", token), Step("node key", pull_key),
          Step("agent image", image), Step("agent container", run_agent), Step("health check", wait_healthy)]

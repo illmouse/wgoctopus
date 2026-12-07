@@ -26,8 +26,8 @@
     <div class="form-hint mb-3" id="harden_note">{{ t("nodes.harden_note") }}</div>
     {% call form_field(t("nodes.kind"), "kind", t("nodes.kind_hint")) %}<select class="form-select" id="kind" name="kind"><option>awg</option><option>hop</option></select>{% endcall %}
     <div id="hop_fields">
-    {% call form_field(t("nodes.wan_interface"), "wan_interface", t("nodes.wan_interface_hint")) %}<input class="form-control" id="wan_interface" name="wan_interface" maxlength="15" placeholder="eth0">{% endcall %}
-    {% call form_field(t("nodes.hop_ip"), "hop_ip", t("nodes.hop_ip_hint")) %}<input class="form-control" id="hop_ip" name="hop_ip" placeholder="203.0.113.10">{% endcall %}
+    {% call form_field(t("nodes.wan_interface"), "wan_interface", t("nodes.wan_interface_hint")) %}<input class="form-control" id="wan_interface" name="wan_interface" maxlength="15" placeholder="{{ t('nodes.auto') }}">{% endcall %}
+    {% call form_field(t("nodes.hop_ip"), "hop_ip", t("nodes.hop_ip_hint")) %}<input class="form-control" id="hop_ip" name="hop_ip" placeholder="{{ t('nodes.auto') }}">{% endcall %}
     </div>
     <div id="awg_fields">
     {% call form_field(t("nodes.backend_ip"), "backend_ip", t("nodes.backend_ip_hint")) %}<input class="form-control" id="backend_ip" name="backend_ip" placeholder="10.0.0.5">{% endcall %}

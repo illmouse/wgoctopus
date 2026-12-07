@@ -350,6 +350,31 @@ async def addresses(ctx):
     ctx.log("addresses verified: " + ", ".join(f"{r['address']}={updates[r['id']]['state']}" for r in rows))
 
 
+async def hop_network(ctx):
+    """Hop nodes: fill an empty WAN interface / hop IP from the host (the interface carrying the SSH address)."""
+    node, sf = ctx.node, ctx.session_factory
+    if getattr(node, "kind", None) != "hop" or sf is None or (node.wan_interface and node.hop_ip):
+        return "skipped"
+    found = await scan(ctx.executor)
+    host = norm(node.ssh_host or "")
+    here = next((f for f in found if f["address"] == host and f["family"] == "inet"), None)
+    iface = node.wan_interface or (here["iface"] if here else await default_iface(ctx.executor, "inet"))
+    if not iface or not IFACE_RE.fullmatch(iface):
+        raise ProvisionError("cannot determine the hop WAN interface; set it on the node")
+    hop_ip = node.hop_ip or (host if here else next((f["address"] for f in found if f["iface"] == iface
+                                                      and f["family"] == "inet" and f["scope"] == "global"), None))
+    if not hop_ip:
+        raise ProvisionError("cannot determine the hop IP; set it on the node")
+    from . import service
+    from .models import Node
+    with sf.begin() as s:
+        row = s.get(Node, node.id)
+        row.wan_interface, row.hop_ip = iface, hop_ip
+        service.bump_revision(s, node.id)
+    node.wan_interface, node.hop_ip = iface, hop_ip
+    ctx.log(f"hop network: {iface} {hop_ip}")
+
+
 async def scan_node(ex, node, sf):
     """Manual check: no host changes. Updates row state/interface/prefix/mode, returns extras on the primary interface."""
     rows = _rows(sf, node.id)

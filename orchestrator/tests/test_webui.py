@@ -1218,13 +1218,23 @@ def test_language_select_matches_supported_and_peer_card(ui):
 
 
 def test_node_create_form_hop_fields(ui):
-    client, _ = ui
+    from sqlalchemy import select
+
+    from wgoctopus_orch.models import Node
+    client, sessions = ui
     login(client)
     token = csrf_of(client)["X-CSRF-Token"]
     base = {"name": "h1", "_csrf": token, "mgmt_mode": "pull", "kind": "hop"}
-    r = client.post("/ui/nodes/create", data=base)
-    assert r.status_code == 422 and "WAN interface" in r.text
     assert client.post("/ui/nodes/create", data={**base, "wan_interface": "eth0", "hop_ip": "::1"}).status_code == 422
-    assert client.post("/ui/nodes/create", data={**base, "wan_interface": "eth0", "hop_ip": "203.0.113.10"}).status_code == 303
+    # no WAN interface / hop IP: accepted, the node page and renderer must not crash
+    assert client.post("/ui/nodes/create", data=base).status_code == 303
+    # an IPv4 SSH host becomes the hop IP
+    r = client.post("/ui/nodes/create", data={**base, "name": "h2", "mgmt_mode": "push", "ssh_host": "203.0.113.9",
+                                              "ssh_user": "root"})
+    assert r.status_code == 303
+    with sessions() as s:
+        assert s.scalar(select(Node.hop_ip).where(Node.name == "h2")) == "203.0.113.9"
+        ids = list(s.scalars(select(Node.id).where(Node.name.in_(["h1", "h2"]))))
+    assert all(client.get(f"/ui/nodes/{i}").status_code == 200 for i in ids)
     page = client.get("/ui/nodes/new").text
     assert 'name="wan_interface"' in page and 'name="backend_ip"' in page

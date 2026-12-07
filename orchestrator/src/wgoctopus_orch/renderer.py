@@ -29,6 +29,9 @@ def render_node_state(session: Session, node_id: int, crypto: Crypto | None = No
     if node is None:
         raise ValueError(f"unknown node {node_id}")
     revision = session.get(NodeRevision, node_id)
+    if node.kind == "hop" and not (node.wan_interface and node.hop_ip):
+        # not discovered yet (provisioning fills them in): nothing for the agent to apply
+        return {"revision": revision.desired_revision if revision else 0, "interfaces": []}
     if node.kind == "hop":
         routes = []
         links = session.scalars(select(HopLink).where(HopLink.hop_id == node_id)).all()
