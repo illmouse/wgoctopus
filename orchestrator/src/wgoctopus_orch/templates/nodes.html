@@ -10,20 +10,24 @@
 <div class="card"><div class="card-body">
 <form method="post" action="/ui/nodes/create">
   <input type="hidden" name="_csrf" value="{{ info.csrf }}">
-    {% call form_field(t("nodes.name"), "name") %}<input class="form-control" id="name" name="name" required>{% endcall %}
-    {% call form_field(t("nodes.ssh_host"), "ssh_host") %}<input class="form-control" id="ssh_host" name="ssh_host" placeholder="{{ t('nodes.ssh_host_placeholder') }}">{% endcall %}
-    {% call form_field(t("nodes.ssh_user"), "ssh_user", t("nodes.ssh_user_hint")) %}<input class="form-control" id="ssh_user" name="ssh_user" placeholder="root">{% endcall %}
+    {% call form_field(t("nodes.name"), "name", t("nodes.name_hint")) %}<input class="form-control" id="name" name="name" required>{% endcall %}
+    {% call form_field(t("nodes.ssh_host"), "ssh_host", t("nodes.ssh_host_hint")) %}<input class="form-control" id="ssh_host" name="ssh_host" placeholder="{{ t('nodes.ssh_host_placeholder') }}">{% endcall %}
+    {% call form_field(t("nodes.ssh_user"), "ssh_user", t("nodes.ssh_user_hint")) %}<input class="form-control" id="ssh_user" name="ssh_user" value="root">{% endcall %}
     {% call form_field(t("nodes.ssh_key"), "ssh_key_id", t("nodes.ssh_key_hint")) %}<select class="form-select" id="ssh_key_id" name="ssh_key_id"><option value="">{{ t("nodes.ssh_key_default") }}</option>{% for k in ssh_keys or [] %}<option value="{{ k.id }}" title="{{ k.public_key }}">{{ k.name }} ({{ k.fingerprint[:19] }})</option>{% endfor %}</select>{% endcall %}
+    <details class="mb-3" id="ssh_custom"><summary>{{ t("nodes.ssh_custom") }}</summary><p class="form-hint">{{ t("nodes.ssh_custom_hint") }}</p>
     {% call form_field(t("nodes.ssh_password"), "ssh_password") %}<input class="form-control" id="ssh_password" name="ssh_password" type="password" autocomplete="new-password">{% endcall %}
     {% call form_field(t("nodes.ssh_private_key"), "ssh_private_key") %}<textarea class="form-control" id="ssh_private_key" name="ssh_private_key" autocomplete="off"></textarea>{% endcall %}
     {% call form_field(t("nodes.ssh_public_key"), "ssh_public_key") %}<input class="form-control" id="ssh_public_key" name="ssh_public_key">{% endcall %}
-    {% call form_field(t("nodes.ssh_port"), "ssh_port") %}<input class="form-control" id="ssh_port" name="ssh_port" type="number" min="1" max="65535" value="22">{% endcall %}
-    {% call form_field(t("nodes.management"), "mgmt_mode") %}<select class="form-select" id="mgmt_mode" name="mgmt_mode"><option>push</option><option>pull</option><option>auto</option></select>{% endcall %}
-    {% call form_field(t("nodes.agent_port"), "agent_port") %}<input class="form-control" id="agent_port" name="agent_port" type="number" min="1" max="65535" value="18080">{% endcall %}
+    </details>
+    {% call form_field(t("nodes.ssh_port"), "ssh_port", t("nodes.ssh_port_hint")) %}<input class="form-control" id="ssh_port" name="ssh_port" type="number" min="1" max="65535" value="22">{% endcall %}
+    {% call form_field(t("nodes.management"), "mgmt_mode", t("nodes.management_hint")) %}<select class="form-select" id="mgmt_mode" name="mgmt_mode"><option>push</option><option>pull</option><option>auto</option></select>{% endcall %}
+    {% call form_field(t("nodes.agent_port"), "agent_port", t("nodes.agent_port_hint")) %}<input class="form-control" id="agent_port" name="agent_port" type="number" min="1" max="65535" value="18080">{% endcall %}
     <label class="form-check mb-3"><input class="form-check-input" id="harden" type="checkbox" name="harden" checked><span class="form-check-label">{{ t("nodes.harden_hint") }}</span></label>
-    {% call form_field(t("nodes.kind"), "kind") %}<select class="form-select" id="kind" name="kind"><option>awg</option><option>hop</option></select>{% endcall %}
+    <div class="form-hint mb-3" id="harden_note">{{ t("nodes.harden_note") }}</div>
+    {% call form_field(t("nodes.kind"), "kind", t("nodes.kind_hint")) %}<select class="form-select" id="kind" name="kind"><option>awg</option><option>hop</option></select>{% endcall %}
     {% call form_field(t("nodes.addresses"), "addresses", t("nodes.addresses_hint")) %}<textarea class="form-control" id="addresses" name="addresses" rows="3" placeholder="203.0.113.5/24"></textarea>{% endcall %}
     <label class="form-check mb-3"><input class="form-check-input" id="enabled" type="checkbox" name="enabled" checked><span class="form-check-label">{{ t("nodes.enabled") }}</span></label>
+    <div class="form-hint mb-3">{{ t("nodes.enabled_hint") }}</div>
   {% call form_actions() %}<button type="submit" class="btn btn-primary">{{ t("nodes.create") }}</button>{% endcall %}
 </form>
 </div></div>

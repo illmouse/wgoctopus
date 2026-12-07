@@ -354,13 +354,26 @@ addEventListener("resize", () => closeMenus());
 (() => {
   const mode = document.getElementById("mgmt_mode");
   if (!mode || !document.getElementById("ssh_user")) return;
-  const ids = ["ssh_host", "ssh_user", "ssh_password", "ssh_private_key", "ssh_public_key", "ssh_port", "ssh_key_id"];
-  const sync = () => ids.forEach((id) => {
-    const input = document.getElementById(id);
-    const row = input.closest(".form-field") || input.parentElement;
-    row.hidden = mode.value === "pull";
-    input.disabled = mode.value === "pull";
-  });
+  const ids = ["ssh_host", "ssh_user", "ssh_port", "ssh_key_id"];
+  const key = document.getElementById("ssh_key_id");
+  const custom = document.getElementById("ssh_custom");
+  const harden = document.getElementById("harden");
+  const sync = () => {
+    const pull = mode.value === "pull";
+    ids.forEach((id) => {
+      const input = document.getElementById(id);
+      const row = input.closest(".form-field") || input.parentElement;
+      row.hidden = pull;
+      input.disabled = pull;
+    });
+    // a stored key makes per-node credentials redundant
+    const hideCustom = pull || key.value !== "";
+    custom.hidden = hideCustom;
+    custom.querySelectorAll("input,textarea").forEach((el) => { el.disabled = hideCustom; });
+    [harden, document.getElementById("harden_note")].forEach((el) => { (el.closest("label") || el).hidden = pull; });
+    harden.disabled = pull;
+  };
   mode.addEventListener("change", sync);
+  key.addEventListener("change", sync);
   sync();
 })();
