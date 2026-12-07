@@ -29,6 +29,19 @@ def setup(session, crypto, address="10.22.0.1/29"):
     return instance, node, placement
 
 
+def test_render_emits_egress_gateway_of_registered_snat_address(session, crypto):
+    from wgoctopus_orch.models import NodeAddress
+    _, node, _ = setup(session, crypto)
+    assert "egress_gateway" not in render_node_state(session, node.id, crypto)["interfaces"][0]
+    session.add(NodeAddress(node_id=node.id, address="192.0.2.4", gateway="192.0.2.1"))
+    session.add(NodeAddress(node_id=node.id, address="192.0.2.9", gateway="192.0.2.99"))
+    session.commit()
+    state = render_node_state(session, node.id, crypto)
+    assert state["interfaces"][0]["egress_gateway"] == "192.0.2.1"
+    with Path("../schema/state.schema.json").open(encoding="utf-8") as schema_file:
+        jsonschema.Draft202012Validator(json.load(schema_file), format_checker=jsonschema.FormatChecker()).validate(state)
+
+
 def test_render_is_valid_deterministic_and_node_overrides_win(session, crypto):
     instance, node, _ = setup(session, crypto)
     peer1 = add_peer(session, instance.id, "one", crypto=crypto)

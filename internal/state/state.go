@@ -31,6 +31,7 @@ type Interface struct {
 	MTU             int         `json:"mtu,omitempty"`
 	EgressInterface string      `json:"egress_interface,omitempty"`
 	SNATIP          string      `json:"snat_ip,omitempty"`
+	EgressGateway   string      `json:"egress_gateway,omitempty"`
 	Obfuscation     Obfuscation `json:"obfuscation"`
 	Peers           []Peer      `json:"peers"`
 }
@@ -135,6 +136,11 @@ func (s State) Validate() error {
 		if in.SNATIP != "" {
 			if _, err := netip.ParseAddr(in.SNATIP); err != nil {
 				return fmt.Errorf("interface %s: invalid snat_ip", in.Name)
+			}
+		}
+		if in.EgressGateway != "" {
+			if _, err := netip.ParseAddr(in.EgressGateway); err != nil {
+				return fmt.Errorf("interface %s: invalid egress_gateway", in.Name)
 			}
 		}
 		o := in.Obfuscation

@@ -15,7 +15,8 @@ The orchestrator keeps encrypted rendered-state snapshots for published revision
 - `address` — interface address in CIDR notation.
 - `mtu` — optional link MTU (576–9000); omitted or zero uses the default.
 - `egress_interface` — optional outbound Linux interface name (1–15 characters from `[A-Za-z0-9_=+.-]`); default-route interface is detected when omitted.
-- `snat_ip` — optional IPv4 or IPv6 source address; when omitted, MASQUERADE is used.
+- `snat_ip` — optional IPv4 or IPv6 source address; when omitted, MASQUERADE is used. When it is a secondary address of the egress interface the agent also installs source-based routing (see [Multi-IP nodes](web-ui.md#multi-ip-nodes)).
+- `egress_gateway` — optional IPv4 or IPv6 next hop used for that source routing; when omitted the agent uses the main-table default route of the egress interface. Ignored unless `snat_ip` is a secondary address.
 - `obfuscation` — required AWG parameters: `jc`, `jmin`, `jmax`, `s1`–`s4`, and `h1`–`h4`; optional `i1`–`i5` strings. H fields are decimal strings or inclusive `min-max` ranges (for example `100-200`), as required by AWG 3.1 UAPI; S fields are 16-bit unsigned values.
 - AWG 3.x optionally supports `header_protection_key` (secret, base64 32-byte key), `content_padding_addition`, `rekey_after_time`, `rekey_timeout`, `reject_after_time`, `keepalive_timeout`, and `max_handshake_attempts` (decimal uint32 values or ranges), plus `random_trailers` and `disable_cookies` booleans. Header protection requires every S value to be at least 12. Header protection, random trailers, disable cookies, and content padding addition are dangerous changes requiring acknowledgement; timers are not.
 - Optional I1–I5 values are CPS signature packet sequences, limited to 4096 characters. Packets use the AWG forms `<b 0x...>`, `<t>`, `<c>`, `<r N>`, `<rc N>`, `<rd N>`, `<d>`, `<ds>`, or `<dz>`; numeric arguments must be 1–65535 and byte hex must have an even number of digits.
@@ -35,7 +36,7 @@ JSON Schema provides shape-level checks; the agent must also reject duplicate in
 
 Sending the same revision and state repeatedly must not cause further mutations. Equal revision with different content is a conflict; lower revisions are rejected. The checksum is over a documented canonical representation (implementation detail to define before agent stage).
 
-Changes to `mtu`, `egress_interface`, or `snat_ip` are not dangerous. Changes to `private_key`, `listen_port`, `jc`, `jmin`, `jmax`, `s1`–`s4`, `h1`–`h4`, or `i1`–`i5` are dangerous and require explicit acknowledgement. Initial interface creation (when the device has no private key) is not dangerous. Address is not currently managed by device UAPI. Peer changes are not dangerous. Key material is base64 in state and UAPI hex on the wire.
+Changes to `mtu`, `egress_interface`, `snat_ip`, or `egress_gateway` are not dangerous. Changes to `private_key`, `listen_port`, `jc`, `jmin`, `jmax`, `s1`–`s4`, `h1`–`h4`, or `i1`–`i5` are dangerous and require explicit acknowledgement. Initial interface creation (when the device has no private key) is not dangerous. Address is not currently managed by device UAPI. Peer changes are not dangerous. Key material is base64 in state and UAPI hex on the wire.
 # Hop
 
 The optional `hop` object configures this agent as a UDP DNAT forwarder, independently of AWG interfaces (or alongside them). `wan_interface` is the outgoing interface and `hop_ip` is the IPv4 destination clients connect to on this host. `routes` may be empty (remove all hop rules) and is limited to 256 entries. Each route maps a unique `listen_port` to an IPv4 `backend_ip` and `backend_port`; optional `name` follows interface-name rules.

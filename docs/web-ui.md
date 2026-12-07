@@ -203,3 +203,22 @@ Provisioning has an `addresses` step (after `detect`, skipped when the node has 
 The manager is detected in order: netplan, systemd-networkd, ifupdown, NetworkManager. Only files owned by wgoctopus are written: `/etc/netplan/90-wgoctopus-addresses.yaml` (0600, `netplan generate` then `netplan apply`, rolled back if generate fails, only for interfaces already defined in other netplan files), `/etc/systemd/network/<matching>.network.d/90-wgoctopus.conf` (+ `networkctl reload`), `/etc/network/interfaces.d/wgoctopus-addresses` (alias stanzas with `up ip addr add ... || true` / `down ip addr del ... || true`), or `nmcli connection modify <con> +ipv4.addresses ...` + `nmcli device reapply`. Every address is also added live with `ip addr add` (an existing address is not an error). If no manager is detected or no safe persistent route exists, the address is added live only and the log says it will NOT survive reboot.
 
 It never removes or edits an existing address, route, DHCP setting or foreign config file, and only ever adds addresses on the interface that carries the SSH management address. Limits: netplan entries are written under `ethernets` only (bridges, bonds and VLAN definitions fall back to live-only), and a networkd `.network` file must match the interface by an exact `Name=`.
+
+### Source routing for a secondary SNAT address
+
+When an interface has `snat_ip` and that address is not the primary (first non-secondary global) address of the egress interface, plain SNAT is not enough: the NAT rewrite happens in POSTROUTING, after the routing decision, so forwarded client packets would still leave through the main-table default route and carry a source the upstream may drop. The agent therefore keeps, per interface:
+
+- table `T = 10000 + fnv32a(<interface name>) % 10000` with `default via <gateway> dev <egress iface>`; the gateway is `egress_gateway` (rendered from the registered address' `gateway`), else the main-table default route of the egress interface. With no gateway the route is skipped, a warning is logged and nothing is installed.
+- rules for both the client subnet (forwarded traffic) and `<snat_ip>/32` (locally generated and return traffic): `from <src> lookup main suppress_prefixlength 0` at priority `P = 20000 + 2*(T-10000)`, then `from <src> lookup T` at `P+1`. The suppress rule keeps connected and specific routes of main in effect and only bypasses its default route.
+
+Equivalent commands:
+
+```
+ip route replace default via GW dev ETH table T
+ip rule add from CLIENT_SUBNET lookup main suppress_prefixlength 0 priority P
+ip rule add from CLIENT_SUBNET lookup T priority P+1
+ip rule add from SNAT_IP/32 lookup main suppress_prefixlength 0 priority P
+ip rule add from SNAT_IP/32 lookup T priority P+1
+```
+
+They are reconciled on every apply (no duplicates; stale rules are deleted when `snat_ip`/`egress_gateway`/subnet change) and removed when `snat_ip` is cleared, becomes the primary address, or the interface is removed. Table ids 10000-19999 and rule priorities 20000-39999 are reserved for wgoctopus. Inspect with `ip rule` and `ip route show table T`. Name hash collisions between two interfaces are not detected.

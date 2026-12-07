@@ -148,7 +148,7 @@ func run(ctx context.Context, cfg config) error {
 	sup := &daemon.Supervisor{Config: daemon.Config{BinPath: cfg.DaemonBin, SockDir: cfg.SockDir}}
 	link := netsetup.Netlink{}
 	fw := netsetup.IPTables{Path: cfg.IPTablesBin, DefaultEgress: link.DefaultRouteInterface}
-	mgr := &manager.Manager{Daemons: sup, Links: link, Firewall: fw, Store: manager.FileStore{Store: store.Store{Dir: cfg.StateDir}}, SocketDir: cfg.SockDir}
+	mgr := &manager.Manager{Daemons: sup, Links: link, Firewall: fw, Router: netsetup.Router{Ops: netsetup.NetlinkRoutes{}, DefaultEgress: link.DefaultRouteInterface}, Store: manager.FileStore{Store: store.Store{Dir: cfg.StateDir}}, SocketDir: cfg.SockDir}
 	if cfg.HopEnabled {
 		mgr.Hop = hop.New(hop.Deps{Path: cfg.IPTablesBin, Conntrack: hop.NetlinkConntrack{}})
 	}

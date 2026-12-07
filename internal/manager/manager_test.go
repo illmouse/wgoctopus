@@ -625,3 +625,35 @@ func (d *blockingDevice) Get() (uapi.Live, error) {
 	d.once.Do(func() { d.entered <- struct{}{}; <-d.release })
 	return d.Device.Get()
 }
+
+type fakeRouter struct {
+	specs   []netsetup.RouteSpec
+	removed []string
+	warning string
+}
+
+func (f *fakeRouter) Ensure(s netsetup.RouteSpec) (string, error) {
+	f.specs = append(f.specs, s)
+	return f.warning, nil
+}
+func (f *fakeRouter) Remove(name string) error { f.removed = append(f.removed, name); return nil }
+
+func TestRouterReceivesGatewayAndWarningsSurface(t *testing.T) {
+	r := &fakeRouter{warning: "no gateway"}
+	m, _, _, _ := setup()
+	m.Router = r
+	in := state.Interface{Name: "awg0", Address: "10.8.0.1/24", SNATIP: "192.0.2.5", EgressGateway: "192.0.2.1"}
+	if err := m.applyInterface(context.Background(), in, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.specs) != 1 || r.specs[0].Gateway != "192.0.2.1" || r.specs[0].ClientSubnet != "10.8.0.0/24" {
+		t.Fatalf("%+v", r.specs)
+	}
+	if w := m.Warnings(); len(w) != 1 || w[0] != "no gateway" {
+		t.Fatalf("%v", w)
+	}
+	in.Mode = "client"
+	if err := m.applyInterface(context.Background(), in, true); err != nil || len(r.removed) != 1 || len(m.Warnings()) != 0 {
+		t.Fatal(err, r.removed, m.Warnings())
+	}
+}

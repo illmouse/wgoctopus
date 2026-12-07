@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from .config import schema_path
 from .crypto import Crypto
-from .models import HopLink, Instance, Node, NodeRevision, Peer, Placement, Probe
+from .models import HopLink, Instance, Node, NodeAddress, NodeRevision, Peer, Placement, Probe
 
 PROBE_KEEPALIVE = 5
 
@@ -65,6 +65,12 @@ def render_node_state(session: Session, node_id: int, crypto: Crypto | None = No
             value = (getattr(node, field) or getattr(instance, field)) if field != "mtu" else instance.mtu
             if value is not None:
                 interface[field] = value
+        if interface.get("snat_ip"):
+            # Gateway of the registered address that equals the effective snat_ip; absent -> agent auto-detects.
+            registered = session.scalars(select(NodeAddress).where(
+                NodeAddress.node_id == node_id, NodeAddress.address == interface["snat_ip"])).first()
+            if registered is not None and registered.gateway:
+                interface["egress_gateway"] = registered.gateway
         peers = session.scalars(select(Peer).where(Peer.instance_id == instance.id, Peer.enabled.is_(True))).all()
         for peer in sorted(peers, key=lambda item: item.public_key):
             prefix = 128 if ":" in peer.allowed_ip else 32

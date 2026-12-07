@@ -46,6 +46,12 @@ type HopApplier interface {
 	Apply(context.Context, *state.Hop) (hop.Result, error)
 }
 
+// PolicyRouter reconciles source routing for SNAT to a secondary IP; a warning does not fail the apply.
+type PolicyRouter interface {
+	Ensure(netsetup.RouteSpec) (warning string, err error)
+	Remove(name string) error
+}
+
 // Manager serializes all operations that mutate managed interfaces.
 type Manager struct {
 	Daemons   Supervisor
@@ -56,6 +62,7 @@ type Manager struct {
 	Device    DeviceFactory
 	After     func(time.Duration) <-chan time.Time
 	Hop       HopApplier
+	Router    PolicyRouter
 
 	mu              sync.Mutex
 	stateMu         sync.RWMutex
@@ -64,6 +71,7 @@ type Manager struct {
 	checksum        string
 	hopWasApplied   bool
 	warnings        []string
+	routeWarnings   map[string]string
 }
 
 // FileStore adapts the filesystem store to Manager's presence-aware store API.
@@ -107,6 +115,13 @@ func (m *Manager) ApplyContext(ctx context.Context, v state.State, allowDangerou
 		for _, name := range m.Daemons.Names() {
 			if wanted[name] {
 				continue
+			}
+			if m.Router != nil {
+				if err := m.Router.Remove(name); err != nil {
+					errs = append(errs, fmt.Errorf("%s routing removal: %w", name, err))
+					continue
+				}
+				delete(m.routeWarnings, name)
 			}
 			if m.Firewall != nil {
 				if err := m.Firewall.Remove(name); err != nil {
@@ -155,11 +170,20 @@ func (m *Manager) ApplyContext(ctx context.Context, v state.State, allowDangerou
 	return nil
 }
 
-// Warnings returns warnings from the latest hop reconciliation.
+// Warnings returns warnings from the latest hop reconciliation and source-routing setup.
 func (m *Manager) Warnings() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]string(nil), m.warnings...)
+	out := append([]string(nil), m.warnings...)
+	names := make([]string, 0, len(m.routeWarnings))
+	for name := range m.routeWarnings {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		out = append(out, m.routeWarnings[name])
+	}
+	return out
 }
 
 // HopStats returns current hop metrics, or zero values when the applier has no stats.
@@ -190,18 +214,44 @@ func (m *Manager) applyInterface(ctx context.Context, in state.Interface, allow 
 	}
 	if m.Firewall != nil {
 		if in.Mode == "client" {
-			return m.Firewall.Remove(in.Name)
-		}
-		prefix, err := netip.ParsePrefix(in.Address)
-		if err != nil {
-			return err
-		}
-		err = m.Firewall.Ensure(netsetup.FirewallSpec{Name: in.Name, ClientSubnet: prefix.Masked().String(), EgressIface: in.EgressInterface, SNATIP: in.SNATIP})
-		if err != nil {
-			return err
+			if err := m.Firewall.Remove(in.Name); err != nil {
+				return err
+			}
+		} else {
+			prefix, err := netip.ParsePrefix(in.Address)
+			if err != nil {
+				return err
+			}
+			err = m.Firewall.Ensure(netsetup.FirewallSpec{Name: in.Name, ClientSubnet: prefix.Masked().String(), EgressIface: in.EgressInterface, SNATIP: in.SNATIP})
+			if err != nil {
+				return err
+			}
 		}
 	}
+	if m.Router != nil {
+		return m.applyRouting(in)
+	}
 	return nil
+}
+
+func (m *Manager) applyRouting(in state.Interface) error {
+	delete(m.routeWarnings, in.Name)
+	if in.Mode == "client" {
+		return m.Router.Remove(in.Name)
+	}
+	prefix, err := netip.ParsePrefix(in.Address)
+	if err != nil {
+		return err
+	}
+	warning, err := m.Router.Ensure(netsetup.RouteSpec{Name: in.Name, ClientSubnet: prefix.Masked().String(), EgressIface: in.EgressInterface, SNATIP: in.SNATIP, Gateway: in.EgressGateway})
+	if warning != "" {
+		slog.Warn("source routing warning", "warning", warning)
+		if m.routeWarnings == nil {
+			m.routeWarnings = map[string]string{}
+		}
+		m.routeWarnings[in.Name] = warning
+	}
+	return err
 }
 
 func (m *Manager) socketDir() string {

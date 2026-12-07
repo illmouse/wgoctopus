@@ -50,6 +50,7 @@
         "mtu": {"type":"integer","minimum":576,"maximum":9000},
         "egress_interface": {"type":"string","minLength":1,"maxLength":15,"pattern":"^[A-Za-z0-9_=+.-]+$"},
         "snat_ip": {"type":"string","anyOf":[{"format":"ipv4"},{"format":"ipv6"}]},
+        "egress_gateway": {"type":"string","anyOf":[{"format":"ipv4"},{"format":"ipv6"}],"description":"Next hop for source routing when snat_ip is a secondary address; auto-detected from the main-table default route when omitted."},
         "obfuscation": {"$ref": "#/$defs/obfuscation"},
         "peers": {
           "type": "array",

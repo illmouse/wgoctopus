@@ -106,6 +106,32 @@ func TestOptionalInterfaceNetworkFields(t *testing.T) {
 	if s.Validate() == nil {
 		t.Fatal("accepted invalid snat_ip")
 	}
+	s.Interfaces[0].SNATIP = ""
+	s.Interfaces[0].EgressGateway = "gw"
+	if s.Validate() == nil {
+		t.Fatal("accepted invalid egress_gateway")
+	}
+	s.Interfaces[0].EgressGateway = "192.0.2.1"
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMultiIPExampleParses(t *testing.T) {
+	b, err := os.ReadFile("../../schema/examples/state.multi-ip.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s State
+	if err := json.Unmarshal(b, &s); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if s.Interfaces[0].EgressGateway != "2001:db8::ffff" {
+		t.Fatal("egress_gateway not parsed")
+	}
 }
 
 func TestOmittedNetworkFieldsPreserveChecksum(t *testing.T) {
