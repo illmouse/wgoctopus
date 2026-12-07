@@ -123,6 +123,7 @@ class SshPool:
             key_mtime = None
         return (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port,
                 getattr(node, "ssh_private_key_enc", None), getattr(node, "ssh_password_enc", None),
+                getattr(node, "ssh_key_id", None),
                 settings.ssh_key_file, key_mtime, settings.ssh_key_passphrase_file,
                 settings.ssh_known_hosts, settings.ssh_tofu,
                 # key rows are immutable and ids are never reused, so the id identifies the key material

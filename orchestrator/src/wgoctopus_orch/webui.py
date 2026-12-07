@@ -50,6 +50,7 @@ from .models import (
     Peer,
     Placement,
     Probe,
+    SshKey,
     UserInstanceAccess,
     UserRequest,
     WebAccount,
@@ -769,10 +770,15 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         info, denied = check(request)
         return denied or render("nodes.html", request, info, can_create=webauth.has_role(info.role, "admin"),
                                 create_only=False, **nodes_data())
+    def node_form_error(request, info, error, status_code=422):
+        with sessions() as s:
+            keys = ssh_keys.list_keys(s)
+        return render("nodes.html", request, info, status_code=status_code, can_create=True,
+                      create_only=True, nodes=[], form_error=error, ssh_keys=keys)
     @app.get("/ui/nodes/new", include_in_schema=False)
     def node_new_page(request: Request):
         info, denied = check(request, "admin")
-        return denied or render("nodes.html", request, info, can_create=True, create_only=True, nodes=[])
+        return denied or node_form_error(request, info, None, 200)
     @app.post("/ui/nodes/create", include_in_schema=False)
     async def node_create(request: Request):
         info, denied = check(request, "admin", page=False)
@@ -794,9 +800,17 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             if not name or len(name) > 64 or not 1 <= ssh_port <= 65535 or not 1 <= agent_port <= 65535 \
                     or mode not in {"push", "pull", "auto"} or kind not in {"awg", "hop"}:
                 raise ValueError
+            ssh_user = val("ssh_user")
+            if not ssh_user and mode != "pull":
+                return node_form_error(request, info, t("py.ssh_user_required"))
+            ssh_key_id = int(val("ssh_key_id")) if val("ssh_key_id") else None
+            if ssh_key_id is not None:
+                with sessions() as s:
+                    if s.get(SshKey, ssh_key_id) is None:
+                        return node_form_error(request, info, t("py.unknown_ssh_key"))
             with sessions.begin() as s:
                 node = service.create_node(
-                    s, name, val("ssh_host", "-"), val("ssh_user", "pull"),
+                    s, name, val("ssh_host", "-"), ssh_user or "pull", ssh_key_id=ssh_key_id,
                     ssh_port=ssh_port, mgmt_mode=mode,
                     ssh_private_key=val("ssh_private_key"), ssh_public_key=val("ssh_public_key"),
                     ssh_password=val("ssh_password"),
@@ -808,8 +822,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 ident = node.id
             return Response(status_code=303, headers={**SECURITY_HEADERS, "Location": f"/ui/nodes/{ident}"})
         except (ValueError, TypeError):
-            return render("nodes.html", request, info, status_code=422, can_create=True,
-                          create_only=True, nodes=[], form_error=t("py.check_the_node_name_ports"))
+            return node_form_error(request, info, t("py.check_the_node_name_ports"))
 
     @app.get("/ui/fragments/nodes", include_in_schema=False)
     def nodes_fragment(request: Request):

@@ -287,7 +287,7 @@ def create_node(session: Session, name, ssh_host, ssh_user, *, ssh_port=22, mgmt
                 agent_port=18080, agent_token=None, egress_interface=None, snat_ip=None,
                 enabled=True, kind="awg", wan_interface=None, hop_ip=None, backend_ip=None, pull_public_key=None,
                 ssh_private_key=None, ssh_public_key=None, ssh_password=None, protected=False,
-                provision_options=None, crypto=None, addresses=None):
+                provision_options=None, crypto=None, addresses=None, ssh_key_id=None):
     if mgmt_mode not in {"push", "pull", "auto"}:
         raise ValueError("mgmt_mode must be 'push', 'pull', or 'auto'")
     if ssh_private_key and not ssh_public_key:
@@ -315,7 +315,7 @@ def create_node(session: Session, name, ssh_host, ssh_user, *, ssh_port=22, mgmt
                 ssh_private_key_enc=_crypto(crypto).encrypt(ssh_private_key) if ssh_private_key else None,
                 ssh_public_key=ssh_public_key,
                 ssh_password_enc=_crypto(crypto).encrypt(ssh_password) if ssh_password else None,
-                protected=protected, provision_options=provision_options)
+                protected=protected, provision_options=provision_options, ssh_key_id=ssh_key_id)
     with _transaction(session):
         session.add(node)
         session.flush()

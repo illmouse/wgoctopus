@@ -12,7 +12,8 @@
   <input type="hidden" name="_csrf" value="{{ info.csrf }}">
     {% call form_field(t("nodes.name"), "name") %}<input class="form-control" id="name" name="name" required>{% endcall %}
     {% call form_field(t("nodes.ssh_host"), "ssh_host") %}<input class="form-control" id="ssh_host" name="ssh_host" placeholder="{{ t('nodes.ssh_host_placeholder') }}">{% endcall %}
-    {% call form_field(t("nodes.ssh_user"), "ssh_user") %}<input class="form-control" id="ssh_user" name="ssh_user" value="pull">{% endcall %}
+    {% call form_field(t("nodes.ssh_user"), "ssh_user", t("nodes.ssh_user_hint")) %}<input class="form-control" id="ssh_user" name="ssh_user" placeholder="root">{% endcall %}
+    {% call form_field(t("nodes.ssh_key"), "ssh_key_id", t("nodes.ssh_key_hint")) %}<select class="form-select" id="ssh_key_id" name="ssh_key_id"><option value="">{{ t("nodes.ssh_key_default") }}</option>{% for k in ssh_keys or [] %}<option value="{{ k.id }}" title="{{ k.public_key }}">{{ k.name }} ({{ k.fingerprint[:19] }})</option>{% endfor %}</select>{% endcall %}
     {% call form_field(t("nodes.ssh_password"), "ssh_password") %}<input class="form-control" id="ssh_password" name="ssh_password" type="password" autocomplete="new-password">{% endcall %}
     {% call form_field(t("nodes.ssh_private_key"), "ssh_private_key") %}<textarea class="form-control" id="ssh_private_key" name="ssh_private_key" autocomplete="off"></textarea>{% endcall %}
     {% call form_field(t("nodes.ssh_public_key"), "ssh_public_key") %}<input class="form-control" id="ssh_public_key" name="ssh_public_key">{% endcall %}

@@ -291,18 +291,25 @@ def test_resolution_order(db, crypto):
     with sessions.begin() as s:
         row = ssh_keys.generate_key(s, "d", "t", crypto)
         key_id, db_fp = row.id, row.fingerprint
-    other = SimpleNamespace(ssh_private_key_enc=None, ssh_key_id=key_id)  # ssh_key_id ignored for now
+    other = SimpleNamespace(ssh_private_key_enc=None, ssh_key_id=key_id)  # no own key: ssh_key_id applies before env/default
     with_key = SimpleNamespace(ssh_private_key_enc=crypto.encrypt(node_pem), ssh_key_id=None)
     only_db = Settings(ssh_default_key_id=key_id)
     both = Settings(ssh_default_key_id=key_id, ssh_key_file=str(tmp / "env"))
     assert ssh_keys.resolve_client_key(with_key, both, crypto, sessions).fingerprint == node_key.get_fingerprint()
     assert ssh_keys.resolve_client_key(with_key, both, crypto, sessions).source == "node"
-    r = ssh_keys.resolve_client_key(other, both, crypto, sessions)
+    r = ssh_keys.resolve_client_key(other, both, crypto, sessions)  # ssh_key_id beats env file and default
+    assert (r.source, r.fingerprint) == ("node_key_id", db_fp)
+    assert ssh_keys.resolve_client_key(SimpleNamespace(ssh_private_key_enc=crypto.encrypt(node_pem), ssh_key_id=key_id),
+                                       both, crypto, sessions).source == "node"
+    none = SimpleNamespace(ssh_private_key_enc=None, ssh_key_id=None)
+    r = ssh_keys.resolve_client_key(none, both, crypto, sessions)
     assert (r.source, r.fingerprint) == ("env_file", env_key.get_fingerprint())
-    r = ssh_keys.resolve_client_key(other, only_db, crypto, sessions)
+    r = ssh_keys.resolve_client_key(none, only_db, crypto, sessions)
     assert (r.source, r.fingerprint) == ("db_default", db_fp)
-    assert ssh_keys.resolve_client_key(other, Settings(), crypto, sessions) is None
-    assert ssh_keys.resolve_client_key(other, Settings(ssh_default_key_id=999), crypto, sessions) is None
+    assert ssh_keys.resolve_client_key(none, Settings(), crypto, sessions) is None
+    assert ssh_keys.resolve_client_key(none, Settings(ssh_default_key_id=999), crypto, sessions) is None
+    with pytest.raises(ssh_keys.SshKeyError):
+        ssh_keys.resolve_client_key(SimpleNamespace(ssh_private_key_enc=None, ssh_key_id=999), both, crypto, sessions)
     assert ssh_keys.resolve_global_key(only_db, crypto, None) is None  # no session factory -> cannot read the database
 
 

@@ -56,5 +56,7 @@ S = {'py.account_change_denied': 'Account change denied.',
  'py.user_not_found': 'User not found.',
  'py.you_cannot_delete_your_own': 'You cannot delete your own account.',
  'py.you_cannot_disable_or_demote': 'You cannot disable or demote your own account.',
+ 'py.ssh_user_required': 'SSH user is required for push and auto management.',
+ 'py.unknown_ssh_key': 'Unknown SSH key.',
  'py.parameters_must_be_scalar': 'Parameters must be scalar values.',
 }

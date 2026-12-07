@@ -287,6 +287,7 @@ class NodeIn(Strict):
     ssh_private_key: str | None = None
     ssh_public_key: str | None = None
     ssh_password: str | None = None
+    ssh_key_id: int | None = Field(default=None, ge=1)
     mgmt_mode: str = Field(default="push", pattern="^(push|pull|auto)$")
     pull_public_key: str | None = None
     agent_port: int = Field(default=18080, ge=1, le=65535)
@@ -374,7 +375,7 @@ class NodePatch(Strict):
     wan_interface: str | None = None
     hop_ip: str | None = None
     backend_ip: str | None = None
-    ssh_key_id: int | None = Field(default=None, ge=1)  # stored only; not used for connections yet (roadmap 6a)
+    ssh_key_id: int | None = Field(default=None, ge=1)
 
     @field_validator("ssh_public_key")
     @classmethod
@@ -1563,7 +1564,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @app.post("/v1/nodes",dependencies=[Depends(auth)],status_code=201)
     def create_node(body:NodeIn,s:Session=Depends(db)):
-        n=service.create_node(s,body.name,body.ssh_host or "-",body.ssh_user or "pull",ssh_port=body.ssh_port,mgmt_mode=body.mgmt_mode,agent_port=body.agent_port,agent_token=body.agent_token,egress_interface=body.egress_interface,snat_ip=body.snat_ip,enabled=body.enabled,kind=body.kind,wan_interface=body.wan_interface,hop_ip=body.hop_ip,backend_ip=body.backend_ip,pull_public_key=body.pull_public_key,ssh_private_key=body.ssh_private_key,ssh_public_key=body.ssh_public_key,ssh_password=body.ssh_password,protected=body.protected,provision_options=valid_options(body.provision) if body.provision is not None else None,crypto=cipher,addresses=[a.model_dump() for a in body.addresses] if body.addresses else None)
+        if body.ssh_key_id is not None and s.get(SshKey, body.ssh_key_id) is None: raise HTTPException(422, "unknown ssh_key_id")
+        n=service.create_node(s,body.name,body.ssh_host or "-",body.ssh_user or "pull",ssh_port=body.ssh_port,mgmt_mode=body.mgmt_mode,agent_port=body.agent_port,agent_token=body.agent_token,egress_interface=body.egress_interface,snat_ip=body.snat_ip,enabled=body.enabled,kind=body.kind,wan_interface=body.wan_interface,hop_ip=body.hop_ip,backend_ip=body.backend_ip,pull_public_key=body.pull_public_key,ssh_private_key=body.ssh_private_key,ssh_public_key=body.ssh_public_key,ssh_password=body.ssh_password,protected=body.protected,provision_options=valid_options(body.provision) if body.provision is not None else None,crypto=cipher,ssh_key_id=body.ssh_key_id,addresses=[a.model_dump() for a in body.addresses] if body.addresses else None)
         return node(n,s)
 
     @app.get("/v1/nodes",dependencies=[Depends(auth)])

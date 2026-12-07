@@ -64,7 +64,7 @@ class Node(Base):
     ssh_private_key_enc: Mapped[str | None] = mapped_column(Text)
     ssh_public_key: Mapped[str | None] = mapped_column(Text)
     ssh_password_enc: Mapped[str | None] = mapped_column(Text)
-    # Reserved for per-node key selection (roadmap 6a); stored and exposed, not used in key resolution yet.
+    # Stored key used to log in to this node (see ssh_keys.resolve_client_key).
     ssh_key_id: Mapped[int | None] = mapped_column(ForeignKey("ssh_keys.id", ondelete="RESTRICT"), index=True)
     pull_public_key: Mapped[str | None] = mapped_column(Text)
     protected: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)

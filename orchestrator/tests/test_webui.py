@@ -465,9 +465,36 @@ def test_node_new_page_and_inline_validation(ui):
     assert client.post("/ui/nodes/create", data={
         "name": "", "_csrf": csrf_of(client)["X-CSRF-Token"],
     }).status_code == 422
+    token = csrf_of(client)["X-CSRF-Token"]
+    form = {"name": "n-push", "_csrf": token, "mgmt_mode": "push", "ssh_host": "h"}
+    r = client.post("/ui/nodes/create", data=form)  # push needs an SSH user
+    assert r.status_code == 422 and "SSH user is required" in r.text
+    r = client.post("/ui/nodes/create", data={**form, "ssh_user": "root", "ssh_key_id": "999"})
+    assert r.status_code == 422 and "Unknown SSH key" in r.text
+    assert client.post("/ui/nodes/create", data={"name": "n-pull", "_csrf": token, "mgmt_mode": "pull"}).status_code == 303
     client.cookies.clear()
     login(client, "view")
     assert client.get("/ui/nodes/new").status_code == 403
+
+
+def test_node_create_form_ssh_key_select(ui):
+    from sqlalchemy import select
+
+    from wgoctopus_orch import ssh_keys
+    from wgoctopus_orch.crypto import Crypto
+    from wgoctopus_orch.models import Node
+    client, sessions = ui
+    with sessions.begin() as s:
+        key_id = ssh_keys.generate_key(s, "deploy", "t", Crypto()).id
+    login(client)
+    page = client.get("/ui/nodes/new").text
+    assert 'name="ssh_key_id"' in page and "Default (global key)" in page and "deploy (SHA256:" in page
+    assert 'value="pull"' not in page
+    r = client.post("/ui/nodes/create", data={"name": "n-key", "_csrf": csrf_of(client)["X-CSRF-Token"],
+                                              "ssh_host": "h", "ssh_user": "root", "ssh_key_id": str(key_id)})
+    assert r.status_code == 303
+    with sessions() as s:
+        assert s.scalar(select(Node.ssh_key_id).where(Node.name == "n-key")) == key_id
 
 
 def test_provision_from_ui_runs_and_streams_log(ui):
@@ -616,7 +643,7 @@ def test_admin_can_create_instance_node_and_placement(ui):
     client, sessions = ui
     login(client)
     token = {"_csrf": client.get("/auth/me").json()["csrf_token"]}
-    assert client.post("/ui/nodes/create", data={"name": "node1", **token}).status_code == 303
+    assert client.post("/ui/nodes/create", data={"name": "node1", "ssh_user": "root", **token}).status_code == 303
     node_page = client.get("/ui/nodes")
     assert "node1" in node_page.text
     assert client.post("/ui/instances/create", data={"name": "wgnew", "address": "10.9.0.1/24",
@@ -640,7 +667,7 @@ def test_node_and_instance_delete_require_admin_csrf_and_confirmation(ui):
     login(client)
     csrf = csrf_of(client)
     token = {"_csrf": csrf["X-CSRF-Token"]}
-    assert client.post("/ui/nodes/create", data={"name": "removable-node", **token}).status_code == 303
+    assert client.post("/ui/nodes/create", data={"name": "removable-node", "ssh_user": "root", **token}).status_code == 303
     assert client.post("/ui/instances/create", data={
         "name": "removable", "address": "10.50.0.1/24", "listen_port": "52000", **token,
     }).status_code == 303

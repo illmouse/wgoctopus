@@ -194,7 +194,7 @@ class ProvisionRunner:
             if not job or job.state != "queued":
                 return
             node = s.get(Node, job.node_id)
-            snapshot = {k: getattr(node, k) for k in ("id", "name", "kind", "ssh_host", "ssh_port", "ssh_user", "mgmt_mode", "agent_port", "agent_token_enc", "ssh_private_key_enc", "ssh_public_key", "ssh_password_enc")}
+            snapshot = {k: getattr(node, k) for k in ("id", "name", "kind", "ssh_host", "ssh_port", "ssh_user", "mgmt_mode", "agent_port", "agent_token_enc", "ssh_private_key_enc", "ssh_public_key", "ssh_password_enc", "ssh_key_id")}
             job.state, job.started_at = "running", now_utc()
             options = dict(job.options or {})
             node_po = dict(node.provision_options or {})
@@ -230,7 +230,8 @@ class ProvisionRunner:
             ctx = StepContext(node_obj, self.settings, executor, options, token,
                               [token, extra.get("ssh_private_key", ""), extra.get("ssh_password", "")], extra,
                               save_ssh_key=save_ssh_key, session_factory=self.session_factory,
-                              global_key_loader=lambda: ssh_keys.resolve_global_key(
+                              global_key_loader=lambda: ssh_keys.resolve_client_key(
+                                  SimpleNamespace(ssh_key_id=snapshot.get("ssh_key_id"), ssh_private_key_enc=None),
                                   self.settings, self.crypto, self.session_factory))
             for seq, step in enumerate(self.steps):
                 with self.session_factory.begin() as s:

@@ -7,7 +7,7 @@ by parsing them before anything is stored.
 Resolution order for the key that authenticates the orchestrator to a node (``resolve_client_key``):
 
 1. the node's own ``ssh_private_key_enc`` (per-node key, unchanged behaviour);
-2. the node's ``ssh_key_id`` - reserved for roadmap 6a, deliberately ignored for now;
+2. the node's ``ssh_key_id`` - a key stored in the database (Settings -> SSH keys); a dangling id raises SshKeyError;
 3. the env ``WGOCTOPUS_SSH_KEY_FILE`` (when set it wins and locks the database default);
 4. the database default key (setting ``ssh_default_key_id``).
 
@@ -104,7 +104,18 @@ def resolve_client_key(node, settings, crypto=None, session_factory=None) -> Res
             crypto = Crypto()
         key = asyncssh.import_private_key(crypto.decrypt(node_key))
         return ResolvedKey(key, "node", key.get_fingerprint())
-    # node.ssh_key_id is intentionally not consulted yet (roadmap 6a).
+    key_id = getattr(node, "ssh_key_id", None)
+    if key_id is not None:
+        if session_factory is None:
+            raise SshKeyError("missing")
+        if crypto is None:
+            from .crypto import Crypto
+            crypto = Crypto()
+        with session_factory() as session:
+            row = session.get(SshKey, key_id)
+            if row is None:
+                raise SshKeyError("missing")
+            return ResolvedKey(load_db_key(row, crypto), "node_key_id", row.fingerprint)
     return resolve_global_key(settings, crypto, session_factory)
 
 
