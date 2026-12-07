@@ -176,13 +176,19 @@ async def harden(ctx):
     await ex.run("install -d -m 0755 /etc/fail2ban/jail.d")
     await ex.run("tee /etc/fail2ban/jail.d/wgoctopus.conf >/dev/null", stdin=jail.encode())
     await ex.run("systemctl enable --now fail2ban; systemctl reload fail2ban")
+    ignore = "".join(f"iptables -A WGOCTOPUS-SSH -s {shlex.quote(ip)} -j RETURN\n"
+                     for ip in getattr(ctx.settings, "fail2ban_ignoreip", ()) if ":" not in ip)
     firewall = (
         "#!/bin/sh\n"
         "iptables -N WGOCTOPUS-INPUT 2>/dev/null || true\n"
+        "iptables -N WGOCTOPUS-SSH 2>/dev/null || true\n"
         "iptables -F WGOCTOPUS-INPUT\n"
-        f"iptables -A WGOCTOPUS-INPUT -p tcp --dport {ssh_port} -m conntrack --ctstate NEW "
+        "iptables -F WGOCTOPUS-SSH\n"
+        + ignore +
+        "iptables -A WGOCTOPUS-SSH -m conntrack --ctstate NEW "
         "-m hashlimit --hashlimit-above 6/minute --hashlimit-burst 10 "
         "--hashlimit-mode srcip --hashlimit-name wgoctopus_ssh -j DROP\n"
+        f"iptables -A WGOCTOPUS-INPUT -p tcp --dport {ssh_port} -j WGOCTOPUS-SSH\n"
         f"iptables -A WGOCTOPUS-INPUT -p tcp --dport {ctx.node.agent_port} ! -i lo -j DROP\n"
         "iptables -A WGOCTOPUS-INPUT -j RETURN\n"
         "iptables -C INPUT -j WGOCTOPUS-INPUT 2>/dev/null || iptables -I INPUT 1 -j WGOCTOPUS-INPUT\n"

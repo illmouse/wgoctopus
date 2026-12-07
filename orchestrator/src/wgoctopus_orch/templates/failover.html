@@ -8,6 +8,12 @@
   {% if can_operate %}<button type="button" class="btn btn-primary" data-open-dialog="manual-failover">{{ t("failover.switch_instance") }}</button>{% endif %}
   {% if can_admin %}<button type="button" class="btn" data-open-dialog="add-hop-link">{{ t("failover.add_hop_link") }}</button><button type="button" class="btn" data-open-dialog="add-probe">{{ t("failover.add_probe") }}</button>{% endif %}
 {% endcall %}
+<details class="card" style="padding:1rem;margin-bottom:1rem"><summary><strong>{{ t("failover.howto_title") }}</strong></summary>
+  <p>{{ t("failover.howto_1") }}</p>
+  <p>{{ t("failover.howto_2") }}</p>
+  <p>{{ t("failover.howto_3") }}</p>
+  <p>{{ t("failover.howto_4") }}</p>
+</details>
 {% call card(t("failover.failover_settings")) %}
   <div class="datagrid">
     <div class="datagrid-item"><div class="datagrid-title">{{ t("failover.mode") }}</div><div class="datagrid-content">{{ badge(settings.mode, 'muted' if settings.mode == 'off' else 'ok') }}{% if not settings.active %} {{ t("failover.evaluator_not_running") }}{% endif %}</div></div>
@@ -57,8 +63,9 @@
 {% call modal("add-hop-link", t("failover.add_hop_link")) %}<form method="post" action="/ui/failover/links" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="Hop link added">
   <div class="form-errors error" role="alert"></div>
   <input type="hidden" name="_csrf" value="{{ info.csrf }}">
-  {% call form_field(t("failover.hop"), "hop_id") %}<select class="form-select" name="hop_id" required>{% for item in nodes if item.kind == 'hop' %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
-  {% call form_field(t("failover.instance"), "instance_id") %}<select class="form-select" name="instance_id" required>{% for item in instances %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
+  <p class="form-hint">{{ t("failover.link_intro") }}</p>
+  {% call form_field(t("failover.hop"), "hop_id", t("failover.link_hop_hint")) %}<select class="form-select" name="hop_id" required>{% for item in nodes if item.kind == 'hop' %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
+  {% call form_field(t("failover.instance"), "instance_id", t("failover.link_instance_hint")) %}<select class="form-select" name="instance_id" required>{% for item in instances %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
   <div class="dialog-actions"><button type="submit" class="btn btn-primary">{{ t("failover.add_hop_link") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div>
 </form>{% endcall %}
 {% endif %}
@@ -76,9 +83,10 @@
 {% call modal("add-probe", t("failover.add_probe")) %}<form method="post" action="/ui/failover/probes" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("failover.probe_added") }}">
   <div class="form-errors error" role="alert"></div>
   <input type="hidden" name="_csrf" value="{{ info.csrf }}">
-  {% call form_field(t("failover.hop"), "hop_id") %}<select class="form-select" name="hop_id" required>{% for item in nodes if item.kind == 'hop' %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
-  {% call form_field(t("failover.instance"), "instance_id") %}<select class="form-select" name="instance_id" required>{% for item in instances %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
-  {% call form_field(t("failover.runner_node"), "runner_node_id") %}<select class="form-select" name="runner_node_id" required>{% for item in nodes %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
+  <p class="form-hint">{{ t("failover.probe_intro") }}</p>
+  {% call form_field(t("failover.hop"), "hop_id", t("failover.probe_hop_hint")) %}<select class="form-select" name="hop_id" required>{% for item in nodes if item.kind == 'hop' %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
+  {% call form_field(t("failover.instance"), "instance_id", t("failover.probe_instance_hint")) %}<select class="form-select" name="instance_id" required>{% for item in instances %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
+  {% call form_field(t("failover.runner_node"), "runner_node_id", t("failover.probe_runner_hint")) %}<select class="form-select" name="runner_node_id" required>{% for item in nodes if item.kind != 'hop' %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
   <div class="dialog-actions"><button type="submit" class="btn btn-primary">{{ t("failover.add_probe") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div>
 </form>{% endcall %}
 {% endif %}
