@@ -301,21 +301,44 @@ addEventListener("resize", () => closeMenus());
   const fields = () => [...form.elements].filter((f) => f.name && f.name !== "_csrf" && f.type !== "hidden" && f.type !== "submit");
   const render = () => {
     const rows = new Set();
-    let n = 0;
-    fields().forEach((f) => { if (changed(f)) { n++; rows.add(f.closest("tr")); } });
+    let n;
+    fields().forEach((f) => { if (changed(f)) rows.add(f.closest("tr")); });
+    form.querySelectorAll('input[name^="revert."]:not(:disabled)').forEach((h) => rows.add(h.closest("tr")));
+    n = rows.size;
     form.querySelectorAll("tr.is-dirty").forEach((r) => { if (!rows.has(r)) r.classList.remove("is-dirty"); });
     rows.forEach((r) => r && r.classList.add("is-dirty"));
     bar.querySelector(".settings-bar-text").textContent = (n === 1 ? bar.dataset.one : bar.dataset.many).replace("{n}", n);
     bar.hidden = n === 0;
   };
-  document.addEventListener("input", (e) => { if (form.contains(e.target)) render(); });
-  document.addEventListener("change", (e) => { if (form.contains(e.target)) render(); });
+  const pending = (row) => row.querySelector('input[name^="revert."]');
+  const edited = (e) => { // a manual edit cancels a pending revert on that row
+    if (!form.contains(e.target)) return;
+    const h = pending(e.target.closest("tr") || form);
+    if (h) h.disabled = true;
+    render();
+  };
+  document.addEventListener("input", edited);
+  document.addEventListener("change", edited);
+  // "Revert to default": show the default in the field and queue the revert; nothing is applied until Save.
+  form.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-revert]");
+    if (!b) return;
+    const row = b.closest("tr"), d = b.dataset.revert;
+    row.querySelectorAll("[name^='v.']").forEach((f) => {
+      if (f.type === "hidden") return;
+      if (f.type === "checkbox") f.checked = f.name === "v.alert_kinds" ? d.split(",").includes(f.value) : d === "1";
+      else f.value = d;
+    });
+    pending(row).disabled = false;
+    render();
+  });
   bar.addEventListener("click", (e) => {
     const act = e.target.closest("[data-act]");
     if (!act) return;
     if (act.dataset.act === "save") form.requestSubmit();
     else {
       form.reset();
+      form.querySelectorAll('input[name^="revert."]').forEach((h) => { h.disabled = true; });
       fields().forEach((f) => {
         const o = f.dataset.orig;
         if (o === undefined) return;

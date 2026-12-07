@@ -103,6 +103,11 @@ def test_ui_page_renders_and_edit_requires_csrf(web):
     assert r.status_code == 303 and by_key(client)["failover_mode"]["source"] == "default"
     bad = client.post("/ui/settings/failover_mode", data={"value": "bogus", "_csrf": csrf})
     assert bad.status_code == 422
+    # page-wide revert: queued via revert.<key>, applied on save; the field value is ignored
+    client.post("/ui/settings/failover_mode", data={"value": "off", "_csrf": csrf})
+    assert 'name="revert.failover_mode"' in client.get("/ui/settings").text
+    r = client.post("/ui/settings-all", data={"revert.failover_mode": "1", "v.failover_mode": "off", "_csrf": csrf})
+    assert r.status_code == 303 and by_key(client)["failover_mode"]["source"] == "default"
 
 
 def test_settings_are_admin_only(web):

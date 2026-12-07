@@ -1551,8 +1551,10 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         posted = parse_qs((await request.body()).decode("utf-8", "replace"))
         has_access = lambda: allow_no_auth or api_tokens.has_tokens(env_token(), sessions)
         errors, status, todo = {}, 200, []
+        reverts = [it["key"] for it in settings_api.list_items(live)
+                   if ("revert." + it["key"]) in posted and it["editable"] and (group is None or it["group"] == group)]
         for it in settings_api.list_items(live):
-            if (group is not None and it["group"] != group) or not it["editable"]:
+            if (group is not None and it["group"] != group) or not it["editable"] or it["key"] in reverts:
                 continue
             values = posted.get("v." + it["key"])
             if values is None and it["key"] == "alert_kinds":
@@ -1576,6 +1578,8 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 status = max(status, exc.status)
         if not errors:
             try:
+                for key in reverts:
+                    settings_api.revert(live, key, info.username)
                 for key, value in todo:  # shortcut: a cross-key rejection at write time can leave earlier keys saved
                     settings_api.write(live, key, value, info.username, has_access)
             except settings_api.SettingError as exc:

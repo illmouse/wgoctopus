@@ -79,7 +79,7 @@ main>.mb-3>.form-field:last-child,.card-body>.form-field:last-child{margin-botto
 .data-table:has(.row-actions) th:last-child{background:linear-gradient(var(--tblr-bg-surface-tertiary),var(--tblr-bg-surface-tertiary)),var(--tblr-bg-surface,#fff)}
 /* sticky cells are stacking contexts: lift the cell holding the open menu above every other row's sticky cell */
 .data-table:has(.row-actions) td:last-child:has(.row-menu[open]){z-index:5}}
-@media(min-width:576px){.data-table:has(td:last-child .btn) th:last-child,.data-table:has(td:last-child .btn) td:last-child{text-align:right}}
+@media(min-width:576px){.data-table:has(.row-actions) th:last-child,.data-table:has(.row-actions) td:last-child{text-align:right}}
 .row-actions>*{flex:none}
 .row-actions.flex-wrap{flex-wrap:wrap}
 .data-table:has(.row-actions) td:last-child{white-space:nowrap;overflow-wrap:normal}
