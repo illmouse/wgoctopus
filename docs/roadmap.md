@@ -118,6 +118,8 @@ After the track:
 11. **P2 — CI gaps.** Add workflows for the schema check and Go lint/test; run e2e in a manual workflow.
 12. **P2 — i18n.** Add the ru catalog for the web UI (only en exists; bot already has ru/en).
 12a. **P2 — Timezone-aware datetimes from SQLite.** Add a TypeDecorator returning UTC-aware values (audit naive/aware comparisons); REST API currently returns `last_seen_at` etc. without tz suffix. The web UI already normalizes via the `iso_utc` filter.
+12b. **P2 — Hop failover with DNS.** Failover for a failing hop (not only awg nodes): manage DNS records and switch the record to another hop's IP (provider API, TTL handling, guard rails, confirmation like node failover). Not started.
+12c. **P2 — Orchestrator as probe runner.** Probe from the orchestrator itself (a userspace AmneziaWG client holding a live session to the instance via the hop or directly, depending on the routes), so no spare awg node is needed. Needs a design: a tun/netns in the pod or a sidecar agent.
 13. **P3 — Persist failover down-timers; evaluate active-active (hop-side `jhash`).**
 14. **P3 — Housekeeping.** Remove the empty `cmd/uapi-probe` and `agent/` leftovers if unused, refresh the stale "Facts about current code" section in the plan.
 15. **P3 — Live rebuild of alerts, Telegram and the pull server.** Today the alert dispatcher, notifier, Telegram bot, pull server, SSH watchdog and web admin bootstrap are built once in the lifespan and see database values at startup only (`restart_required`). Rebuild them on `LiveSettings.on_change` (a small supervisor) so changes apply without a restart.
