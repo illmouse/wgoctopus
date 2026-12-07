@@ -126,7 +126,7 @@ Input: node record with SSH access (host, port, user, key reference). Steps (eac
 
 After provisioning the root key is no longer needed. Jobs are stored in the DB (`provision_jobs`, `provision_steps`), visible in the UI with live log, and never log secrets. Production hosts can be protected with `protected: true` in the node record; provisioning them requires explicit confirmation.
 
-The node card has an "IP addresses" section (admin can add/delete addresses: address, prefix, interface, static/dynamic mode, optional gateway; badges for mode and state) and, once addresses exist, an "Egress source IP (SNAT)" dropdown (`auto (MASQUERADE)` or a registered address). The node create form has an "Additional IPs" textarea (one per line, optional `/prefix`). Routes (admin, CSRF): `POST /ui/nodes/{id}/addresses`, `POST /ui/nodes/{id}/addresses/{addr_id}/delete`, `POST /ui/nodes/{id}/snat`. Instances have no snat edit form in the UI; set it via the API.
+The node card has an "IP addresses" section (admin can add/delete addresses: address, prefix, interface, static/dynamic mode, optional gateway; badges for mode and state) and, once addresses exist, an "Egress source IP (SNAT)" dropdown (`auto (MASQUERADE)` or a registered address). The node create form has an "Additional IPs" textarea (one per line, optional `/prefix`). The "Check addresses" button re-scans the node over SSH (no host changes), refreshes the state badges, warns about DHCP (dynamic) addresses and lists addresses "found on node, not registered" with an Add button (registers them as `source=discovered`). Routes (admin, CSRF): `POST /ui/nodes/{id}/addresses/scan`, `POST /ui/nodes/{id}/addresses/discovered`, `POST /ui/nodes/{id}/addresses`, `POST /ui/nodes/{id}/addresses/{addr_id}/delete`, `POST /ui/nodes/{id}/snat`. Instances have no snat edit form in the UI; set it via the API.
 
 Egress (secondary IP, policy routing) stays an optional step driven by node fields (`egress_interface`, `snat_ip`, `gateway`).
 
@@ -190,3 +190,16 @@ Endpoints: `GET /auth/methods`, `GET /auth/oidc/login` (303 to the IdP, state bo
 ## AWG generator attribution
 
 The Generate section on `/ui/instances/new` is based on [Any-Tech-ARCHITECT](https://github.com/VAIPROG/Any-Tech-ARCHITECT) (VAI_PROG, MIT) and links to it; see [third-party-awg-generator.md](third-party-awg-generator.md).
+
+
+## Multi-IP nodes
+
+Provisioning has an `addresses` step (after `detect`, skipped when the node has no registered addresses). It reads `ip -j addr show` (falls back to `ip -o addr show`) and, for every registered address:
+
+- present on any interface: state `present`, empty `interface`/`prefix_len` are filled in. If the kernel marks it dynamic (DHCP / finite lifetime) the row becomes `mode=dynamic` and the step log warns that it will not be managed.
+- absent and `mode=static`: added persistently, then verified; state `added` (or `missing` and a failed step if it is still absent). The interface is `interface` or the default-route interface; the prefix is `prefix_len`, else the prefix of the first static global address of that family on the interface, else `/32` (`/128`).
+- absent and `dynamic`/`unknown`: state `missing`, nothing is changed.
+
+The manager is detected in order: netplan, systemd-networkd, ifupdown, NetworkManager. Only files owned by wgoctopus are written: `/etc/netplan/90-wgoctopus-addresses.yaml` (0600, `netplan generate` then `netplan apply`, rolled back if generate fails, only for interfaces already defined in other netplan files), `/etc/systemd/network/<matching>.network.d/90-wgoctopus.conf` (+ `networkctl reload`), `/etc/network/interfaces.d/wgoctopus-addresses` (alias stanzas with `up ip addr add ... || true` / `down ip addr del ... || true`), or `nmcli connection modify <con> +ipv4.addresses ...` + `nmcli device reapply`. Every address is also added live with `ip addr add` (an existing address is not an error). If no manager is detected or no safe persistent route exists, the address is added live only and the log says it will NOT survive reboot.
+
+It never removes or edits an existing address, route, DHCP setting or foreign config file, and only ever adds addresses on the interface that carries the SSH management address. Limits: netplan entries are written under `ethernets` only (bridges, bonds and VLAN definitions fall back to live-only), and a networkd `.network` file must match the interface by an exact `Name=`.

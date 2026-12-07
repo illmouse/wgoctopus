@@ -46,6 +46,19 @@
 </tr>
 {% else %}<tr><td colspan="7" class="text-secondary">{{ t("node.address_none") }}</td></tr>{% endfor %}
 {% endcall %}
+{% if node.addresses and node.addresses|selectattr("mode", "equalto", "dynamic")|list %}<p class="text-warning">{{ t("node.address_dynamic_warning") }}</p>{% endif %}
+{% if can_provision and node.addresses %}
+<form method="post" action="/ui/nodes/{{ node.id }}/addresses/scan" class="mb-3"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn" title="{{ t('node.address_scan_help') }}">{{ t("node.address_scan") }}</button></form>
+{% endif %}
+{% if scan %}
+<div class="card mb-3"><div class="card-body">
+  {% if scan.error %}<div class="text-danger">{{ t("node.address_scan_failed") }}: {{ scan.error }}</div>{% else %}
+  {% for w in scan.warnings %}<div class="text-warning">{{ w }}</div>{% endfor %}
+  {% if scan.unregistered %}<h4>{{ t("node.address_unregistered") }}</h4>
+  {% for u in scan.unregistered %}<form method="post" action="/ui/nodes/{{ node.id }}/addresses/discovered" class="d-flex gap-2 align-items-center mb-1"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="address" value="{{ u.address }}"><input type="hidden" name="prefix_len" value="{{ u.prefix_len }}"><input type="hidden" name="interface" value="{{ u.interface }}"><input type="hidden" name="mode" value="{{ u.mode }}"><code>{{ u.address }}/{{ u.prefix_len }}</code> {{ u.interface }} {{ badge(u.mode, 'warn' if u.mode == 'dynamic' else 'ok') }}<button class="btn" type="submit">{{ t("node.address_add") }}</button></form>{% endfor %}
+  {% else %}<div class="text-secondary">{{ t("node.address_scan_clean") }}</div>{% endif %}{% endif %}
+</div></div>
+{% endif %}
 {% if can_provision %}
 <div class="card mb-3 mt-3"><div class="card-body">
 <form method="post" action="/ui/nodes/{{ node.id }}/addresses" class="row g-2 align-items-end">

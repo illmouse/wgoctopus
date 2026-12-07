@@ -113,6 +113,7 @@ class StepContext:
     _lines: list[str] = field(default_factory=list, repr=False)
     save_ssh_key: object | None = field(default=None, repr=False)
     global_key_loader: object | None = field(default=None, repr=False)
+    session_factory: object | None = field(default=None, repr=False)
 
     def log(self, msg):
         self._lines.append(redact(str(msg), self.secrets))
@@ -228,7 +229,7 @@ class ProvisionRunner:
                 extra["ssh_password"] = self.crypto.decrypt(snapshot["ssh_password_enc"])
             ctx = StepContext(node_obj, self.settings, executor, options, token,
                               [token, extra.get("ssh_private_key", ""), extra.get("ssh_password", "")], extra,
-                              save_ssh_key=save_ssh_key,
+                              save_ssh_key=save_ssh_key, session_factory=self.session_factory,
                               global_key_loader=lambda: ssh_keys.resolve_global_key(
                                   self.settings, self.crypto, self.session_factory))
             for seq, step in enumerate(self.steps):
@@ -294,6 +295,27 @@ class ProvisionRunner:
         finally:
             if executor:
                 await executor.close()
+
+    async def scan_addresses(self, node_id):
+        """Manual address check over SSH (no host changes). Returns None for an unknown node."""
+        from types import SimpleNamespace
+
+        from .provision_addresses import scan_node
+        with self.session_factory() as s:
+            node = s.get(Node, node_id)
+            if node is None:
+                return None
+            node_obj = SimpleNamespace(**{k: getattr(node, k) for k in (
+                "id", "name", "kind", "ssh_host", "ssh_port", "ssh_user", "mgmt_mode", "agent_port",
+                "ssh_private_key_enc", "ssh_public_key", "ssh_password_enc")}, agent_token_enc=None)
+        executor = (self.executor_factory(node_obj, self.settings, self.crypto, self.session_factory)
+                    if self.executor_factory is open_executor else self.executor_factory(node_obj, self.settings))
+        if asyncio.iscoroutine(executor) or isinstance(executor, asyncio.Future):
+            executor = await executor
+        try:
+            return await scan_node(executor, node_obj, self.session_factory)
+        finally:
+            await executor.close()
 
     def _event(self, kind, subject, data):
         with self.session_factory.begin() as s:

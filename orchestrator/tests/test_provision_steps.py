@@ -208,7 +208,7 @@ async def test_full_run_then_idempotent_rerun(session, crypto):
     runner = make_runner(session, crypto, host)
     view = await run(runner, node.id)
     assert view["state"] == "succeeded", view
-    assert states(view) == ["ok", "ok", "ok", "ok", "ok", "ok", "skipped", "ok", "ok", "ok"]
+    assert states(view) == ["ok", "skipped", "ok", "ok", "ok", "ok", "ok", "skipped", "ok", "ok", "ok"]
     assert host.files["token"] == TOKEN + "\n" and host.files["sysctl"].startswith("net.ipv4.ip_forward")
     assert "download.docker.com/linux/debian" in host.files["docker.sources"]
     # the token never appears in a command line or a persisted log
@@ -218,7 +218,7 @@ async def test_full_run_then_idempotent_rerun(session, crypto):
     assert "--network host" in run_cmd and "--cap-add NET_ADMIN" in run_cmd and "--hop-enabled" not in run_cmd
     again = await run(runner, node.id)
     assert again["state"] == "succeeded"
-    assert states(again) == ["ok", "skipped", "skipped", "ok", "ok", "skipped", "skipped", "skipped", "skipped", "ok"]
+    assert states(again) == ["ok", "skipped", "skipped", "skipped", "ok", "ok", "skipped", "skipped", "skipped", "skipped", "ok"]
 
 
 @pytest.mark.asyncio
@@ -255,9 +255,9 @@ async def test_non_debian_skips_package_and_hardening_steps(session, crypto):
     host.docker_ok = True
     view = await run(make_runner(session, crypto, host), node.id)
     assert view["state"] == "succeeded", view
-    assert states(view)[1] == "skipped"
-    assert states(view)[4] == "skipped"
-    assert "unsupported distribution" in view["steps"][4]["log"]
+    assert states(view)[2] == "skipped"
+    assert states(view)[5] == "skipped"
+    assert "unsupported distribution" in view["steps"][5]["log"]
 
 
 @pytest.mark.asyncio

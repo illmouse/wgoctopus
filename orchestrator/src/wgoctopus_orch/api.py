@@ -157,6 +157,7 @@ class AddressIn(Strict):
     mode: str = Field(default="static", pattern="^(static|dynamic|unknown)$")
     gateway: str | None = None
     note: str | None = None
+    source: str = Field(default="manual", pattern="^(manual|discovered)$")
 
 
 class AddressPatch(Strict):
@@ -1582,6 +1583,18 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     @app.post("/v1/nodes/{ident}/addresses", dependencies=[Depends(auth)], status_code=201)
     def add_node_address(ident: int, body: AddressIn, s: Session = Depends(db)):
         return address_json(service.add_node_address(s, ident, body.model_dump(), actor="api"))
+
+    @app.post("/v1/nodes/{ident}/addresses/scan", dependencies=[Depends(auth)])
+    async def scan_node_addresses(ident: int, s: Session = Depends(db)):
+        """Re-scan the node over SSH (no host changes); updates row states, lists unregistered addresses."""
+        if not s.get(Node, ident): raise HTTPException(404, "unknown node")
+        s.rollback()
+        try:
+            report = await app.state.provision.scan_addresses(ident)
+        except Exception as exc:
+            raise HTTPException(502, {"error": "scan_failed", "detail": str(exc)[:300] or type(exc).__name__}) from None
+        s.expire_all()
+        return dict(report, addresses=[address_json(a) for a in s.get(Node, ident).addresses])
 
     @app.patch("/v1/nodes/{ident}/addresses/{address_id}", dependencies=[Depends(auth)])
     def patch_node_address(ident: int, address_id: int, body: AddressPatch, s: Session = Depends(db)):

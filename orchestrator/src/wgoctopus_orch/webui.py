@@ -821,6 +821,9 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         info, denied = check(request)
         if denied:
             return denied
+        return render_node(node_id, request, info, diff)
+
+    def render_node(node_id, request, info, diff=None, scan=None):
         with sessions.begin() as s:
             node = node_view(s, node_id)
             revisions = node_revisions(s, node_id) if node and node_revisions else []
@@ -840,8 +843,33 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             "node.html", request, info, node=node, jobs=jobs, revisions=revisions,
             diff_revision=diff, diff_changes=diff_changes,
             agent_images=images, agent_delivery_default=provision().settings.agent_delivery_mode,
-            can_provision=webauth.has_role(info.role, "admin"),
+            can_provision=webauth.has_role(info.role, "admin"), scan=scan,
         )
+
+    @app.post("/ui/nodes/{node_id}/addresses/scan", include_in_schema=False)
+    async def node_address_scan(node_id: int, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            scan = await provision().scan_addresses(node_id)
+        except Exception as exc:  # noqa: BLE001
+            scan = {"error": str(exc)[:300] or type(exc).__name__, "warnings": [], "unregistered": []}
+        if scan is None:
+            return message(request, info, 404, t("py.node_not_found"))
+        return render_node(node_id, request, info, scan=scan)
+
+    @app.post("/ui/nodes/{node_id}/addresses/discovered", include_in_schema=False)
+    async def node_address_discovered(node_id: int, request: Request):
+        def do(s, actor, form):
+            service.add_node_address(s, node_id, {
+                "address": form.get("address", ""), "prefix_len": int(form.get("prefix_len") or 0) or None,
+                "interface": form.get("interface"), "mode": form.get("mode") or "static",
+                "source": "discovered"}, actor=actor)
+        return (await node_address_action(request, node_id, do))[0]
 
     @app.post("/ui/nodes/{node_id}/revisions/{revision}/restore", include_in_schema=False)
     async def node_revision_restore(node_id: int, revision: int, request: Request):

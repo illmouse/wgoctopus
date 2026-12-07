@@ -204,7 +204,8 @@ def _address_row(session, node_id, item):
     if interface is not None and not re.fullmatch(r"[A-Za-z0-9_=+.:@-]{1,15}", interface):
         raise ValueError("invalid interface")
     return NodeAddress(node_id=node_id, address=str(ip), prefix_len=prefix, interface=interface, mode=mode,
-                       gateway=gateway or None, note=item.get("note") or None)
+                       gateway=gateway or None, note=item.get("note") or None,
+                       source="discovered" if item.get("source") == "discovered" else "manual")
 
 
 def add_node_address(session: Session, node_id, item, *, actor="system"):
