@@ -95,7 +95,8 @@ class FailoverEngine:
             self._no_candidate.discard(key)
             return False
         started = self._down_since.setdefault(key, now)
-        if now - started < self.settings.failover_down_seconds or self._in_cooldown(session, link.instance_id, now):
+        # no cooldown here: a dead active node must be replaced by the first healthy standby
+        if now - started < self.settings.failover_down_seconds:
             return True
         candidate = pick_candidate(session, link.instance_id, active.node_id, statuses, scrapes)
         if candidate is None:
