@@ -3,13 +3,29 @@
 {% block title %}{{ node.name }} - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(node.name) %}
-{% if can_provision %}<button type="button" class="btn btn-danger" data-open-dialog="delete-node">{{ t("node.delete") }}</button>{% endif %}
+{% if can_provision %}<button type="button" class="btn" data-open-dialog="edit-node">{{ t("node.edit") }}</button><button type="button" class="btn btn-danger" data-open-dialog="delete-node">{{ t("node.delete") }}</button>{% endif %}
 <a class="btn" href="/ui/nodes">{{ t("node.all_nodes") }}</a>
 {% endcall %}
 <p><a href="/ui/nodes">{{ t("nodes.title") }}</a> / {{ node.name }}</p>
 {% if node.protected %}{{ badge("protected", "warn") }}{% endif %}{% if not node.enabled %}{{ badge("disabled") }}{% endif %}
 {% if node.pinned %}{{ badge(t("node.pinned"), "warn") }}{% if can_provision %}<form method="post" action="/ui/nodes/{{ node.id }}/unpin" class="d-inline"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn">{{ t("node.unpin") }}</button></form>{% endif %}{% endif %}
 {% if can_provision %}
+{% call modal("edit-node", t("node.edit_title", name=node.name)) %}
+<p class="text-muted">{{ t("node.edit_hint") }}</p>
+<form method="post" action="/ui/nodes/{{ node.id }}/edit" hx-boost="true" hx-target="body" hx-swap="innerHTML">
+  <div class="form-errors text-danger" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}">
+  <div class="mb-2"><label class="form-label">{{ t("node.edit_name") }}</label><input class="form-control" name="name" value="{{ node.name }}"></div>
+  <div class="mb-2"><label class="form-label">{{ t("node.edit_ssh_host") }}</label><input class="form-control" name="ssh_host" value="{{ node.ssh_host }}"></div>
+  <div class="mb-2"><label class="form-label">{{ t("node.edit_ssh_port") }}</label><input class="form-control" type="number" name="ssh_port" value="{{ node.ssh_port }}"></div>
+  <div class="mb-2"><label class="form-label">{{ t("node.edit_ssh_user") }}</label><input class="form-control" name="ssh_user" value="{{ node.ssh_user }}"></div>
+  <div class="mb-2"><label class="form-label">{{ t("node.edit_agent_port") }}</label><input class="form-control" type="number" name="agent_port" value="{{ node.agent_port }}"></div>
+  {% if node.kind == 'hop' %}
+  <div class="mb-2"><label class="form-label">{{ t("node.edit_hop_ip") }}</label><input class="form-control" name="hop_ip" value="{{ node.hop_ip or '' }}"></div>
+  <div class="mb-2"><label class="form-label">{{ t("node.edit_wan_interface") }}</label><input class="form-control" name="wan_interface" value="{{ node.wan_interface or '' }}"></div>
+  {% endif %}
+  <div class="dialog-actions"><button type="submit" class="btn btn-primary">{{ t("common.save") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div>
+</form>
+{% endcall %}
 {% call modal("delete-node", t("node.delete_title", name=node.name)) %}
 <p>{{ t("node.delete_warning") }}</p>
 <form method="post" action="/ui/nodes/{{ node.id }}/delete" data-confirm-form="{{ t('node.delete_confirm', name=node.name) }}" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t('node.deleted') }}">

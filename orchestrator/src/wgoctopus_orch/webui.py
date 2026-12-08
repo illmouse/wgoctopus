@@ -280,7 +280,7 @@ def event_view(session, event):
 def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instances, instance_view, peers_page, ops,
           failovers, failover_info, requests, bootstrap_info, save_failover_settings=None, crypto=None, kick=None,
           revoke_account=None, refresh_peer_stats=None, peer_stats=None, node_revisions=None,
-          node_revision_diff=None, restore_node_revision=None, unpin_node=None, enabled=lambda: True, password_locked=lambda username: False,
+          node_revision_diff=None, restore_node_revision=None, unpin_node=None, edit_node=None, enabled=lambda: True, password_locked=lambda username: False,
           env_token=lambda: None, allow_no_auth=False, live=None):
     """Register UI routes.
 
@@ -970,6 +970,31 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 service.bump_revision(s, node_id, crypto, actor=actor, reason="snat_ip")
                 if kick: kick([node_id])
         return (await node_address_action(request, node_id, do))[0]
+
+    @app.post("/ui/nodes/{node_id}/edit", include_in_schema=False)
+    async def node_edit(node_id: int, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        changes = {}
+        for key in ("name", "ssh_host", "ssh_user", "wan_interface", "hop_ip", "backend_ip"):
+            if key in form:
+                changes[key] = str(form[key]).strip() or None
+        for key in ("ssh_port", "agent_port"):
+            if str(form.get(key, "")).strip():
+                changes[key] = int(form[key])
+        changes = {k: v for k, v in changes.items() if v is not None}
+        try:
+            with sessions.begin() as s:
+                edit_node(s, node_id, changes)
+        except HTTPException as exc:
+            return message(request, info, exc.status_code, str(exc.detail))
+        except (ValueError, TypeError):
+            return message(request, info, 422, t("py.check_the_node_name_ports"))
+        return Response(status_code=303, headers={**SECURITY_HEADERS, "Location": f"/ui/nodes/{node_id}"})
 
     @app.post("/ui/nodes/{node_id}/delete", include_in_schema=False)
     async def node_delete(node_id: int, request: Request):

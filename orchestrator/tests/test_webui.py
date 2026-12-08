@@ -1255,3 +1255,18 @@ def test_instance_endpoint_must_be_hop_ip_when_linked(ui):
     assert client.post(url, data=csrf | {"endpoint_host": "10.0.0.1:51820"}).status_code == 303
     with sessions() as s:
         assert s.get(Instance, instance["id"]).endpoint_host == "10.0.0.1:51820"
+
+
+def test_node_edit_form(ui):
+    client, sessions = ui
+    node = add_node(client, "edit-me")
+    login(client)
+    csrf = {"_csrf": csrf_of(client)["X-CSRF-Token"]}
+    url = f"/ui/nodes/{node['id']}/edit"
+    assert client.post(url, data={"name": "x"}).status_code == 403
+    r = client.post(url, data=csrf | {"name": "renamed", "ssh_host": "203.0.113.7", "ssh_port": "2200", "ssh_user": ""})
+    assert r.status_code == 303
+    with sessions() as s:
+        n = s.get(Node, node["id"])
+        assert (n.name, n.ssh_host, n.ssh_port) == ("renamed", "203.0.113.7", 2200)
+    assert client.post(url, data=csrf | {"ssh_port": "70000"}).status_code == 422

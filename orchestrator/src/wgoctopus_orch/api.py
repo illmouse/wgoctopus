@@ -1693,9 +1693,11 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @app.patch("/v1/nodes/{ident}",dependencies=[Depends(auth)])
     def patch_node(ident:int,body:NodePatch,s:Session=Depends(db)):
+        return apply_node_patch(ident,body.model_dump(exclude_unset=True),s)
+
+    def apply_node_patch(ident,body,s):
         n=s.get(Node,ident)
         if not n: raise HTTPException(404,"unknown node")
-        body=body.model_dump(exclude_unset=True)
         proposed = {"kind": n.kind, "wan_interface": n.wan_interface, "hop_ip": n.hop_ip, **body}
         mode = body.get("mgmt_mode", n.mgmt_mode)
         if mode != "pull" and (not body.get("ssh_host", n.ssh_host) or not body.get("ssh_user", n.ssh_user)):
@@ -2091,6 +2093,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 node_revisions=node_revisions,
                 node_revision_diff=node_revision_diff,
                 restore_node_revision=restore_web_revision,
+                edit_node=lambda s, ident, changes: apply_node_patch(ident, NodePatch(**changes).model_dump(exclude_unset=True), s),
                 unpin_node=unpin_web_node, env_token=lambda: token, allow_no_auth=allow_no_auth,
                 live=alert_settings)
 
