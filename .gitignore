@@ -20,6 +20,7 @@ orchestrator/**/__pycache__/
 # Local data and environment
 *.db
 .env
+.dev/
 
 # Build output
 build/

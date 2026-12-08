@@ -330,10 +330,6 @@ def parse_wgeasy(source_dir: str | Path, bot_db: str | Path | None = None) -> Pa
             if value:
                 obf[f"i{index}"] = value
         user = _first(conn, "user_configs_table")
-        for index in range(1, 6):
-            key = f"i{index}"
-            if not obf.get(key) and user.get(f"default_{key}"):
-                obf[key] = user[f"default_{key}"]
         ipv6 = interface.get("ipv6_cidr")
         if ipv6:
             warnings.append(Warning("IPV6_IGNORED", 1))

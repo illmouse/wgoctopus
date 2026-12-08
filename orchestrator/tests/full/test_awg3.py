@@ -65,3 +65,24 @@ def test_awg31_api_render_config_and_key_redaction(api, crypto):
     rejected = client.post("/v1/instances", json={"name": "badkey", "listen_port": 51982,
         "address": "10.82.0.1/24", "obfuscation": base})
     assert rejected.status_code == 422 and base["header_protection_key"] not in rejected.text
+
+
+def test_awg31_patch_preserves_masked_header_protection_key(api):
+    from wgoctopus_orch.models import Instance
+    client, sessions, _reconciler, _ = api
+    created = client.post("/v1/instances", json={"name": "keephpk", "listen_port": 51983,
+        "address": "10.83.0.1/24", "awg_version": "3.1"})
+    assert created.status_code == 201, created.text
+    instance = created.json()
+    # GET masks the key: only the `header_protection_key_set` flag is exposed.
+    masked = instance["obfuscation"]
+    assert masked.get("header_protection_key") is None
+    assert masked["header_protection_key_set"] is True
+    # A naive GET→PATCH round-trip must not wipe the key.
+    patched = client.patch(f"/v1/instances/{instance['id']}/obfuscation",
+                           json={"obfuscation": masked, "confirm_break_clients": True})
+    assert patched.status_code == 200, patched.text
+    with sessions() as db:
+        stored = db.get(Instance, instance["id"]).obfuscation
+    assert stored.get("header_protection_key")
+    assert "header_protection_key_set" not in stored

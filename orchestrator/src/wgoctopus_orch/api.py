@@ -1401,6 +1401,14 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         mtu = body.mtu or instance.mtu or (1280 if awg_version in ("3.0", "3.1") else 1500)
         mtu_changed = mtu != instance.mtu
         values = body.obfuscation or generate_obfuscation(awg_version, mtu, body.intensity)
+        if body.obfuscation is not None:
+            # GET /v1/instances masks header_protection_key (it returns only the
+            # `header_protection_key_set` flag). A GET→PATCH round-trip must
+            # preserve the existing key and drop the GET-only flag; otherwise the
+            # key is silently wiped and every client's handshake breaks.
+            values = {k: v for k, v in values.items() if k != "header_protection_key_set"}
+            if "header_protection_key" not in values and instance.obfuscation.get("header_protection_key"):
+                values["header_protection_key"] = instance.obfuscation["header_protection_key"]
         errors = validate_obfuscation(values, mtu=mtu, version=awg_version)
         from .awgcps import validate_cps_chain
         errors += validate_cps_chain({k: v for k, v in values.items() if k in {f"i{i}" for i in range(1, 6)}})

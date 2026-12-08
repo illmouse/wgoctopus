@@ -181,3 +181,7 @@ def test_wgeasy_minimal_and_missing(tmp_path):
     assert parsed.address == "10.0.0.1/24"
     assert parsed.client_dns == ["1.1.1.1"]
     assert parsed.endpoint_host == "example.org"
+    # client-side signature packets (default_i1..i5 in user_configs_table) must
+    # not leak into the server obfuscation; i1..i5 are initiator-only.
+    assert "i1" not in parsed.obfuscation
+    assert all(f"i{i}" not in parsed.obfuscation for i in range(1, 6))
