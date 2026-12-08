@@ -40,6 +40,23 @@ ENCRYPTED_COLUMNS = (
     ("node_revision_history", "encrypted_state"),
 )
 
+# Secrets re-encrypted by rotate_data_key but that must still be rotated at their source.
+MANUAL_DB_COLUMNS = (
+    ("instances.private_key_enc", "instances", "private_key_enc"),
+    ("nodes.agent_token_enc", "nodes", "agent_token_enc"),
+    ("nodes.ssh_password_enc", "nodes", "ssh_password_enc"),
+    ("ssh_keys.private_key", "ssh_keys", "private_key"),
+    ("ssh_keys.passphrase", "ssh_keys", "passphrase"),
+    ("peers.private_key_enc", "peers", "private_key_enc"),
+    ("peers.preshared_key_enc", "peers", "preshared_key_enc"),
+    ("node_revision_history.encrypted_state", "node_revision_history", "encrypted_state"),
+)
+
+# Historical copies: advisory only, not a live credential.
+MANUAL_DB_NOTES = {
+    "node_revision_history.encrypted_state": "advisory: historical secrets; truncate after a real compromise",
+}
+
 
 def fingerprint(kek: bytes) -> str:
     return hashlib.sha256(kek).hexdigest()[:16]
@@ -282,6 +299,79 @@ def rotate_master_key(session_factory, data_dir: Path | None, *, new_key_file: P
     if pending is not None:
         os.replace(pending, key_path)
     return {"fingerprint": fingerprint(new_kek), "previous_source": source, "installed": install}
+
+
+def rotate_data_key(session_factory, data_dir: Path | None) -> dict:
+    """Re-encrypt every stored secret with a fresh DEK in one transaction.
+
+    Unlike :func:`rotate_master_key` (which only re-wraps the existing DEK), this changes the
+    data key itself: each encrypted column is decrypted with the old DEK, encrypted with the
+    new one, and the new active ``crypto_keys`` row is added in the same transaction, so a
+    failure leaves the database untouched.
+    """
+    found = find_kek(data_dir)
+    if found is None:
+        raise RuntimeError("current master key not available (WGOCTOPUS_MASTER_KEY(_FILE) or master.key)")
+    kek, _source = found
+    new_dek = Fernet.generate_key()
+    reencrypted: dict[str, int] = {}
+    with session_factory() as session:
+        old = _active_row(session)
+        if old is None:
+            raise RuntimeError("no wrapped data key in the database; start the orchestrator once first")
+        old_dek = _unwrap(old, kek)
+        old_crypto = Crypto(old_dek)
+        new_crypto = Crypto(new_dek)
+        try:
+            for table, column in ENCRYPTED_COLUMNS:
+                rows = session.execute(text(
+                    f"SELECT id, {column} FROM {table} "
+                    f"WHERE {column} IS NOT NULL AND {column} != ''"
+                )).all()
+                for row_id, value in rows:
+                    session.execute(
+                        text(f"UPDATE {table} SET {column} = :value WHERE id = :id"),
+                        {"value": new_crypto.encrypt(old_crypto.decrypt(value)), "id": row_id},
+                    )
+                if rows:
+                    reencrypted[table] = reencrypted.get(table, 0) + len(rows)
+            session.add(_new_row(new_dek, kek))
+            old.is_active = False
+            session.commit()
+        except BaseException:
+            session.rollback()
+            raise
+    return {"old_fingerprint": fingerprint(old_dek), "new_fingerprint": fingerprint(new_dek),
+            "reencrypted": reencrypted}
+
+
+def _count_where(session, table: str, column: str) -> int:
+    return session.execute(text(
+        f"SELECT count(*) FROM {table} WHERE {column} IS NOT NULL AND {column} != ''"
+    )).scalar_one()
+
+
+def rotation_report(session_factory) -> dict:
+    """What still needs MANUAL rotation after ``rotate-keys`` (counts and names only)."""
+    from .settings_registry import SECRET_KEYS
+
+    with session_factory() as session:
+        node_keys = _count_where(session, "nodes", "ssh_private_key_enc")
+        manual_db = {}
+        for label, table, column in MANUAL_DB_COLUMNS:
+            count = _count_where(session, table, column)
+            if count:
+                manual_db[label] = count
+    manual_external = sorted(
+        (SECRET_KEYS - {"master_key", "database_url"})
+        | {"ssh_key_file", "ssh_key_passphrase_file"}
+    )
+    return {
+        "auto_rotated": {"node_ssh_keys": node_keys},
+        "manual_db": manual_db,
+        "manual_db_notes": {label: note for label, note in MANUAL_DB_NOTES.items() if label in manual_db},
+        "manual_external": manual_external,
+    }
 
 
 def export_key(data_dir: Path | None) -> bytes:

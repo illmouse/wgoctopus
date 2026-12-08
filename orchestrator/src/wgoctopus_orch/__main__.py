@@ -201,6 +201,86 @@ def _rotate_ssh_key_command(argv):
     return 1 if failed else 0
 
 
+def _print_rotation_report(report: dict) -> None:
+    node_keys = report["auto_rotated"]["node_ssh_keys"]
+    print(f"auto-rotated: per-node SSH keys — {node_keys} node(s)")
+    print("manual — database secrets (re-encrypted under the new data key; rotate at their source):")
+    if report["manual_db"]:
+        for label, count in sorted(report["manual_db"].items()):
+            note = report["manual_db_notes"].get(label)
+            print(f"  {label}: {count}" + (f" ({note})" if note else ""))
+    else:
+        print("  none")
+    print("manual — external secrets this command does not rotate:")
+    for key in report["manual_external"]:
+        print(f"  {key}")
+
+
+def _rotate_keys_command(name, argv):
+    """Danger-zone rotation of the master key, the data key and the per-node SSH keys."""
+    import argparse
+    import asyncio
+
+    from . import key_rotation, keystore
+    from .config import database_url
+    from .db import make_engine, make_session_factory, upgrade_to_head
+    from .settings_live import LiveSettings
+
+    parser = argparse.ArgumentParser(prog=f"wgoctopus-orch {name}")
+    parser.add_argument("--db", default=database_url())
+    parser.add_argument("--confirm", action="store_true",
+                        help="actually rotate; without it this is a dry run")
+    args = parser.parse_args(argv)
+    try:
+        upgrade_to_head(args.db)
+        engine = make_engine(args.db)
+        try:
+            factory = make_session_factory(engine)
+            data_dir = keystore.data_dir_for(args.db)
+            if not args.confirm:
+                _print_rotation_report(keystore.rotation_report(factory))
+                print("DRY RUN — no changes made. Re-run with --confirm to rotate.")
+                return 0
+            kek = keystore.find_kek(data_dir)
+            if kek is not None and kek[1] in ("env", "env_file"):
+                print("error: the master key is supplied from the environment "
+                      "(WGOCTOPUS_MASTER_KEY / WGOCTOPUS_MASTER_KEY_FILE); rotate it there "
+                      "first, then re-run with --confirm.", file=sys.stderr)
+                return 1
+            master = keystore.rotate_master_key(factory, data_dir, generate=True)
+            print(f"master key rotated; new fingerprint {master['fingerprint']}")
+            if master["previous_source"] in ("env", "env_file"):
+                print("WARNING: the previous master key came from the environment; the new key "
+                      "was written to master.key, but WGOCTOPUS_MASTER_KEY(_FILE) still takes "
+                      "precedence. Update or unset it before the next start.", file=sys.stderr)
+            data = keystore.rotate_data_key(factory, data_dir)
+            print(f"data key rotated; old fingerprint {data['old_fingerprint']}, "
+                  f"new fingerprint {data['new_fingerprint']}")
+            for table, count in sorted(data["reencrypted"].items()):
+                print(f"  re-encrypted {table}: {count}")
+            crypto = keystore.crypto_for_url(args.db)
+            live = LiveSettings(os.environ)
+            live.attach_db(factory, crypto)
+            results = asyncio.run(key_rotation.rotate_all_nodes(live, crypto, factory, actor="cli"))
+            failed = 0
+            for result in results:
+                if result["status"] == "rotated":
+                    print(f"{result['name']}: rotated (fingerprint {result['fingerprint']})")
+                else:
+                    failed += 1
+                    print(f"{result['name']}: failed ({result['error']})")
+            print(f"{len(results) - failed} rotated, {failed} failed")
+            print()
+            print("Still needs manual rotation:")
+            _print_rotation_report(keystore.rotation_report(factory))
+            return 1 if failed else 0
+        finally:
+            engine.dispose()
+    except (RuntimeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "import":
         from .importer import main as import_main
@@ -243,6 +323,8 @@ def main():
         return _recovery_command(sys.argv[1], sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "rotate-ssh-key":
         return _rotate_ssh_key_command(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "rotate-keys":
+        return _rotate_keys_command(sys.argv[1], sys.argv[2:])
     uvicorn.run(create_app(), host=os.getenv("WGOCTOPUS_API_HOST", "127.0.0.1"), port=int(os.getenv("WGOCTOPUS_API_PORT", "8080")), workers=1)
 
 if __name__ == "__main__": sys.exit(main())

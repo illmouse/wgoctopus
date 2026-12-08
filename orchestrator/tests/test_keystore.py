@@ -12,7 +12,14 @@ from wgoctopus_orch.__main__ import main
 from wgoctopus_orch.api import create_app
 from wgoctopus_orch.crypto import Crypto, set_default_crypto
 from wgoctopus_orch.db import make_engine, make_session_factory, upgrade_to_head
-from wgoctopus_orch.models import CryptoKey, Node
+from wgoctopus_orch.models import (
+    CryptoKey,
+    Instance,
+    Node,
+    Peer,
+    SshKey,
+    User,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -361,6 +368,196 @@ def test_bootstrap_cli_uses_keystore(tmp_path, monkeypatch, capsys):
     assert main() in (0, 1)
     capsys.readouterr()
     assert (tmp_path / "master.key").exists()
+
+
+def _seed_encrypted_rows(factory, crypto):
+    """One row in each encrypted table; returns plaintext ciphertext pairs by table/column."""
+    with factory.begin() as session:
+        user = User(username="u")
+        session.add(user)
+        session.flush()
+        instance = Instance(name="awg0", listen_port=51820, address="10.0.0.1/24",
+                            private_key_enc=crypto.encrypt("instance-priv"),
+                            public_key="P" * 44, obfuscation={})
+        session.add(instance)
+        session.flush()
+        session.add(Node(name="n", ssh_host="h", ssh_user="u", mgmt_mode="push",
+                         agent_token_enc=crypto.encrypt("tok"),
+                         ssh_private_key_enc=crypto.encrypt("node-key"),
+                         ssh_password_enc=crypto.encrypt("node-pw")))
+        session.add(Peer(instance_id=instance.id, name="p", public_key="Q" * 44,
+                         private_key_enc=crypto.encrypt("peer-priv"),
+                         preshared_key_enc=crypto.encrypt("peer-psk"),
+                         allowed_ip="10.0.0.2/32", user_id=user.id))
+        session.add(SshKey(name="k", public_key="R" * 44, private_key=crypto.encrypt("ssh-priv"),
+                           passphrase=crypto.encrypt("ssh-pass"), fingerprint="f",
+                           source="generated", created_by="test"))
+    with factory() as session:
+        return {
+            "instances.private_key_enc": session.scalar(select(Instance.private_key_enc)),
+            "nodes.agent_token_enc": session.scalar(select(Node.agent_token_enc)),
+            "nodes.ssh_private_key_enc": session.scalar(select(Node.ssh_private_key_enc)),
+            "nodes.ssh_password_enc": session.scalar(select(Node.ssh_password_enc)),
+            "ssh_keys.private_key": session.scalar(select(SshKey.private_key)),
+            "ssh_keys.passphrase": session.scalar(select(SshKey.passphrase)),
+            "peers.private_key_enc": session.scalar(select(Peer.private_key_enc)),
+            "peers.preshared_key_enc": session.scalar(select(Peer.preshared_key_enc)),
+        }
+
+
+def test_rotate_data_key_reencrypts_and_swaps_active_row(env):
+    _, factory, path = env
+    old_crypto = keystore.load_crypto(factory, path)
+    kek = (path / "master.key").read_bytes().strip()
+    old_dek = keystore._unwrap(_row(factory), kek)
+    before = _seed_encrypted_rows(factory, old_crypto)
+    old_id = _row(factory).id
+
+    result = keystore.rotate_data_key(factory, path)
+
+    new_row = _row_active(factory)
+    new_dek = keystore._unwrap(new_row, kek)
+    assert new_dek != old_dek
+    assert new_row.id != old_id and new_row.is_active and new_row.version == 1
+    assert new_row.kek_fingerprint == keystore.fingerprint(kek)
+    assert Fernet(new_dek).decrypt(new_row.canary.encode()).decode() == keystore.CANARY_PLAIN
+    assert _row_by_id(factory, old_id).is_active is False
+    assert result["old_fingerprint"] == keystore.fingerprint(old_dek)
+    assert result["new_fingerprint"] == keystore.fingerprint(new_dek)
+    assert result["reencrypted"] == {"instances": 1, "nodes": 3, "ssh_keys": 2, "peers": 2}
+
+    new_crypto = Crypto(new_dek)
+    with factory() as session:
+        after = {
+            "instances.private_key_enc": session.scalar(select(Instance.private_key_enc)),
+            "nodes.agent_token_enc": session.scalar(select(Node.agent_token_enc)),
+            "nodes.ssh_private_key_enc": session.scalar(select(Node.ssh_private_key_enc)),
+            "nodes.ssh_password_enc": session.scalar(select(Node.ssh_password_enc)),
+            "ssh_keys.private_key": session.scalar(select(SshKey.private_key)),
+            "ssh_keys.passphrase": session.scalar(select(SshKey.passphrase)),
+            "peers.private_key_enc": session.scalar(select(Peer.private_key_enc)),
+            "peers.preshared_key_enc": session.scalar(select(Peer.preshared_key_enc)),
+        }
+    for label, ciphertext in after.items():
+        assert ciphertext != before[label]
+        assert new_crypto.decrypt(ciphertext) == old_crypto.decrypt(before[label])
+        with pytest.raises(RuntimeError, match="decryption failed"):
+            old_crypto.decrypt(ciphertext)
+
+
+def test_rotate_data_key_rolls_back_on_failure(env, monkeypatch):
+    _, factory, path = env
+    crypto = keystore.load_crypto(factory, path)
+    before = _seed_encrypted_rows(factory, crypto)
+    old_id = _row(factory).id
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(keystore, "_new_row", boom)
+    with pytest.raises(RuntimeError, match="boom"):
+        keystore.rotate_data_key(factory, path)
+
+    with factory() as session:
+        assert session.scalar(select(Node.agent_token_enc)) == before["nodes.agent_token_enc"]
+        rows = session.scalars(select(CryptoKey)).all()
+        assert [row.id for row in rows] == [old_id] and rows[0].is_active
+
+
+def test_rotation_report_shape(env):
+    _, factory, path = env
+    crypto = keystore.load_crypto(factory, path)
+    _seed_encrypted_rows(factory, crypto)
+
+    report = keystore.rotation_report(factory)
+
+    assert report["auto_rotated"] == {"node_ssh_keys": 1}
+    assert "nodes.ssh_private_key_enc" not in report["manual_db"]
+    assert report["manual_db"]["nodes.agent_token_enc"] == 1
+    assert report["manual_db"]["nodes.ssh_password_enc"] == 1
+    assert report["manual_db"]["instances.private_key_enc"] == 1
+    assert report["manual_db"]["ssh_keys.private_key"] == 1
+    assert report["manual_db"]["ssh_keys.passphrase"] == 1
+    assert report["manual_db"]["peers.private_key_enc"] == 1
+    assert report["manual_db"]["peers.preshared_key_enc"] == 1
+    assert "node_revision_history.encrypted_state" not in report["manual_db"]
+    for key in ("telegram_token", "web_admin_password", "oidc_client_secret",
+                "ssh_key_file", "ssh_key_passphrase_file"):
+        assert key in report["manual_external"]
+    assert "master_key" not in report["manual_external"]
+    assert "database_url" not in report["manual_external"]
+
+
+def test_rotation_report_omits_zero_counts(env):
+    _, factory, path = env
+    keystore.load_crypto(factory, path)
+    report = keystore.rotation_report(factory)
+    assert report["auto_rotated"] == {"node_ssh_keys": 0}
+    assert report["manual_db"] == {}
+    assert report["manual_db_notes"] == {}
+
+
+def _row_active(factory):
+    with factory() as session:
+        return session.scalars(
+            select(CryptoKey).where(CryptoKey.is_active.is_(True)).order_by(CryptoKey.id.desc())
+        ).first()
+
+
+def _row_by_id(factory, row_id):
+    with factory() as session:
+        return session.get(CryptoKey, row_id)
+
+
+def test_rotate_keys_cli_dry_run_changes_nothing(env, capsys):
+    url, factory, path = env
+    crypto = keystore.load_crypto(factory, path)
+    _seed_encrypted_rows(factory, crypto)
+    wrapped_before = _row(factory).wrapped_dek
+
+    assert main_cli(["rotate-keys", "--db", url]) == 0
+
+    out = capsys.readouterr().out
+    assert "DRY RUN" in out and "--confirm" in out
+    assert "telegram_token" in out and "auto-rotated" in out
+    assert "nodes.agent_token_enc: 1" in out
+    with factory() as session:
+        rows = session.scalars(select(CryptoKey)).all()
+        assert len(rows) == 1 and rows[0].is_active
+        assert rows[0].wrapped_dek == wrapped_before
+
+
+def test_rotate_keys_cli_confirm_rotates_keys_and_data(env, capsys):
+    url, factory, path = env
+    old_crypto = keystore.load_crypto(factory, path)
+    # no per-node SSH key yet, so the SSH phase has nothing to do (no network in tests)
+    with factory.begin() as session:
+        session.add(Node(name="n", ssh_host="h", ssh_user="u", mgmt_mode="push",
+                         agent_token_enc=old_crypto.encrypt("tok")))
+    old_dek = keystore._unwrap(_row(factory), (path / "master.key").read_bytes().strip())
+
+    assert main_cli(["rotate-keys", "--db", url, "--confirm"]) == 0
+
+    out = capsys.readouterr().out
+    assert "master key rotated" in out and "data key rotated" in out
+    assert "0 rotated, 0 failed" in out and "Still needs manual rotation" in out
+    new_crypto = keystore.load_crypto(factory, path)
+    new_dek = keystore._unwrap(_row_active(factory), (path / "master.key").read_bytes().strip())
+    assert new_dek != old_dek
+    with factory() as session:
+        values = session.scalars(select(Node.agent_token_enc)).all()
+        assert [new_crypto.decrypt(value) for value in values] == ["tok"]
+        with pytest.raises(RuntimeError, match="decryption failed"):
+            old_crypto.decrypt(values[0])
+        rows = session.scalars(select(CryptoKey)).all()
+        assert sum(row.is_active for row in rows) == 1 and len(rows) == 2
+
+
+def test_rotate_keys_cli_refuses_env_sourced_kek(env, monkeypatch, capsys):
+    url, _factory, _path = env
+    monkeypatch.setenv("WGOCTOPUS_MASTER_KEY", Fernet.generate_key().decode())
+    assert main_cli(["rotate-keys", "--db", url, "--confirm"]) == 1
+    assert "environment" in capsys.readouterr().err
 
 
 def main_cli(argv):
