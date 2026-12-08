@@ -240,7 +240,7 @@ Implementation notes:
 - **`wgoctopus-orch export-key [--db URL] (--out FILE [--force] | --stdout)`.** Writes the effective KEK to a `0600` file (refuses to overwrite without `--force`) or to stdout. Keep the export apart from database backups.
 - **Warning.** While the key comes from `master.key` the start logs: "master key is stored next to the database; supply it from a separate mount for production". The UI banner is a later stage.
 
-Still open: the backup design (deferred) and the backup design (deferred), and the hardening of SSH access (restricted `authorized_keys`, per-node keys, SSH certificates), which reduces the damage of a leak more than any key storage.
+Still open: the backup design (deferred) and the backup design (deferred), and the hardening of SSH access. The restricted `authorized_keys` (`restrict,port-forwarding,permitopen="127.0.0.1:<agent_port>"`) and per-node keys are done (roadmap 6a); short-lived SSH certificates remain (optional, later), which reduces the damage of a leak more than any key storage.
 
 ## Removed settings
 

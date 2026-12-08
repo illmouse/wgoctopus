@@ -10,7 +10,13 @@ from sqlalchemy.orm import sessionmaker
 from wgoctopus_orch.config import Settings
 from wgoctopus_orch.models import Node
 from wgoctopus_orch.provision import ExecResult, ProvisionError, ProvisionRunner, Step, StepContext
-from wgoctopus_orch.provision_steps import STEPS, fail2ban_jail, harden, mgmt_user
+from wgoctopus_orch.provision_steps import (
+    STEPS,
+    fail2ban_jail,
+    harden,
+    mgmt_user,
+    restricted_authorized_keys,
+)
 from wgoctopus_orch.service import create_node
 
 TOKEN = "tok-0123456789abcdef"
@@ -156,6 +162,12 @@ def test_fail2ban_ignoreip_invalid_rejected(monkeypatch, raw):
         Settings.from_env()
 
 
+def test_restricted_authorized_keys_limits_forwarding_to_agent_port():
+    pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample"
+    line = restricted_authorized_keys(pub, 18080)
+    assert line == f'restrict,port-forwarding,permitopen="127.0.0.1:18080" {pub}\n'
+
+
 @pytest.mark.asyncio
 async def test_harden_rerun_updates_jail_and_reloads():
     host = FakeHost()
@@ -272,7 +284,8 @@ async def test_mgmt_user_and_pull_mode_persist_on_node(session, crypto, tmp_path
                      pull_host_key="SHA256:" + "A" * 43)
     assert view["state"] == "succeeded", view
     line = host.files["authorized_keys"]
-    assert line.startswith("ssh-ed25519 ") and "restrict" not in line
+    prefix = f'restrict,port-forwarding,permitopen="127.0.0.1:{node.agent_port}" '
+    assert line.startswith(prefix + "ssh-ed25519 ")
     run_cmd = next(c for c in host.cmds if c.startswith("docker run"))
     assert "--pull-server 198.51.100.9:2222" in run_cmd and "--pull-user pull1" in run_cmd
     session.expire_all()

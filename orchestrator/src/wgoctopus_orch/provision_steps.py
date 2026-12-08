@@ -100,7 +100,7 @@ async def mgmt_user(ctx):
         pub = getattr(ctx.node, "ssh_public_key", None)
         if not pub:
             raise ProvisionError("stored management SSH key has no public key")
-    await _install_user(ctx, name, pub + "\n")
+    await _install_user(ctx, name, restricted_authorized_keys(pub, ctx.node.agent_port))
     verifier = getattr(ctx.executor, "verify_management", None)
     if verifier:
         original_user = ctx.node.ssh_user
@@ -127,6 +127,12 @@ async def mgmt_user(ctx):
             "cat \"$tmp\" > \"$home/.ssh/authorized_keys\"; rm -f \"$tmp\""
         ))
     ctx.log(f"management user {name} ready")
+
+
+def restricted_authorized_keys(pub, agent_port):
+    """Restrict the management key: local forwarding to the agent port only; no pty/agent/X11; exec allowed."""
+    pub = " ".join(pub.split())
+    return f'restrict,port-forwarding,permitopen="127.0.0.1:{int(agent_port)}" {pub}\n'
 
 
 def fail2ban_jail(extra_ignoreip=()):
@@ -156,6 +162,7 @@ async def harden(ctx):
         "PasswordAuthentication no\n"
         "KbdInteractiveAuthentication no\n"
         "PubkeyAuthentication yes\n"
+        "AllowTcpForwarding local\n"
         "X11Forwarding no\n"
         "MaxAuthTries 3\n"
         "LoginGraceTime 30\n"

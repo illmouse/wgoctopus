@@ -13,6 +13,7 @@ E2E_BASELINE_NAT=${E2E_BASELINE_NAT:-}
 ORCH=woct-orch-prov-$$
 NODENAME=woct-prov-node
 MGMT=wgoctopus
+AGENT_PORT=18080
 IMAGE=wgoctopus-agent:dev
 TMP=$(mktemp -d)
 PASS=0 FAIL=0
@@ -99,7 +100,7 @@ start_orch || { docker logs "$ORCH" >&2; exit 1; }
 HOSTADDR=${HOST#*@}
 instance=$(api -d '{"name":"woct0","listen_port":23440,"address":"10.222.0.1/24"}' "http://127.0.0.1:$API/v1/instances") || exit 1
 IID=$(jq -r .id <<<"$instance")
-node=$(api -d "{\"name\":\"$NODENAME\",\"ssh_host\":\"$HOSTADDR\",\"ssh_user\":\"${HOST%@*}\",\"agent_port\":18080,\"agent_token\":\"$AGENT_TOKEN\"}" "http://127.0.0.1:$API/v1/nodes") || exit 1
+node=$(api -d "{\"name\":\"$NODENAME\",\"ssh_host\":\"$HOSTADDR\",\"ssh_user\":\"${HOST%@*}\",\"agent_port\":$AGENT_PORT,\"agent_token\":\"$AGENT_TOKEN\"}" "http://127.0.0.1:$API/v1/nodes") || exit 1
 NID=$(jq -r .id <<<"$node")
 api -X PUT -d '{"role":"active"}' "http://127.0.0.1:$API/v1/instances/$IID/placements/$NID" >/dev/null || exit 1
 api -d '{"name":"peer-one"}' "http://127.0.0.1:$API/v1/instances/$IID/peers" >/dev/null || exit 1
@@ -125,7 +126,7 @@ check 'agent image loaded from archive' remote "docker image inspect $IMAGE >/de
 check 'agent container running' remote "[ \"\$(docker inspect -f '{{.State.Running}}' wgoctopus-agent)\" = true ]"
 check 'token file mode 0600 and not world readable' remote "[ \"\$(stat -c %a /etc/wgoctopus/token)\" = 600 ]"
 NODE_PUBLIC_KEY=$(node_json | jq -r .ssh_public_key)
-check 'management authorized_keys contains only the per-node key' remote "test \"\$(wc -l < /home/$MGMT/.ssh/authorized_keys)\" -eq 1 && grep -Fxq '$NODE_PUBLIC_KEY' /home/$MGMT/.ssh/authorized_keys"
+check 'management authorized_keys is restricted to the agent port' remote "test \"\$(wc -l < /home/$MGMT/.ssh/authorized_keys)\" -eq 1 && grep -q '^restrict,port-forwarding,permitopen=\"127.0.0.1:$AGENT_PORT\" ' /home/$MGMT/.ssh/authorized_keys && grep -Fq '$NODE_PUBLIC_KEY' /home/$MGMT/.ssh/authorized_keys"
 check 'bootstrap key cannot log in as management user' bash -c "! ssh $SSH_OPTS -o BatchMode=yes -o ConnectTimeout=5 $MGMT@$HOSTADDR true"
 check 'root SSH login is disabled' bash -c "! ssh $SSH_OPTS -o BatchMode=yes -o ConnectTimeout=5 root@$HOSTADDR true"
 remote 'useradd -m -s /bin/bash wgoctopus-outsider 2>/dev/null || true'

@@ -56,9 +56,9 @@ Legend: ✅ Done | ⏳ In Progress | 🔲 Not Started | ⚠️ Needs Work
 | Health checker | ✅ | Stage A |
 | Stats scraper | ✅ | Stage D |
 | SSH keys in database | ✅ | 8a.4 part 2: `ssh_keys` table, migration 0025 |
-| Per-node SSH keys | 🔲 | P1 item 6a: restricted `authorized_keys` |
+| Per-node SSH keys | ✅ | P1 item 6a: `restrict,port-forwarding,permitopen="127.0.0.1:<agent_port>"` `authorized_keys` |
 
-**Summary:** Core reconcile/transport done. Per-node SSH keys remain (security hardening).
+**Summary:** Core reconcile/transport done. Per-node SSH keys are restricted (security hardening).
 
 ### 2.3 Parameter Generation
 
@@ -224,11 +224,11 @@ Legend: ✅ Done | ⏳ In Progress | 🔲 Not Started | ⚠️ Needs Work
 | Agent image delivery | ✅ | Stage G: upload to nodes |
 | "Update agent" action | ✅ | Stage G: REST + UI |
 | fail2ban ignoreip | ✅ | P1 item 6: orchestrator IPs whitelisted |
-| Restricted SSH keys | 🔲 | P1 item 6a: `restrict`, `permitopen` only |
+| Restricted SSH keys | ✅ | P1 item 6a: `restrict,port-forwarding,permitopen` only (agent port) |
 | SSH certificates | 🔲 | P1 item 6a: short-lived certs (later) |
 | e2e verification | ✅ | `make e2e-orch` (22 PASS) |
 
-**Summary:** Provisioning works. Restricted SSH keys remain (security hardening).
+**Summary:** Provisioning works. Restricted SSH keys done (security hardening); short-lived SSH certs remain (optional, later).
 
 ---
 
