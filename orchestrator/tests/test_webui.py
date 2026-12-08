@@ -477,15 +477,14 @@ def test_node_new_page_and_inline_validation(ui):
     assert client.get("/ui/nodes/new").status_code == 403
 
 
-def test_node_create_form_ssh_key_select(ui):
+def test_node_create_form_ssh_key_select(ui, crypto):
     from sqlalchemy import select
 
     from wgoctopus_orch import ssh_keys
-    from wgoctopus_orch.crypto import Crypto
     from wgoctopus_orch.models import Node
     client, sessions = ui
     with sessions.begin() as s:
-        key_id = ssh_keys.generate_key(s, "deploy", "t", Crypto()).id
+        key_id = ssh_keys.generate_key(s, "deploy", "t", crypto).id
     login(client)
     page = client.get("/ui/nodes/new").text
     assert 'name="ssh_key_id"' in page and "Default (global key)" in page and "deploy (SHA256:" in page
