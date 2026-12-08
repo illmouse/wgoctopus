@@ -110,6 +110,7 @@ S = {
     "settings.help.ssh_keepalive_interval": 'Interval of SSH keepalive messages. 0 disables them.',
     "settings.help.ssh_keepalive_count": 'Missed SSH keepalives before the connection is dropped.',
     "settings.help.ssh_watchdog_interval": 'How often SSH connections are checked for liveness. 0 disables the check.',
+    "settings.help.key_rotation_interval": 'Seconds between automatic per-node management SSH key rotations. 0 disables the rotation.',
     "settings.help.fail2ban_ignoreip": 'Comma-separated IPs/CIDRs that are never banned for failed logins.',
     "settings.help.database_url": 'Database connection URL (environment only; may contain a password).',
     "settings.help.data_dir": 'Directory for local data such as the generated master key (environment only).',

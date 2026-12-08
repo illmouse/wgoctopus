@@ -140,6 +140,67 @@ def _recovery_command(name, argv):
         return 1
 
 
+def _rotate_ssh_key_command(argv):
+    import argparse
+    import asyncio
+
+    from sqlalchemy import select
+
+    from . import key_rotation, keystore
+    from .config import database_url
+    from .db import make_engine, make_session_factory, upgrade_to_head
+    from .models import Node
+    from .settings_live import LiveSettings
+    parser = argparse.ArgumentParser(prog="wgoctopus-orch rotate-ssh-key")
+    parser.add_argument("--node", help="node id or unique name")
+    parser.add_argument("--all", action="store_true", help="rotate every node with a per-node key")
+    parser.add_argument("--db", default=database_url())
+    args = parser.parse_args(argv)
+    if bool(args.node) == bool(args.all):
+        print("error: pass exactly one of --node NODE or --all", file=sys.stderr)
+        return 1
+    try:
+        upgrade_to_head(args.db)
+        engine = make_engine(args.db)
+        try:
+            factory = make_session_factory(engine)
+            live = LiveSettings(os.environ)
+            crypto = keystore.crypto_for_url(args.db)
+            live.attach_db(factory, crypto)
+            if args.all:
+                results = asyncio.run(key_rotation.rotate_all_nodes(live, crypto, factory, actor="cli"))
+            else:
+                try:
+                    node_id = int(args.node)
+                except ValueError:
+                    node_id = None
+                with factory() as session:
+                    node = (session.get(Node, node_id) if node_id is not None
+                            else session.scalar(select(Node).where(Node.name == args.node)))
+                    if node is None:
+                        print(f"error: node {args.node!r} not found", file=sys.stderr)
+                        return 1
+                    node_id = node.id
+                result = asyncio.run(key_rotation.rotate_node_ssh_key(
+                    node_id, live, crypto, factory, actor="cli"))
+                results = [result]
+        finally:
+            engine.dispose()
+    except (key_rotation.KeyRotationError, RuntimeError, OSError) as exc:
+        code = exc.code if isinstance(exc, key_rotation.KeyRotationError) else str(exc)
+        print(f"error: {code}", file=sys.stderr)
+        return 1
+    failed = 0
+    for result in results:
+        if result["status"] == "rotated":
+            print(f"{result['name']}: rotated (fingerprint {result['fingerprint']})")
+        else:
+            failed += 1
+            print(f"{result['name']}: failed ({result['error']})")
+    print(f"{len(results) - failed} rotated, {failed} failed")
+    return 1 if failed else 0
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "import":
         from .importer import main as import_main
@@ -180,6 +241,8 @@ def main():
         return _key_command(sys.argv[1], sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] in ("reset-admin", "reset-token"):
         return _recovery_command(sys.argv[1], sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "rotate-ssh-key":
+        return _rotate_ssh_key_command(sys.argv[2:])
     uvicorn.run(create_app(), host=os.getenv("WGOCTOPUS_API_HOST", "127.0.0.1"), port=int(os.getenv("WGOCTOPUS_API_PORT", "8080")), workers=1)
 
 if __name__ == "__main__": sys.exit(main())

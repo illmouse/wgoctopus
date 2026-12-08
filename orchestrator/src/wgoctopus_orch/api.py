@@ -38,6 +38,7 @@ from . import (
     agent_images,
     api_tokens,
     bootstrap,
+    key_rotation,
     service,
     settings_api,
     settings_store,
@@ -598,6 +599,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                     except TimeoutError:
                         pass
             failover_task = asyncio.create_task(failover_loop()) if app.state.failover else None
+            rotation_task = asyncio.create_task(
+                key_rotation.rotation_loop(stop, alert_settings, cipher, sessions))
             if bot is not None:
                 app.state.telegram_bot = bot
             elif alert_settings.telegram_buttons_enabled and app.state.failover:
@@ -622,6 +625,12 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 await app.state.telegram_bot.client.aclose()
             if 'failover_task' in locals() and failover_task:
                 await failover_task
+            if 'rotation_task' in locals() and rotation_task:
+                rotation_task.cancel()
+                try:
+                    await rotation_task
+                except asyncio.CancelledError:
+                    pass
             if 'task' in locals() and task:
                 app.state.reconciler._kick.set()
                 await task
@@ -1943,6 +1952,19 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if not r: raise HTTPException(503,"reconciler disabled")
         outcome=await r.apply_dangerous(ident)
         return {"status":outcome.status.value,"error":outcome.error}
+
+    @app.post("/v1/nodes/rotate-ssh-keys",dependencies=[Depends(auth)])
+    async def rotate_ssh_keys():
+        results=await key_rotation.rotate_all_nodes(alert_settings,cipher,sessions,actor="api")
+        rotated=sum(r["status"]=="rotated" for r in results)
+        return {"results":results,"rotated":rotated,"failed":len(results)-rotated}
+
+    @app.post("/v1/nodes/{ident}/rotate-ssh-key",dependencies=[Depends(auth)])
+    async def rotate_ssh_key(ident:int):
+        try:
+            return await key_rotation.rotate_node_ssh_key(ident,alert_settings,cipher,sessions,actor="api")
+        except key_rotation.KeyRotationError as exc:
+            raise HTTPException({"no_per_node_key":409,"not_found":404}.get(exc.code,502),exc.code) from None
 
     @app.get("/v1/events",dependencies=[Depends(auth)])
     def events(limit:int=Query(100,ge=1,le=1000),kind:str|None=None,subject:str|None=None,s:Session=Depends(db)):

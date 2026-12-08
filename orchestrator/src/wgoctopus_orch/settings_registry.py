@@ -285,6 +285,8 @@ SPECS: tuple[Spec, ...] = (
     _s("ssh_keepalive_interval", "float", 15, parse=_ssh_numeric(float), group="ssh", restart_required=True),
     _s("ssh_keepalive_count", "int", 2, parse=_ssh_numeric(int), group="ssh", restart_required=True),
     _s("ssh_watchdog_interval", "float", 30, parse=_ssh_numeric(float), group="ssh", restart_required=True),
+    _s("key_rotation_interval", "float", 86400, parse=_float, cls="B", group="ssh",
+       description="Seconds between automatic per-node management SSH key rotations; 0 disables."),
     _s("fail2ban_ignoreip", "list", (), parse=parse_ignoreip, cls="B", group="security"),
     # Class A keys that are not (yet) Settings fields: env-only, needed before the database is open.
     _s("database_url", "str", "sqlite:///./wgoctopus.db", parse=_str, cls="A", group="bootstrap", in_settings=False,
@@ -316,7 +318,7 @@ LIMITS = {
     "telegram_poll_timeout": (1, 50), "pull_login_timeout": (1, None), "web_session_ttl": (60, None),
     "web_session_idle": (60, None), "stats_retention_days": (1, None), "revision_history_keep": (1, None),
     "ssh_keepalive_interval": (0, None), "ssh_keepalive_count": (1, None), "ssh_watchdog_interval": (0, None),
-    "ssh_default_key_id": (1, None), "api_port": (1, 65535),
+    "key_rotation_interval": (0, None), "ssh_default_key_id": (1, None), "api_port": (1, 65535),
 }
 CHOICES = {
     "transport": ("ssh", "direct"), "alerts_enabled": ("auto", "true", "false"),

@@ -66,6 +66,8 @@ class Node(Base):
     ssh_password_enc: Mapped[str | None] = mapped_column(Text)
     # Stored key used to log in to this node (see ssh_keys.resolve_client_key).
     ssh_key_id: Mapped[int | None] = mapped_column(ForeignKey("ssh_keys.id", ondelete="RESTRICT"), index=True)
+    # Last time the per-node management key was rotated (see key_rotation.rotate_node_ssh_key).
+    ssh_key_rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     pull_public_key: Mapped[str | None] = mapped_column(Text)
     protected: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     provision_options: Mapped[dict | None] = mapped_column(JSON)
