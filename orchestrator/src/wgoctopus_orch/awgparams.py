@@ -167,13 +167,18 @@ def validate_obfuscation(obf: dict, *, mtu: int = 1500, version: str = "2.0") ->
     if version in ("3.0", "3.1"):
         errors.extend(validate_3x_fields(obf))
     ranges = []
+    header_protection = bool(obf.get("header_protection_key"))
     for i in range(1, 5):
         try:
             parts = obf[f"h{i}"].split("-")
             if len(parts) not in (1, 2): raise ValueError
             lo, hi = map(int, parts) if len(parts) == 2 else (int(parts[0]), int(parts[0]))
             if lo < 0 or lo > hi or hi > 0xFFFFFFFF: raise ValueError
-            if (version in ("3.0", "3.1") or len(parts) == 2) and any(1 <= v <= 4 for v in (lo, hi)):
+            # Standard types 1-4 are only "disabled" when the header is not
+            # protected at all: with a header_protection_key the type is still
+            # XOR-obfuscated (standard values are valid), and a ranged value
+            # that overlaps 1-4 stays ambiguous regardless.
+            if ((version in ("3.0", "3.1") and not header_protection) or len(parts) == 2) and any(1 <= v <= 4 for v in (lo, hi)):
                 errors.append(f"h{i} uses disabled header value")
             ranges.append((lo, hi))
         except (ValueError, AttributeError):

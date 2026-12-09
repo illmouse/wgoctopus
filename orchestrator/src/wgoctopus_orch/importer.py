@@ -247,10 +247,7 @@ def parse_server_conf(text: str) -> ParsedInstance:
         obfuscation["random_trailers"] = _bool(obfuscation["random_trailers"])
     if "disable_cookies" in obfuscation:
         obfuscation["disable_cookies"] = _bool(obfuscation["disable_cookies"])
-    version = "3.1" if any(key in obfuscation for key in (
-        "header_protection_key", "content_padding_addition", "rekey_after_time",
-        "rekey_timeout", "reject_after_time", "keepalive_timeout", "max_handshake_attempts",
-        "random_trailers", "disable_cookies")) else "2.0"
+    version = _detect_awg_version(obfuscation)
     mtu = _int_or_none(interface.get("mtu"))
     parsed = ParsedInstance(
         "conf", port, address, private, public, obfuscation, mtu=mtu,
@@ -285,6 +282,14 @@ def _first(conn: sqlite3.Connection, table: str) -> dict[str, Any]:
 
 def _bool(value: Any) -> bool:
     return value is True or str(value).strip().lower() in ("1", "on", "true")
+
+
+def _detect_awg_version(obf: dict[str, Any]) -> str:
+    """Report 3.1 when any 3.x obfuscation field is present, else 2.0."""
+    return "3.1" if any(key in obf for key in (
+        "header_protection_key", "content_padding_addition", "rekey_after_time",
+        "rekey_timeout", "reject_after_time", "keepalive_timeout", "max_handshake_attempts",
+        "random_trailers", "disable_cookies")) else "2.0"
 
 
 def _count_warnings(warnings: list[Warning]) -> list[Warning]:
@@ -373,7 +378,8 @@ def parse_wgeasy(source_dir: str | Path, bot_db: str | Path | None = None) -> Pa
                               endpoint_host=user.get("host"), client_dns=_split_list(user.get("default_dns")),
                               client_keepalive=_int_or_none(user.get("default_persistent_keepalive")),
                               client_allowed_ips=_split_list(user.get("default_allowed_ips")),
-                              peers=peers, warnings=_count_warnings(warnings))
+                              peers=peers, warnings=_count_warnings(warnings),
+                              awg_version=_detect_awg_version(obf))
     except ImportFailure:
         raise
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, StopIteration):

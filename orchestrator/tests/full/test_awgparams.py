@@ -66,6 +66,21 @@ def test_validation_rejects_bad_ranges_and_values():
     assert any("disabled" in e for e in errors)
 
 
+def test_standard_h_values_valid_with_header_protection_key():
+    # Standard type values 1-4 are fine when the header is XOR-protected.
+    value = generate_obfuscation("3.1")
+    value.update(h1="1", h2="2", h3="3", h4="4")
+    assert validate_obfuscation(value, version="3.1") == []
+
+
+def test_standard_h_values_rejected_without_header_protection_key():
+    # Without header_protection_key the same standard values disable obfuscation.
+    value = generate_obfuscation("3.1")
+    value.pop("header_protection_key", None)
+    value.update(h1="1", h2="2", h3="3", h4="4")
+    assert any("disabled" in e for e in validate_obfuscation(value, version="3.1"))
+
+
 def test_instance_default_renders_schema_valid_state(session, crypto):
     instance = create_instance(session, "awg0", 51820, "10.22.0.1/29", crypto=crypto, mtu=1400)
     assert validate_obfuscation(instance.obfuscation, mtu=1400) == []
