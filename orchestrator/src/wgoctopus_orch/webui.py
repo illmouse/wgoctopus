@@ -1311,7 +1311,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             raw = await upload.read(262_145) if hasattr(upload, "read") else b""
             if len(raw) > 262_144:
                 return message(request, info, 413, t("py.configuration_file_exceeds_256_kib"))
-            from .importer import ImportFailure, parse_server_conf, validate_parsed
+            from .importer import ImportFailure, _count_warnings, parse_server_conf, validate_parsed
             parsed = parse_server_conf(raw.decode("utf-8"))
             if validate_parsed(parsed):
                 raise ImportFailure("INVALID_CONFIG")
@@ -1332,7 +1332,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                                         private_key=peer.private_key, preshared_key=peer.preshared_key,
                                         allowed_ip=peer.allowed_ip, enabled=peer.enabled, owner=peer.owner, crypto=crypto)
                 ident = instance.id
-            warnings = ", ".join(f"{w.code} ({w.count})" for w in parsed.warnings) or "none"
+            warnings = ", ".join(f"{w.code} ({w.count})" for w in _count_warnings(parsed.warnings)) or "none"
             return message(request, info, 201, t("py.imported_instance", link=f'<a href="/ui/instances/{ident}">{ident}</a>', warnings=warnings))
         except (ValueError, TypeError, UnicodeDecodeError, IntegrityError):
             return message(request, info, 422, t("py.invalid_server_configuration_or_conflicting"))
@@ -1866,6 +1866,18 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         if not error:
             audit("web.peer_delete", info, {"peer_id": peer_id})
             return Response(status_code=204, headers=SECURITY_HEADERS)
+        return refreshed(request, info, error)
+
+    @app.post("/ui/peers/{peer_id}/reissue", include_in_schema=False)
+    def peer_reissue(peer_id: int, request: Request):
+        info, denied = peer_permission(request, peer_id, write=True)
+        if not denied and not webauth.has_role(info.role, "operator") and info.role != "user":
+            denied = Response(status_code=403, headers=SECURITY_HEADERS)
+        if denied:
+            return denied
+        _, error = run(ops.reissue, peer_id)
+        if not error:
+            audit("web.peer_reissue", info, {"peer_id": peer_id})
         return refreshed(request, info, error)
 
     @app.get("/ui/peers/{peer_id}", include_in_schema=False)

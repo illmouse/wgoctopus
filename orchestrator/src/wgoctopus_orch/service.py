@@ -643,6 +643,25 @@ def set_peer_enabled(session: Session, peer_id, enabled: bool, crypto=None):
     return peer
 
 
+def reissue_peer_key(session: Session, peer_id, crypto=None):
+    """Replace a peer's keypair (for peers imported without a private key) so a
+    client config can be issued again."""
+    crypto = _crypto(crypto)
+    with _transaction(session):
+        peer = session.get(Peer, peer_id)
+        if peer is None:
+            raise ValueError(f"unknown peer {peer_id}")
+        private, public = generate_keypair()
+        peer.private_key_enc = crypto.encrypt(private)
+        peer.public_key = public
+        peer.updated_at = now_utc()
+        node_ids = session.scalars(select(Placement.node_id).where(Placement.instance_id == peer.instance_id)).all()
+        _event(session, "peer.reissued", str(peer_id), {"instance_id": peer.instance_id})
+    for node_id in node_ids:
+        bump_revision(session, node_id, crypto)
+    return peer
+
+
 def remove_peer(session: Session, peer_id, crypto=None):
     with _transaction(session):
         peer = session.get(Peer, peer_id)

@@ -1183,7 +1183,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     def peer(p):
         return dict(id=p.id,instance_id=p.instance_id,name=p.name,public_key=p.public_key,allowed_ip=p.allowed_ip,
-                    enabled=p.enabled,owner=p.owner,created_at=p.created_at)
+                    enabled=p.enabled,owner=p.owner,created_at=p.created_at,has_private_key=bool(p.private_key_enc))
 
     @app.exception_handler(ValueError)
     async def value_error(_, exc):
@@ -1899,6 +1899,17 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     def peer_config(ident:int,endpoint_host:str|None=None,s:Session=Depends(db)):
         return Response(peer_config_op(s,ident,endpoint_host),media_type="text/plain",headers={"Cache-Control":"no-store"})
 
+    def peer_reissue_op(s,ident):
+        p=s.get(Peer,ident)
+        if not p or p.owner == service.PROBE_OWNER: raise HTTPException(404,"unknown peer")
+        nodes=placed_nodes(s,p.instance_id)
+        service.reissue_peer_key(s,ident,cipher)
+        kick(s,nodes); return peer(p)
+
+    @app.post("/v1/peers/{ident}/reissue",dependencies=[Depends(auth)],status_code=201)
+    def reissue_peer(ident:int,s:Session=Depends(db)):
+        return peer_reissue_op(s,ident)
+
     def probe_dict(p):
         result = app.state.reconciler.probe_statuses().get(p.id) if app.state.reconciler and callable(getattr(app.state.reconciler, "probe_statuses", None)) else None
         return dict(id=p.id, hop_id=p.hop_id, instance_id=p.instance_id,
@@ -2111,7 +2122,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 instance_view=instance_view, peers_page=peers_page,
                 ops=SimpleNamespace(add_peer=add_peer_op, set_enabled=peer_enabled_op, remove_peer=peer_remove_op,
                                     config=peer_config_op, switch=switch_op, failover=failover_op, approve=approve_op,
-                                     decline=decline_op, bootstrap=bootstrap_file_op,
+                                     decline=decline_op, bootstrap=bootstrap_file_op, reissue=peer_reissue_op,
                                      delete_instance=ui_delete_instance, delete_node=ui_delete_node),
                 failovers=failovers_page, failover_info=failover_info, requests=requests_page,
                 bootstrap_info=lambda: dict(bootstrap_status(), configured_apply=alert_settings.bootstrap_apply),
