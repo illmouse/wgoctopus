@@ -31,7 +31,8 @@ def test_peer_stats_counters_history_retention_and_stale(session, crypto):
     }, at=start)
     session.flush()
     first = stored_peer_stats(session, peer.id, start)
-    assert (first["rx_total"], first["tx_total"], first["online"]) == (100, 50, True)
+    # first scrape has no baseline to compare, so online is unknown (False)
+    assert (first["rx_total"], first["tx_total"], first["online"]) == (100, 50, False)
     assert first["endpoint"] == "192.0.2.1:1234"
     assert session.scalar(select(func.count()).select_from(PeerStatsHistory)) == 1
 
@@ -39,8 +40,10 @@ def test_peer_stats_counters_history_retention_and_stale(session, crypto):
         ("wg0", peer.public_key): PeerStat(start.timestamp() + 50, 130, 70)
     }, at=start + timedelta(minutes=1))
     session.flush()
-    assert (stored_peer_stats(session, peer.id, start + timedelta(minutes=1))["rx_total"],
+    second = stored_peer_stats(session, peer.id, start + timedelta(minutes=1))
+    assert (second["rx_total"],
             session.scalar(select(func.count()).select_from(PeerStatsHistory))) == (130, 1)
+    assert second["online"] is True  # rx/tx increased since the last scrape
 
     record_peer_scrape(session, active_node.id, {
         ("wg0", peer.public_key): PeerStat(0, 5, 4)

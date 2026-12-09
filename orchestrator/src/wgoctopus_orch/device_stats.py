@@ -4,7 +4,6 @@ from sqlalchemy import delete, select, update
 
 from .models import Instance, Peer, PeerStats, PeerStatsHistory, Placement, now_utc
 
-ONLINE_SECONDS = 180
 SNAPSHOT_MAX_AGE_SECONDS = 15
 HISTORY_INTERVAL = timedelta(minutes=5)
 
@@ -86,11 +85,13 @@ def record_peer_scrape(session, node_id, peers, *, at=None, retention_days=30):
             continue
         rx, tx = max(0, stat.rx), max(0, stat.tx)
         row = session.get(PeerStats, peer.id)
+        recent_traffic = False
         if row is None:
             row = PeerStats(peer_id=peer.id, rx_bytes=rx, tx_bytes=tx,
                             rx_total=rx, tx_total=tx, updated_at=at)
             session.add(row)
         else:
+            recent_traffic = rx > row.rx_bytes or tx > row.tx_bytes
             row.rx_total += rx if rx < row.rx_bytes else rx - row.rx_bytes
             row.tx_total += tx if tx < row.tx_bytes else tx - row.tx_bytes
             row.rx_bytes, row.tx_bytes = rx, tx
@@ -98,9 +99,12 @@ def record_peer_scrape(session, node_id, peers, *, at=None, retention_days=30):
         handshake = datetime.fromtimestamp(stat.handshake_ts, UTC) if stat.handshake_ts > 0 else None
         row.latest_handshake = handshake
         row.endpoint = stat.endpoint
-        row.online = bool(
-            stat.handshake_ts > 0 and at.timestamp() - stat.handshake_ts <= ONLINE_SECONDS
-        )
+        # Online reflects recent traffic (rx/tx increased since the last scrape),
+        # not handshake recency: a client still exchanging data is active even
+        # without a fresh handshake, and a recent handshake alone does not mean
+        # the client is still connected. A counter reset (daemon restart) reads
+        # as a decrease, so it is correctly reported as offline.
+        row.online = recent_traffic
         row.stale = False
         last_history = session.scalar(
             select(PeerStatsHistory.ts)
