@@ -113,6 +113,10 @@ func Plan(w state.Interface, l uapi.Live) PlanResult {
 		if !ok {
 			op.ReplaceAllowedIPs = true
 			op.AllowedIPs = canonical(p.AllowedIPs)
+			if p.PresharedKey != "" {
+				v := p.PresharedKey
+				op.PresharedKey = &v
+			}
 			if p.Endpoint != "" {
 				v := p.Endpoint
 				op.Endpoint = &v

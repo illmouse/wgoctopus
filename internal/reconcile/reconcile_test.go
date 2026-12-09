@@ -91,6 +91,20 @@ func TestEndpointAndKeepalivePlanning(t *testing.T) {
 	}
 }
 
+func TestNewPeerGetsPresharedKey(t *testing.T) {
+	psk := "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+	w := desired(state.Peer{PublicKey: testKey, PresharedKey: psk, AllowedIPs: []string{"10.0.0.2/32"}})
+	live := uapi.Live{PrivateKey: liveKey(), Fields: map[string]string{"private_key": liveKey(), "listen_port": "51820", "h1": "1", "h2": "2", "h3": "3", "h4": "4"}, Peers: map[string]uapi.Peer{}}
+	p := Plan(w, live)
+	if len(p.Ops.Peers) != 1 {
+		t.Fatalf("expected 1 peer op, got %#v", p.Ops.Peers)
+	}
+	op := p.Ops.Peers[0]
+	if op.UpdateOnly || op.PresharedKey == nil || *op.PresharedKey != psk {
+		t.Fatalf("new peer must carry its preshared key and not be update-only: %#v", op)
+	}
+}
+
 func TestClientRandomListenPortAndServerPortDanger(t *testing.T) {
 	live := uapi.Live{PrivateKey: liveKey(), Fields: map[string]string{"private_key": liveKey(), "listen_port": "49152", "h1": "1", "h2": "2", "h3": "3", "h4": "4"}, Peers: map[string]uapi.Peer{}}
 	w := desired()
