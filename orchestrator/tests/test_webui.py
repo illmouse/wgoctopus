@@ -678,6 +678,30 @@ def test_duplicate_placement_returns_conflict_message(ui):
     duplicate = client.post(f"/ui/instances/{iid}/placements", data=form)
     assert duplicate.status_code == 409
     assert "already placed" in duplicate.text
+    assert 'role="alert"' in duplicate.text
+
+
+def test_instance_page_shows_placement_hints_and_switch_for_multiple_active(ui):
+    client, sessions = ui
+    login(client)
+    token = {"_csrf": client.get("/auth/me").json()["csrf_token"]}
+    assert client.post("/ui/nodes/create", data={"name": "hint-node-a", "ssh_user": "root", **token}).status_code == 303
+    assert client.post("/ui/nodes/create", data={"name": "hint-node-b", "ssh_user": "root", **token}).status_code == 303
+    assert client.post("/ui/instances/create", data={
+        "name": "hintinst", "address": "10.9.3.1/24", "listen_port": "51823", **token,
+    }).status_code == 303
+    with sessions() as s:
+        iid = s.scalar(select(Instance.id).where(Instance.name == "hintinst"))
+        nid_a = s.scalar(select(Node.id).where(Node.name == "hint-node-a"))
+        nid_b = s.scalar(select(Node.id).where(Node.name == "hint-node-b"))
+    for nid in (nid_a, nid_b):
+        assert client.post(f"/ui/instances/{iid}/placements",
+            data={"node_id": str(nid), "role": "active", "weight": "1", **token}).status_code == 303
+    page = client.get(f"/ui/instances/{iid}").text
+    assert "The active node serves the instance" in page
+    assert "Active = serves the instance now." in page
+    assert "Priority when choosing a failover target" in page
+    assert page.count("/switch?node_id=") >= 2
 
 
 def test_admin_can_remove_placement(ui):
