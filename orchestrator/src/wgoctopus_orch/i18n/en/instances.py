@@ -14,6 +14,8 @@ S = {
     "instance.grant_access": "Grant access",
     "instance.address": "Address",
     "instance.listen_port": "Listen port",
+    "instance.port_hint": "UDP port the AmneziaWG daemon listens on at the nodes. Changing it re-applies the instance on all placed nodes and hops.",
+    "instance.port_saved": "Listen port saved",
     "instance.active_node": "Active node",
     "instance.connection_details": "Connection details",
     "instance.public_key": "Public key",

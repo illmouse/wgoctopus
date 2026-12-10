@@ -1391,6 +1391,39 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         if not webauth.check_csrf(info, request.headers.get("x-csrf-token") or form.get("_csrf")):
             return Response(status_code=403, headers=SECURITY_HEADERS)
         return update_obfuscation(instance_id, request, info, form, regenerate=True)
+
+    @app.post("/ui/instances/{instance_id}/port", include_in_schema=False)
+    async def instance_port(instance_id: int, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = {key: values[0] for key, values in parse_qs((await request.body()).decode("utf-8", "replace")).items()}
+        if not webauth.check_csrf(info, request.headers.get("x-csrf-token") or form.get("_csrf")):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            port = int(form.get("listen_port", ""))
+            if not 1 <= port <= 65535:
+                raise ValueError
+            with sessions.begin() as s:
+                instance = s.get(Instance, instance_id)
+                if instance is None:
+                    return Response(status_code=404, headers=SECURITY_HEADERS)
+                if port != instance.listen_port:
+                    instance.listen_port = port
+                    node_ids = s.scalars(select(Placement.node_id).where(Placement.instance_id == instance_id)).all()
+                    for node_id in node_ids:
+                        service.bump_revision(s, node_id, crypto)
+                    service._bump_hops(s, instance_id, crypto)
+                    service._bump_probe_runners(s, instance_id=instance_id, crypto=crypto)
+                    service._event(s, "instance.port.updated", str(instance_id), {"listen_port": port})
+                else:
+                    node_ids = []
+            if kick and node_ids:
+                kick(node_ids)
+            return Response(status_code=303, headers={**SECURITY_HEADERS, "Location": f"/ui/instances/{instance_id}"})
+        except (ValueError, TypeError):
+            return message(request, info, 422, t("py.invalid_port"))
+
     @app.post("/ui/instances/{instance_id}/placements", include_in_schema=False)
     async def placement_create(instance_id: int, request: Request):
         info, denied = check(request, "admin", page=False)
