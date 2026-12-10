@@ -106,6 +106,8 @@ S = {
     "node.restore": "Restore",
     "node.pinned": "Pinned",
     "node.unpin": "Unpin",
+    "node.accept_dangerous": "Accept dangerous changes",
+    "node.accept_dangerous_confirm": "Apply these dangerous configuration changes?",
     "node.edit": "Edit",
     "node.edit_title": "Edit node {name}",
     "node.edit_hint": "Changing the address or SSH port takes effect on the next reconcile; a wrong value makes the node unreachable until fixed.",

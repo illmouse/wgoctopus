@@ -922,6 +922,27 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return message(request, info, 404, t("py.node_not_found"))
         return RedirectResponse(f"/ui/nodes/{node_id}", status_code=303, headers=SECURITY_HEADERS)
 
+    @app.post("/ui/nodes/{node_id}/apply-dangerous", include_in_schema=False)
+    async def node_apply_dangerous(node_id: int, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        reconciler = app.state.reconciler
+        if reconciler is None:
+            return message(request, info, 503, t("py.reconciler_unavailable"))
+        try:
+            outcome = await reconciler.apply_dangerous(node_id)
+        except ValueError:
+            return message(request, info, 404, t("py.node_not_found"))
+        error = None if outcome.status.value == "ok" else (outcome.error or outcome.status.value)
+        audit("web.node_apply_dangerous", info, {"node_id": node_id, "status": outcome.status.value})
+        if error:
+            return message(request, info, 409, error)
+        return RedirectResponse(f"/ui/nodes/{node_id}", status_code=303, headers=SECURITY_HEADERS)
+
     async def node_address_action(request, node_id, action):
         info, denied = check(request, "admin", page=False)
         if denied:
