@@ -68,15 +68,15 @@ All stages are done and shipped in migrations 0016-0021:
 
 ## Core verification track
 
-- [ ] (a) First-run setup.
-- [ ] (b) Successful rollout.
-- [ ] (c) Images, host and hop provisioning.
+- [x] (a) First-run setup (2026-12-10). Setup flow covered by `tests/test_setup.py` (16 passed); on the live stand setup is already complete (`/setup` returns 404), `/auth/login` works with the env-managed admin password, and the dashboard loads.
+- [x] (b) Successful rollout (2026-12-10). Multiple image rollouts through ArgoCD; app `Synced/Healthy`, `kubectl rollout status` ok, pod runs the pinned digest (`e242711e…`), `/healthz` and `/readyz` return 200.
+- [x] (c) Images, host and hop provisioning (2026-12-10). All three nodes reconcile `IN_SYNC` with `applied_revision == desired_revision` (awg nodes 101/92, hop 12); agents report `agent_version=main` and image ids; the hop link (`instance 1` → hop → backend `148.135.184.223`) works and was exercised by the failover switch.
 - [x] (d) Failover verification (2026-12-10). Both modes verified on the live stand: `confirm` (the engine raised a `node_down` proposal and a web approval executed it) and `auto` (the proposal was created and executed automatically, `decided_by=auto`). The active-node-down path skipped the cooldown and picked the first healthy standby; the hop backend switched and the placement roles updated in both cases; state was restored afterwards (active node2, standby node1).
 - [ ] (e) Peer management via UI and bot.
 - [ ] (f) Bot notifications on problems and failover confirmation.
 - Backup/restore (P0 item 4) follows as the last item.
 
-Browser checks still pending: `/setup`, `/ui/devices`, `/ui/ssh-keys`, `/ui/settings`, `/ui/api-tokens`.
+Browser checks done (2026-12-10): authenticated load of `/ui/devices`, `/ui/ssh-keys`, `/ui/settings` and `/ui/api-tokens` all return 200 with titles and CSRF tokens; `/setup` correctly returns 404 because setup is complete; `/ui/devices` renders the full device table.
 
 After the track:
 
