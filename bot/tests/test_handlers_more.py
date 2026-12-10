@@ -90,6 +90,28 @@ async def test_text_triggers_input_and_cancel():
 
 
 @pytest.mark.asyncio
+async def test_text_routes_new_and_legacy_reply_labels(monkeypatch):
+    from wgoctopus_bot.router import Toast
+
+    calls = AsyncMock(return_value=Toast(""))
+    monkeypatch.setattr("wgoctopus_bot.handlers.handle_callback", calls)
+    cases = {
+        t("en", "devices"): "menu:devices",
+        "📱 Devices": "menu:devices",
+        t("en", "add"): "create:self",
+        "➕ Add device": "create:self",
+        t("en", "limit"): "reqlim",
+        "📈 Request limit": "reqlim",
+        t("en", "requests_menu", count=""): "menu:requests",
+        "📨 Requests": "menu:requests",
+    }
+    for label, expected in cases.items():
+        upd, _, _ = update(text_value=label)
+        await text(upd, ctx())
+        assert calls.await_args.args[0] == expected
+
+
+@pytest.mark.asyncio
 async def test_callback_power_admin_and_document_delivery():
     upd, _, query = update(callback_data="menu")
     await callback(upd, ctx())
@@ -144,7 +166,7 @@ async def test_callback_close_deletes_message():
 def _table_screen():
     from wgoctopus_bot.screens import Button, Screen
 
-    return Screen("<b>Title</b>\nrow", [[Button("Back", "menu")]], (["ID"], [["#1"]]))
+    return Screen("<b>Title</b>\nrow", [[Button("Back", "menu")]], (["ID"], [["&lt;x&gt;"]]))
 
 
 @pytest.mark.asyncio
@@ -158,7 +180,8 @@ async def test_render_table_uses_rich_message_and_falls_back():
     await render(ShowScreen(_table_screen(), False), upd, context)
     endpoint = context.bot._post.await_args.args[0]
     assert endpoint == "sendRichMessage"
-    assert '"table"' in context.bot._post.await_args.kwargs["data"]["rich_message"]
+    payload = context.bot._post.await_args.kwargs["data"]["rich_message"]
+    assert '"table"' in payload and "<x>" in payload and "&lt;x&gt;" not in payload
     msg.reply_text.assert_not_awaited()
 
     from telegram.error import BadRequest

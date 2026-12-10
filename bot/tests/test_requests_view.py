@@ -49,13 +49,25 @@ async def test_requests_non_admin_and_command():
 
 
 def test_requests_all_tab_has_table_and_pending_tab_does_not():
-    request = {"id": 1, "status": "approved", "type": "limit", "username": "alice", "requested_limit": 5, "created_at": "2026-01-02T00:00:00", "admin_username": "root"}
+    request = {"id": 1, "status": "approved", "type": "limit", "username": "alice", "requested_limit": 5, "requested_at": "2026-01-02T00:00:00", "admin_username": "root"}
     screen = requests_screen("en", [request], "all", 0, 1, 0)
     headers, rows = screen.table
     assert len(headers) == len(rows[0]) == 7
-    assert rows[0][0] == "#1" and "root" in rows[0]
+    assert rows[0][0] == "#1" and "@root" in rows[0]
+    assert rows[0][-1] == "02.01 00:00"
     assert requests_screen("en", [request], "pending", 0, 1, 0).table is None
     assert requests_screen("en", [], "all", 0, 0, 0).table is None
+
+
+def test_pending_access_request_uses_tg_id_and_hides_missing_actor():
+    request = {"id": 7, "status": "pending", "type": "access", "tg_id": 42, "requested_at": "2026-01-02T00:00:00"}
+    screen = requests_screen("en", [request], "pending", 0, 1, 1)
+    labels = [b.label for row in screen.buttons for b in row]
+    action = next(label for label in labels if label.startswith("#7"))
+    assert "id 42" in action and "@—" not in action and "→" not in action
+    assert screen.text == "📜 Pending (1)"
+    history = requests_screen("en", [request], "all", 0, 1, 1)
+    assert "id 42" in history.text and "→" not in history.text and "· —" not in history.text
 
 
 def test_pagination_has_only_needed_buttons():

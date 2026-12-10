@@ -50,9 +50,14 @@ def test_screens_escape_and_callbacks(lang):
     assert "&lt;b&gt;x&lt;/b&gt;&amp;" in device_card(lang, device).text
     card = device_card(lang, device, can_manage_state=True)
     assert "dev_toggle:7" in callbacks(card) and "dev_del:7" in callbacks(card)
+    assert t(lang, "owner_line", owner="x").strip() not in device_card(lang, {"id": 8, "name": "x"}).text
+    malformed = device_card(lang, {"id": 8, "name": "x", "latest_handshake_at": "bad"})
+    assert t(lang, "never") in malformed.text
     assert len(callbacks(main_menu(lang, "user"))) > 0
     req = request_admin_screen(lang, {"id": 4, "type": "access", "username": "<x>", "first_name": "<b>"})
     assert "&lt;x&gt;" in req.text
+    anonymous = request_admin_screen(lang, {"id": 5, "type": "access", "tg_id": 9})
+    assert "id 9" in anonymous.text and "@—" not in anonymous.text
     assert all(len(data.encode()) <= 64 for data in callbacks(card) + callbacks(req))
 
 
@@ -60,12 +65,12 @@ def test_time_bytes_filters_pagination_and_large_callbacks():
     now = datetime(2026, 1, 3, tzinfo=UTC)
     assert handshake_age(None) == "—"
     assert handshake_age((now - timedelta(minutes=59)).isoformat(), now) == "59m"
-    assert handshake_age((now - timedelta(hours=47)).isoformat(), now) == "47h"
+    assert handshake_age((now - timedelta(hours=47)).isoformat(), now) == "1d"
     assert handshake_age((now - timedelta(days=2)).isoformat(), now) == "2d"
     assert handshake_age("2026-01-03T00:00:00", now) == "0m"
-    assert format_bytes(1024) == "1.0 KiB"
-    assert format_bytes(1024**2) == "1.0 MiB"
-    assert format_bytes(1024**3) == "1.0 GiB"
+    assert format_bytes(1000) == "1.00 KB"
+    assert format_bytes(1000**2) == "1.00 MB"
+    assert format_bytes(1000**3) == "1.00 GB"
     records = [{"id": i, "name": f"d{i}", "active": i == 1, "enabled": i % 2 == 0} for i in range(10)]
     assert len(devices_screen("en", records, "active", 0, 10, -1).buttons) == 3
     assert "pinfo:8" in callbacks(devices_screen("en", records, "all", 999, 10, -1))

@@ -34,49 +34,75 @@ def _button(label: str, data: str) -> Button:
 def _pager(base: str, page: int, pages: int) -> list[Button]:
     row = []
     if page > 0:
-        row.append(_button("◀️", f"{base}:{page - 1}"))
+        row.append(_button("◀", f"{base}:{page - 1}"))
     if pages > 1:
         row.append(_button(f"{page + 1}/{pages}", "noop"))
     if page < pages - 1:
-        row.append(_button("▶️", f"{base}:{page + 1}"))
+        row.append(_button("▶", f"{base}:{page + 1}"))
     return row if pages > 1 else []
 
 
 def format_bytes(value: float | None) -> str:
-    """Format byte counts using binary units."""
-    amount = float(value or 0)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if amount < 1024 or unit == "TiB":
-            return f"{amount:.0f} {unit}" if unit == "B" else f"{amount:.1f} {unit}"
-        amount /= 1024
-    return f"{amount:.1f} TiB"
+    """Format byte counts using decimal units, like the reference bot."""
+    try:
+        amount = max(0.0, float(value or 0))
+    except (TypeError, ValueError):
+        amount = 0.0
+    units = ("B", "KB", "MB", "GB", "TB", "PB", "EB")
+    unit = 0
+    while amount >= 1000 and unit < len(units) - 1:
+        amount /= 1000
+        unit += 1
+    if unit == 0:
+        return f"{int(amount)} B"
+    return f"{amount:.2f} {units[unit]}"
+
+
+def format_dt(value: object, with_year: bool = False) -> str:
+    """Format an API timestamp as dd.mm[.yyyy] HH:MM, or an em dash."""
+    if not value:
+        return "—"
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return "—"
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.strftime("%d.%m.%Y %H:%M" if with_year else "%d.%m %H:%M")
 
 
 def handshake_age(value: str | None, now: datetime | None = None) -> str:
     """Format an ISO handshake timestamp as elapsed time."""
     if not value:
         return "—"
-    parsed = datetime.fromisoformat(value)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return "—"
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
     current = now or datetime.now(UTC)
     seconds = max(0, int((current - parsed).total_seconds()))
     if seconds < 3600:
         return f"{seconds // 60}m"
-    if seconds < 48 * 3600:
+    if seconds < 86400:
         return f"{seconds // 3600}h"
     return f"{seconds // 86400}d"
 
 
 def main_menu(lang: str, role: str) -> Screen:
     """Build the main navigation screen."""
-    rows = [[_button(t(lang, "devices"), "menu:devices")]]
     if role == "admin":
-        rows.append([_button(t(lang, "users"), "menu:users")])
-        rows.append([_button(t(lang, "requests_menu", count=""), "menu:requests")])
-    rows.append([_button(t(lang, "add"), "create:self")])
-    if role != "admin":
-        rows.append([_button(t(lang, "limit"), "reqlim")])
+        rows = [
+            [_button(t(lang, "requests_menu", count=""), "menu:requests")],
+            [_button(t(lang, "devices"), "menu:devices"), _button(t(lang, "users"), "menu:users")],
+            [_button(t(lang, "add"), "create:self")],
+        ]
+    else:
+        rows = [
+            [_button(t(lang, "devices"), "menu:devices"), _button(t(lang, "add"), "create:self")],
+            [_button(t(lang, "limit"), "reqlim")],
+        ]
     rows.append([_button(t(lang, "close"), "close")])
     return Screen(t(lang, "menu"), rows)
 
@@ -90,6 +116,24 @@ def instance_picker_screen(lang: str, instances: list[dict[str, Any]], name: str
 REQUEST_ICONS = {"pending": "⏳", "approved": "✅", "declined": "❌"}
 
 
+def _request_identity(request: dict[str, Any]) -> str:
+    """Return a plain-text username, full name, or Telegram id for a request."""
+    username = request.get("username")
+    if username:
+        return "@" + str(username)
+    full_name = " ".join(part for part in (request.get("first_name"), request.get("last_name")) if part)
+    if full_name:
+        return full_name
+    tg_id = request.get("tg_id")
+    return f"id {tg_id}" if tg_id not in (None, "") else "—"
+
+
+def _display_limit(value: Any) -> str:
+    if value is None:
+        return "—"
+    return "∞" if value == -1 else str(value)
+
+
 def requests_screen(lang: str, requests: list[dict[str, Any]], tab: str, page: int, total: int, pending: int) -> Screen:
     """Build the request history (table) or the pending list (action rows)."""
     pages = max(1, ((pending if tab == "pending" else total) + 9) // 10)
@@ -101,14 +145,21 @@ def requests_screen(lang: str, requests: list[dict[str, Any]], tab: str, page: i
         status = request.get("status", "pending")
         kind = request.get("type", "access")
         icon = REQUEST_ICONS.get(status, "⏳")
-        username = escape(str(request.get("username") or "—"), quote=False)
-        limit = request.get("requested_limit", "—")
-        date = str(request.get("created_at", "—"))[:10]
-        admin = escape(str(request.get("admin_username") or "—"), quote=False)
-        lines.append(t(lang, "request_row", id=request["id"], icon=icon, status=t(lang, "request_status_" + status), kind=t(lang, "request_" + kind), username=username, limit=limit, date=date, admin=admin))
-        cells.append([f"#{request['id']}", f"@{username}", ("🔑 " if kind == "access" else "📈 ") + t(lang, "request_" + kind), str(limit), f"{icon} {t(lang, 'request_status_' + status)}", admin, date])
+        actor = _request_identity(request)
+        username = escape(actor, quote=False)
+        shown_limit = _display_limit(request.get("requested_limit"))
+        date = format_dt(request.get("requested_at"))
+        raw_admin = request.get("admin_username")
+        admin = f" · @{escape(str(raw_admin), quote=False)}" if raw_admin else ""
+        limit_text = f" → {shown_limit}" if kind == "limit" and request.get("requested_limit") is not None else ""
+        lines.append(t(lang, "request_row", id=request["id"], icon=icon, status=t(lang, "request_status_" + status), kind=t(lang, "request_" + kind), username=username, limit=limit_text, date=date, admin=admin))
+        limit_cell = f"→ {shown_limit}" if kind == "limit" else "—"
+        cells.append([f"#{request['id']}", actor, t(lang, "request_" + kind), limit_cell, f"{icon} {t(lang, 'request_status_' + status)}", f"@{raw_admin}" if raw_admin else "—", date])
         if tab == "pending" and status == "pending":
-            rows.append([_button(f"#{request['id']} {'🔑' if kind == 'access' else '📈'} @{username} → {limit}", "noop"), _button(t(lang, "approve"), f"req:a:{request['id']}"), _button(t(lang, "decline_button"), f"req:d:{request['id']}")])
+            action_label = f"#{request['id']} {'🔑' if kind == 'access' else '📈'} {actor}"
+            if kind == "limit" and request.get("requested_limit") is not None:
+                action_label += f" → {shown_limit}"
+            rows.append([_button(action_label, "noop"), _button(t(lang, "approve"), f"req:a:{request['id']}"), _button(t(lang, "decline_button"), f"req:d:{request['id']}")])
     pager = _pager(f"reqs:{tab}", page, pages)
     if pager:
         rows.append(pager)
@@ -142,23 +193,23 @@ def devices_screen(
     page = max(0, min(page, pages - 1))
     rows = [[_button(t(lang, key), f"dev:{key}:0") for key in ("all", "active", "enabled", "disabled")]]
     for device in selected[page * 8 : page * 8 + 8]:
-        name = escape(str(device.get("name", "")), quote=False)
+        name = str(device.get("name", ""))
         age = handshake_age(device.get("latest_handshake_at"))
         dot = "🔴" if not device.get("enabled") else "🟢" if device.get("active") else "⚪"
         label = f"{dot} {name} · {age}"
         if show_owner:
-            label += f" · {escape(str(device.get('owner', '')), quote=False)}"
+            label += f" · {device.get('owner', '')}"
         rows.append([_button(label, f"pinfo:{device['id']}")])
     pager = _pager(f"dev:{flt}", page, pages)
     if pager:
         rows.append(pager)
     rows.append([_button(t(lang, "close"), "close")])
     shown_limit = "∞" if limit == -1 else str(limit)
-    text = t(lang, "limit_line", used=used, limit=shown_limit)
-    if show_owner:
-        text = t(lang, "devices_total", total=len(devices))
+    text = t(lang, "devices_title", filter=t(lang, flt), count=len(selected), page=page + 1, pages=pages)
+    if not show_owner:
+        text += "\n" + t(lang, "your_device_limit", used=used, limit=shown_limit)
     if not selected:
-        text += "\n" + t(lang, "none")
+        text += "\n" + t(lang, "no_devices_filter", filter=t(lang, flt))
     return Screen(text, rows)
 
 
@@ -166,15 +217,26 @@ def device_card(lang: str, device: dict[str, Any], can_manage_state: bool = Fals
     """Build a device details card."""
     ident = device["id"]
     status = t(lang, "status_on" if device.get("enabled") else "status_off")
+    activity = t(lang, "activity_on" if device.get("active") else "activity_off")
+    handshake_at = device.get("latest_handshake_at")
+    handshake = t(lang, "never")
+    if handshake_at:
+        shown_at = format_dt(handshake_at)
+        age = handshake_age(handshake_at)
+        if shown_at != "—" and age != "—":
+            handshake = t(lang, "handshake_value", time=shown_at, age=age)
+    raw_owner = device.get("owner")
+    owner_line = t(lang, "owner_line", owner=escape(str(raw_owner), quote=False)) if raw_owner else ""
     text = t(
         lang,
         "device",
         name=escape(str(device.get("name", "")), quote=False),
-        owner=escape(str(device.get("owner", "")), quote=False),
+        owner_line=owner_line,
         status=status,
+        activity=activity,
         ip=escape(str(device.get("allowed_ip", "—")), quote=False),
-        created=escape(str(device.get("created_at", "—")), quote=False),
-        activity=handshake_age(device.get("latest_handshake_at")),
+        created=format_dt(device.get("created_at"), with_year=True),
+        handshake=handshake,
         rx=format_bytes(device.get("rx")),
         tx=format_bytes(device.get("tx")),
     )
@@ -208,7 +270,10 @@ def users_screen(lang: str, users: list[dict[str, Any]], flt: str, page: int) ->
     if pager:
         rows.append(pager)
     rows.append([_button(t(lang, "back"), "menu"), _button(t(lang, "close"), "close")])
-    return Screen(t(lang, "users_total", total=len(filtered)), rows)
+    text = t(lang, "users_title", filter=t(lang, flt), total=len(filtered), page=page + 1, pages=pages)
+    if not filtered:
+        text += "\n" + t(lang, "no_users_filter", filter=t(lang, flt))
+    return Screen(text, rows)
 
 
 def user_card(lang: str, user: dict[str, Any]) -> Screen:
@@ -222,9 +287,10 @@ def user_card(lang: str, user: dict[str, Any]) -> Screen:
     if len(f"udev:{name}".encode()) <= 64:
         toggle = _button(t(lang, "userena" if disabled else "userdis"), f"{'userena' if disabled else 'userdis'}:{name}")
         role = f"urole:{name}:user" if user.get("role") == "admin" else f"urole:{name}:admin"
+        role_label = t(lang, "demote" if user.get("role") == "admin" else "promote")
         rows.append([_button(t(lang, "user_devices"), f"udev:{name}")])
         rows.append([_button(t(lang, "user_limit"), f"ulimit:{name}"), toggle])
-        rows.append([_button(t(lang, "urole"), role), _button(t(lang, "udel"), f"udel:{name}")])
+        rows.append([_button(t(lang, "udel"), f"udel:{name}"), _button(role_label, role)])
     rows.append([_button(t(lang, "back"), "menu:users"), _button(t(lang, "close"), "close")])
     return Screen(text, rows)
 
@@ -239,14 +305,15 @@ def user_delete_confirm(lang: str, name: str) -> Screen:
 def request_admin_screen(lang: str, request: dict[str, Any]) -> Screen:
     """Build an administrator request message."""
     ident = request["id"]
+    user = escape(_request_identity(request), quote=False)
     if request.get("type") == "limit":
         text = t(
             lang,
             "limit_request_admin",
             id=ident,
-            username=escape(str(request.get("username", "")), quote=False),
-            current=request.get("previous_limit", "—"),
-            requested=request.get("requested_limit", "—"),
+            user=user,
+            current=_display_limit(request.get("previous_limit")),
+            requested=_display_limit(request.get("requested_limit")),
         )
     else:
         name = " ".join(
@@ -256,7 +323,7 @@ def request_admin_screen(lang: str, request: dict[str, Any]) -> Screen:
             lang,
             "access_request_admin",
             id=ident,
-            username=escape(str(request.get("username") or "—"), quote=False),
+            user=user,
             name=escape(str(name), quote=False),
         )
     buttons = [[_button(t(lang, "approve"), f"req:a:{ident}"), _button(t(lang, "decline_button"), f"req:d:{ident}")]]

@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from html import unescape
 from io import BytesIO
 from typing import Any
 
@@ -84,8 +85,8 @@ def _is_not_modified(exc: Exception) -> bool:
 def _rich_message(screen: Any) -> dict[str, Any]:
     headers, rows = screen.table
     title = re.sub(r"<[^>]+>", "", screen.text.split("\n", 1)[0])
-    cells = [[{"text": header, "is_header": True} for header in headers]]
-    cells += [[{"text": value} for value in row] for row in rows]
+    cells = [[{"text": unescape(str(header)), "is_header": True} for header in headers]]
+    cells += [[{"text": unescape(str(value))} for value in row] for row in rows]
     blocks: list[dict[str, Any]] = [
         {"type": "paragraph", "text": title},
         {"type": "table", "is_bordered": True, "is_striped": True, "cells": cells},
@@ -189,9 +190,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if actor and message and message.chat.type == "private":
         language = actor.lang
-        buttons = [KeyboardButton(t(language, "devices")), KeyboardButton(t(language, "add"))]
-        if actor.role == "admin": buttons.extend([KeyboardButton(t(language, "users")), KeyboardButton(t(language, "requests_menu", count=""))])
-        rows = [buttons] if actor.role == "admin" else [buttons, [KeyboardButton(t(language, "limit"))]]
+        if actor.role == "admin":
+            rows = [
+                [KeyboardButton(t(language, "requests_menu", count=""))],
+                [KeyboardButton(t(language, "devices")), KeyboardButton(t(language, "users"))],
+                [KeyboardButton(t(language, "add"))],
+            ]
+        else:
+            rows = [
+                [KeyboardButton(t(language, "devices")), KeyboardButton(t(language, "add"))],
+                [KeyboardButton(t(language, "limit"))],
+            ]
         keyboard = ReplyKeyboardMarkup(rows, resize_keyboard=True)
         await message.reply_text(t(language, "start"), reply_markup=keyboard)
 
@@ -273,6 +282,13 @@ async def text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     labels = {t(actor.lang, "devices"): "menu:devices", t(actor.lang, "add"): "create:self", t(actor.lang, "limit"): "reqlim"}
     labels.update({t(actor.lang, "requests_menu", count=""): "menu:requests", "Requests": "menu:requests", "Заявки": "menu:requests", t(actor.lang, "users"): "menu:users"})
+    # Keep old reply-keyboard labels working for users who have not run /start again.
+    labels.update({
+        "📱 Устройства": "menu:devices", "📱 Devices": "menu:devices",
+        "➕ Add device": "create:self",
+        "📈 Запросить лимит": "reqlim", "📈 Request limit": "reqlim",
+        "📨 Заявки": "menu:requests", "📨 Requests": "menu:requests",
+    })
     if message.text in labels:
         context.user_data.pop("input", None)
         await render(await handle_callback(labels[message.text], actor, api, config), update, context)
