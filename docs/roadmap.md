@@ -72,7 +72,7 @@ All stages are done and shipped in migrations 0016-0021:
 - [x] (b) Successful rollout (2026-12-10). Multiple image rollouts through ArgoCD; app `Synced/Healthy`, `kubectl rollout status` ok, pod runs the pinned digest (`e242711e…`), `/healthz` and `/readyz` return 200.
 - [x] (c) Images, host and hop provisioning (2026-12-10). All three nodes reconcile `IN_SYNC` with `applied_revision == desired_revision` (awg nodes 101/92, hop 12); agents report `agent_version=main` and image ids; the hop link (`instance 1` → hop → backend `148.135.184.223`) works and was exercised by the failover switch.
 - [x] (d) Failover verification (2026-12-10). Both modes verified on the live stand: `confirm` (the engine raised a `node_down` proposal and a web approval executed it) and `auto` (the proposal was created and executed automatically, `decided_by=auto`). The active-node-down path skipped the cooldown and picked the first healthy standby; the hop backend switched and the placement roles updated in both cases; state was restored afterwards (active node2, standby node1).
-- [ ] (e) Peer management via UI and bot.
+- [x] (e) Peer management via UI and bot (2026-12-10). UI end-to-end (13/13 checks): create → config download → detail + instance listing → disable (`enabled=False`) → enable → delete, with the node revisions advancing (node1 103→107, node2 94→98) and every node staying `IN_SYNC`. Bot: the live bot pod is polling Telegram and its `OrchApi` listed/created/patched/read-config/deleted a device against the real orchestrator (404 after delete); device/command handler tests pass (7).
 - [ ] (f) Bot notifications on problems and failover confirmation.
 - Backup/restore (P0 item 4) follows as the last item.
 
@@ -95,6 +95,7 @@ After the track:
 - Operational monitoring: alert rules and dashboard on top of the existing `/metrics`; ServiceMonitor if Prometheus Operator is used.
 - Rollout and upgrade runbook (done, [rollout-runbook.md](rollout-runbook.md)): image versions, migrations, agent update order, rollback.
 - Failover down-timers reset on orchestrator restart (documented in orchestrator-data-model.md); decide whether to persist them.
+- Under a rapid burst of four write requests one returned `500 database is locked` despite `busy_timeout=30000` and WAL (human-paced clicks succeed). Investigate SQLite lock-upgrade deadlocks (e.g. `BEGIN IMMEDIATE` or a bounded retry) under concurrent writes.
 
 ## Next tasks (priority order)
 
