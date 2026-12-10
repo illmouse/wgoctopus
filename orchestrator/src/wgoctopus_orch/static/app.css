@@ -105,3 +105,6 @@ main>.mb-3>.form-field:last-child,.card-body>.form-field:last-child{margin-botto
 .settings-bar[hidden]{display:none}
 .settings-bar-actions{display:flex;gap:.5rem;margin-left:auto}
 .settings-table tr.is-dirty>td:first-child{box-shadow:inset 3px 0 0 var(--tblr-primary)}
+
+/* form errors: JS writes textContent into .form-errors; show it as a clear error box only when filled */
+.form-errors:not(:empty){color:var(--tblr-danger,#d63939);background:var(--tblr-danger-lt,#fbe7e9);border:1px solid var(--tblr-danger,#d63939);border-radius:var(--tblr-border-radius,.375rem);padding:.5rem .75rem;margin-bottom:.75rem;font-weight:var(--tblr-font-weight-medium,500)}
