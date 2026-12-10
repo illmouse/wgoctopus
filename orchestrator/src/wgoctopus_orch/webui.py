@@ -1459,16 +1459,22 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             node_id = int(form.get("node_id", ""))
             role = str(form.get("role", "active"))
             weight = int(form.get("weight", "1"))
-            if role not in {"active", "standby"} or weight < 1:
-                raise ValueError
+            if role not in {"active", "standby"}:
+                raise ValueError("role must be active or standby")
+            if weight < 1:
+                raise ValueError("weight must be at least 1")
             with sessions.begin() as s:
                 placement = service.place(s, instance_id, node_id, role, weight, crypto)
                 target_ids = [placement.node_id]
                 if kick:
                     kick(target_ids)
             return Response(status_code=303, headers={**SECURITY_HEADERS, "Location": f"/ui/instances/{instance_id}"})
-        except (ValueError, TypeError):
-            return render("_error.html", request, info, text=t("py.invalid_placement_details"))
+        except IntegrityError:
+            return message(request, info, 409, t("py.placement_already_exists"))
+        except ValueError as exc:
+            return message(request, info, 422, str(exc) or t("py.invalid_placement_details"))
+        except TypeError:
+            return message(request, info, 422, t("py.invalid_placement_details"))
 
     @app.post("/ui/instances/{instance_id}/endpoint", include_in_schema=False)
     async def instance_endpoint(instance_id: int, request: Request):
@@ -1535,6 +1541,51 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         if not error:
             audit("web.switch", info, {"instance_id": instance_id, "to_node_id": node_id})
         return refreshed(request, info, error)
+
+    @app.post("/ui/instances/{instance_id}/placements/{node_id}/delete", include_in_schema=False)
+    def placement_delete(instance_id: int, node_id: int, request: Request):
+        info, denied = check(request, "admin", write=True, page=False)
+        if denied:
+            return denied
+        _, error = run(ops.remove_placement, instance_id, node_id)
+        if not error:
+            audit("web.placement_remove", info, {"instance_id": instance_id, "node_id": node_id})
+        return refreshed(request, info, error)
+
+    @app.post("/ui/instances/{instance_id}/network", include_in_schema=False)
+    async def instance_network(instance_id: int, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = {key: values[0] for key, values in parse_qs((await request.body()).decode("utf-8", "replace")).items()}
+        if not webauth.check_csrf(info, request.headers.get("x-csrf-token") or form.get("_csrf")):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            egress = str(form.get("egress_interface", "")).strip() or None
+            snat = str(form.get("snat_ip", "")).strip() or None
+            dns = service.validate_client_dns(str(form.get("client_dns", "")).strip()) if str(form.get("client_dns", "")).strip() else None
+            if egress and len(egress) > 15:
+                raise ValueError("egress_interface must be at most 15 characters")
+            with sessions.begin() as s:
+                instance = s.get(Instance, instance_id)
+                if instance is None:
+                    raise ValueError("unknown instance")
+                if snat:
+                    service.check_instance_snat(s, instance_id, snat)
+                old_egress, old_snat = instance.egress_interface, instance.snat_ip
+                instance.egress_interface = egress
+                instance.snat_ip = snat
+                instance.client_dns = dns
+                node_ids = s.scalars(select(Placement.node_id).where(Placement.instance_id == instance_id)).all()
+                if (old_egress, old_snat) != (egress, snat):
+                    for node_id in node_ids:
+                        service.bump_revision(s, node_id, crypto)
+                service._event(s, "instance.network.updated", str(instance_id), {"egress_interface": egress, "snat_ip": snat, "client_dns": dns})
+            if kick and node_ids:
+                kick(node_ids)
+            return Response(status_code=303, headers={**SECURITY_HEADERS, "Location": f"/ui/instances/{instance_id}"})
+        except ValueError as exc:
+            return message(request, info, 422, str(exc))
 
     @app.post("/ui/instances/{instance_id}/delete", include_in_schema=False)
     async def instance_delete(instance_id: int, request: Request):

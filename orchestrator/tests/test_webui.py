@@ -31,6 +31,7 @@ from wgoctopus_orch.models import (
     NodeObserved,
     Peer,
     PeerStats,
+    Placement,
     Probe,
     Setting,
     UserRequest,
@@ -659,6 +660,64 @@ def test_admin_can_create_instance_node_and_placement(ui):
     assert client.post("/ui/nodes/create", data={"name": "blocked", **csrf_of(client)}).status_code == 403
     login(client, "admin")
     assert client.post("/ui/nodes/create", data={"name": "blocked"}).status_code == 403
+
+
+def test_duplicate_placement_returns_conflict_message(ui):
+    client, sessions = ui
+    login(client)
+    token = {"_csrf": client.get("/auth/me").json()["csrf_token"]}
+    assert client.post("/ui/nodes/create", data={"name": "dup-node", "ssh_user": "root", **token}).status_code == 303
+    assert client.post("/ui/instances/create", data={
+        "name": "dupinst", "address": "10.9.1.1/24", "listen_port": "51821", **token,
+    }).status_code == 303
+    with sessions() as s:
+        iid = s.scalar(select(Instance.id).where(Instance.name == "dupinst"))
+        nid = s.scalar(select(Node.id).where(Node.name == "dup-node"))
+    form = {"node_id": str(nid), "role": "active", "weight": "1", **token}
+    assert client.post(f"/ui/instances/{iid}/placements", data=form).status_code == 303
+    duplicate = client.post(f"/ui/instances/{iid}/placements", data=form)
+    assert duplicate.status_code == 409
+    assert "already placed" in duplicate.text
+
+
+def test_admin_can_remove_placement(ui):
+    client, sessions = ui
+    login(client)
+    token = {"_csrf": client.get("/auth/me").json()["csrf_token"]}
+    assert client.post("/ui/nodes/create", data={"name": "rm-node", "ssh_user": "root", **token}).status_code == 303
+    assert client.post("/ui/instances/create", data={
+        "name": "rminst", "address": "10.9.2.1/24", "listen_port": "51822", **token,
+    }).status_code == 303
+    with sessions() as s:
+        iid = s.scalar(select(Instance.id).where(Instance.name == "rminst"))
+        nid = s.scalar(select(Node.id).where(Node.name == "rm-node"))
+    form = {"node_id": str(nid), "role": "active", "weight": "1", **token}
+    assert client.post(f"/ui/instances/{iid}/placements", data=form).status_code == 303
+    removed = client.post(f"/ui/instances/{iid}/placements/{nid}/delete", headers=csrf_of(client))
+    assert removed.status_code == 204 and removed.headers["hx-refresh"] == "true"
+    with sessions() as s:
+        assert s.scalar(select(Placement.id).where(Placement.instance_id == iid, Placement.node_id == nid)) is None
+    assert client.post(f"/ui/instances/{iid}/placements", data=form).status_code == 303
+
+
+def test_instance_network_form_persists_settings(ui):
+    client, sessions = ui
+    login(client)
+    instance, _, _ = make_instance(client)
+    iid = instance["id"]
+    token = {"_csrf": csrf_of(client)["X-CSRF-Token"]}
+    updated = client.post(f"/ui/instances/{iid}/network", data={
+        "egress_interface": "eth1", "snat_ip": "192.0.2.10", "client_dns": "1.1.1.1, 9.9.9.9", **token,
+    })
+    assert updated.status_code == 303
+    with sessions() as s:
+        stored = s.get(Instance, iid)
+        assert stored.egress_interface == "eth1" and stored.snat_ip == "192.0.2.10"
+        assert stored.client_dns == "1.1.1.1, 9.9.9.9"
+    invalid = client.post(f"/ui/instances/{iid}/network", data={
+        "egress_interface": "eth1", "snat_ip": "192.0.2.10", "client_dns": "not-an-ip", **token,
+    })
+    assert invalid.status_code == 422 and "invalid client_dns" in invalid.text
 
 
 def test_node_and_instance_delete_require_admin_csrf_and_confirmation(ui):

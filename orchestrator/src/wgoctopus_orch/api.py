@@ -1800,6 +1800,17 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         kick(s,[p.node_id for p in placements]+hops)
         return dict(instance_id=ident,from_node_id=old_id,to_node_id=node_id,changed=old_id!=node_id)
 
+    def remove_placement_op(s,ident,node_id):
+        if not s.get(Instance,ident): raise HTTPException(404,"unknown instance")
+        p=s.scalar(select(Placement).where(Placement.instance_id==ident,Placement.node_id==node_id))
+        if not p: raise HTTPException(404,"unknown placement")
+        s.delete(p); s.flush()
+        service.bump_revision(s,node_id,cipher)
+        service._bump_hops(s,ident,cipher)
+        hops=s.scalars(select(HopLink.hop_id).where(HopLink.instance_id==ident)).all()
+        kick(s,[node_id,*hops])
+        return dict(instance_id=ident,node_id=node_id)
+
     @app.post("/v1/instances/{ident}/switch",dependencies=[Depends(auth)])
     def switch_instance(ident:int,body:SwitchIn,s:Session=Depends(db)):
         return switch_op(s,ident,body.node_id)
@@ -2123,7 +2134,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 ops=SimpleNamespace(add_peer=add_peer_op, set_enabled=peer_enabled_op, remove_peer=peer_remove_op,
                                     config=peer_config_op, switch=switch_op, failover=failover_op, approve=approve_op,
                                      decline=decline_op, bootstrap=bootstrap_file_op, reissue=peer_reissue_op,
-                                     delete_instance=ui_delete_instance, delete_node=ui_delete_node),
+                                     delete_instance=ui_delete_instance, delete_node=ui_delete_node, remove_placement=remove_placement_op),
                 failovers=failovers_page, failover_info=failover_info, requests=requests_page,
                 bootstrap_info=lambda: dict(bootstrap_status(), configured_apply=alert_settings.bootstrap_apply),
                 save_failover_settings=save_failover_settings, password_locked=admin_password_locked,
