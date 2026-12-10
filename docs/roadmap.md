@@ -71,7 +71,7 @@ All stages are done and shipped in migrations 0016-0021:
 - [ ] (a) First-run setup.
 - [ ] (b) Successful rollout.
 - [ ] (c) Images, host and hop provisioning.
-- [ ] (d) Failover verification.
+- [x] (d) Failover verification (2026-12-10). Both modes verified on the live stand: `confirm` (the engine raised a `node_down` proposal and a web approval executed it) and `auto` (the proposal was created and executed automatically, `decided_by=auto`). The active-node-down path skipped the cooldown and picked the first healthy standby; the hop backend switched and the placement roles updated in both cases; state was restored afterwards (active node2, standby node1).
 - [ ] (e) Peer management via UI and bot.
 - [ ] (f) Bot notifications on problems and failover confirmation.
 - Backup/restore (P0 item 4) follows as the last item.
