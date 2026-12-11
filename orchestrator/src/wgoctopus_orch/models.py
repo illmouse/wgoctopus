@@ -212,16 +212,30 @@ class NodeObserved(Base):
     last_error: Mapped[str | None] = mapped_column(Text)
     state: Mapped[str | None] = mapped_column(String)
     state_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_connectivity_event: Mapped[str | None] = mapped_column(String)
     raw: Mapped[dict | None] = mapped_column(JSON)
 
 
 class Event(Base):
     __tablename__ = "events"
-    id: Mapped[int] = mapped_column(primary_key=True)
+    __table_args__ = (
+        Index("ix_events_ts_id", "ts", "id"),
+        {"sqlite_autoincrement": True},
+    )
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
     kind: Mapped[str] = mapped_column(String, nullable=False)
     subject: Mapped[str] = mapped_column(String, nullable=False)
     data: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+
+
+class EventSummary(Base):
+    """Totals folded from pruned events so counters stay monotonic."""
+
+    __tablename__ = "event_summary"
+    kind: Mapped[str] = mapped_column(String, primary_key=True)
+    pruned_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_ts: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class AlertState(Base):
@@ -363,6 +377,29 @@ class UserRequest(Base):
     requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     notification_refs: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+
+
+class TelegramNotification(Base):
+    __tablename__ = "telegram_notifications"
+    __table_args__ = (
+        UniqueConstraint("request_id", name="uq_telegram_notifications_request"),
+        CheckConstraint("status IN ('pending','sending','sent','failed')"),
+        CheckConstraint("attempts >= 0"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    request_id: Mapped[int] = mapped_column(ForeignKey("user_requests.id", ondelete="CASCADE"), nullable=False)
+    tg_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    username: Mapped[str | None] = mapped_column(String(64))
+    language: Mapped[str | None] = mapped_column(String(8))
+    kind: Mapped[str] = mapped_column(String, default="access_approved", nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String, default="pending", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class AdminUsernameHistory(Base):

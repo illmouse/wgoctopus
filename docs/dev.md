@@ -30,6 +30,13 @@ make bot-lint
 
 The component suites are smoke-only on purpose: they cover normal paths and the checks themselves finish in seconds once dependencies are installed, not exhaustive unit/integration coverage. Prometheus rule and dashboard checks are outside component CI; see [`../examples/monitoring/README.md`](../examples/monitoring/README.md) for the manual `promtool`/JSON checks.
 
+## Web UI changes
+
+Read and follow [ux-ui-guidelines.md](ux-ui-guidelines.md) before changing
+templates, `static/app.css`, or `static/app.js`. Every UI change must pass its
+test checklist at 320/768/1280 px and with a keyboard. Keep the server-rendered
+Jinja2 + HTMX setup: do not add a Node build chain, a CDN, or inline script/style.
+
 ## Local orchestrator stand
 
 Run `make orch-dev` (Python 3.12+; Docker is the fallback). It creates `orchestrator/.venv`, uses the SQLite database `orchestrator/.dev/dev.db`, applies migrations, seeds dev data, and starts Uvicorn with auto-reload on `http://127.0.0.1:8080`. To reset data, stop the server and delete `orchestrator/.dev/dev.db`.

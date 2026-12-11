@@ -115,6 +115,20 @@ def _positive_int(env_name):
     return parse
 
 
+EVENTS_RETENTION_MAX_DAYS = 36500
+
+
+def _events_retention_days(env_name):
+    positive = _positive_int(env_name)
+
+    def parse(raw):
+        value = positive(raw)
+        if value > EVENTS_RETENTION_MAX_DAYS:
+            raise ValueError(f"{env_name} must be at most {EVENTS_RETENTION_MAX_DAYS} days")
+        return value
+    return parse
+
+
 def _ssh_numeric(kind):
     def parse(raw):
         try:
@@ -199,6 +213,7 @@ RANGES = {
     "failover_proposal_ttl_seconds": (1, 604800),
     "failover_cooldown_seconds": (0, 86400),
     "failover_eval_interval": (1, 3600),
+    "events_retention_days": (1, EVENTS_RETENTION_MAX_DAYS),
 }
 
 SPECS: tuple[Spec, ...] = (
@@ -282,6 +297,9 @@ SPECS: tuple[Spec, ...] = (
     _s("oidc_role_map", "str", "", parse=_role_map, group="oidc", restart_required=True),
     _s("stats_retention_days", "int", 30, parse=_positive_int("WGOCTOPUS_STATS_RETENTION_DAYS"), cls="B", group="retention"),
     _s("revision_history_keep", "int", 50, parse=_positive_int("WGOCTOPUS_REVISION_HISTORY_KEEP"), cls="B", group="retention"),
+    _s("events_retention_days", "int", 7, parse=_events_retention_days("WGOCTOPUS_EVENTS_RETENTION_DAYS"),
+       cls="B", group="retention",
+       description="Days to keep audit events before background pruning; metrics keep historical totals."),
     _s("ssh_keepalive_interval", "float", 15, parse=_ssh_numeric(float), group="ssh", restart_required=True),
     _s("ssh_keepalive_count", "int", 2, parse=_ssh_numeric(int), group="ssh", restart_required=True),
     _s("ssh_watchdog_interval", "float", 30, parse=_ssh_numeric(float), group="ssh", restart_required=True),

@@ -26,7 +26,7 @@ Decision (zero-env start): the set that cannot live in the database is only what
 ### B. Live (easy: read through an accessor)
 
 - Reconcile and health: `RECONCILE_INTERVAL`, `RECONCILE_CONCURRENCY`, `RECONCILE_MAX_BACKOFF`, `RECONCILE_BLOCKED_RECHECK`, `RECONCILE_NODE_TIMEOUT`, `HEALTH_INTERVAL`, `HEALTH_FAIL_THRESHOLD`, `AGENT_REQUEST_TIMEOUT`.
-- Scrape, probe, retention: `SCRAPE_ENABLED`, `SCRAPE_TIMEOUT`, `STATS_RETENTION_DAYS`, `REVISION_HISTORY_KEEP`, `PROBE_STALE_SECONDS`, `PROBE_GRACE_SECONDS` (the status tracker reads them on every evaluation), `METRICS_PUBLIC`.
+- Scrape, probe, retention: `SCRAPE_ENABLED`, `SCRAPE_TIMEOUT`, `STATS_RETENTION_DAYS`, `REVISION_HISTORY_KEEP`, `EVENTS_RETENTION_DAYS`, `PROBE_STALE_SECONDS`, `PROBE_GRACE_SECONDS` (the status tracker reads them on every evaluation), `METRICS_PUBLIC`.
 - SSH: `SSH_CONNECT_TIMEOUT`, `SSH_TOFU`, `SSH_KNOWN_HOSTS`, `TRANSPORT`.
 - Agent delivery: `AGENT_IMAGE`, `AGENT_DELIVERY_MODE`.
 - Provisioning: `FAIL2BAN_IGNOREIP` (comma- or whitespace-separated IPs/CIDRs, IPv4/IPv6, default empty; validated at load). Written to the node's fail2ban `sshd` jail as `ignoreip = 127.0.0.1/8 ::1 <extras>` on every provisioning run, followed by a fail2ban reload. The orchestrator's own egress address is not known to the app (in k3s it is the cluster egress/NAT address), so the operator must set it.
@@ -66,7 +66,7 @@ The bot (`BOT_TOKEN`, `ORCH_URL`, `ORCH_TOKEN`, `BOT_INSTANCE`, `ADMIN_USERNAMES
    - `set_value` / `delete_value` validate through the spec, reject env-locked keys (`Locked`) and class A keys (`NotEditable`), and write the row, the history row and one `settings.changed` event in the caller's transaction. The event data is `{key, actor}` only (plus `changed: true` for secrets); values are never in events. Non-secret old/new values live only in `settings_history`.
 3. **Resolution.** `get(key)` returns value and source (`env`, `db`, `bootstrap`, `default`). A `*_FILE` variable counts as `env`. Bootstrap `settings:` values are seeded once (insert if absent), tagged `bootstrap` until edited. Resolution exists (`resolve`). **Bootstrap seeding implemented** (8a.2 step 4): `settings.values` maps registry keys to values; unknown keys, class A keys, invalid types/ranges and literal secrets are rejected when the file is validated (errors name the key). Secret keys accept only `{env: NAME}` or `{file: PATH}`; a missing variable or file fails the apply like any other bootstrap secret reference. Each key is inserted only if no row exists (`source='bootstrap'`, actor `bootstrap`, through `set_value`, so history and the value-free `settings.changed` event are written); existing rows (including UI/API edits, `source='db'`) are never overwritten, so a repeated apply is a no-op. Keys locked by the environment are skipped with a warning, secrets are skipped with a warning when no crypto is available, and a dry run writes nothing. After a real apply the live holder is reloaded once. Both the startup apply and the `bootstrap` CLI use this path (the CLI always has a crypto and prints warnings to stderr).
 4. **Live access. Implemented** (`settings_live.py`, 8a.2 step 3). `LiveSettings` replaces the frozen `Settings` in `create_app` (`app.state.settings`). Any field reads as an attribute (`settings.reconcile_interval`), so consumers that read at use time see database changes without a restart. It also offers `get(key) -> Resolved(value, source, locked)`, `snapshot()`, `view()`/`describe()` (secrets only set/not set), `write()`/`delete()` (store call, validation of the whole rebuilt snapshot, then atomic swap; a combination that does not validate rolls the write back) and `reload()`. State is an immutable snapshot swapped by reference (lock-free reads; rebuilds and writes under one lock); `*_FILE` files are re-read on every rebuild. Before `attach_db` (called in lifespan right after the crypto is bound) it serves env plus defaults, exactly like the former `Settings.from_env()`. **Single-worker assumption:** the app runs `workers=1`; a change made by another process is not seen until the next reload.
-   - Applies live: failover keys (loop reads the holder every tick), `metrics_public` (checked per request), `reconcile_*`, `health_*`, `scrape_*`, `stats_retention_days`, `revision_history_keep`, `fail2ban_ignoreip`, and `key_rotation_interval` (the per-node SSH key rotation loop re-reads it every tick; 0 disables the loop). Keys that are read at use time but still flagged `restart_required` in the registry (`web_cookie_secure`, `agent_*`) are conservatively kept as restart until step 5 reviews them. `ssh_*` values are read when a connection is opened; a changed `ssh_key_file`, `ssh_key_passphrase_file`, `ssh_known_hosts` or `ssh_tofu` changes the pool fingerprint and reconnects on next use, while `ssh_connect_timeout` and keepalive values only affect new connections.
+   - Applies live: failover keys (loop reads the holder every tick), `metrics_public` (checked per request), `reconcile_*`, `health_*`, `scrape_*`, `stats_retention_days`, `revision_history_keep`, `events_retention_days`, `fail2ban_ignoreip`, and `key_rotation_interval` (the per-node SSH key rotation loop re-reads it every tick; 0 disables the loop). Keys that are read at use time but still flagged `restart_required` in the registry (`web_cookie_secure`, `agent_*`) are conservatively kept as restart until step 5 reviews them. `ssh_*` values are read when a connection is opened; a changed `ssh_key_file`, `ssh_key_passphrase_file`, `ssh_known_hosts` or `ssh_tofu` changes the pool fingerprint and reconnects on next use, while `ssh_connect_timeout` and keepalive values only affect new connections.
    - Also live (8a.2 follow-up): `web_enabled`, `web_session_ttl`, `web_session_idle`, `web_cookie_secure`, `oidc_*`, `probe_stale_seconds`, `probe_grace_seconds`. `LiveSettings.on_change(callback)` calls `callback(changed_keys)` after a snapshot swap that changed values (outside the lock; exceptions are logged and swallowed; not called for locked or no-op writes). The web routes, the web admin routes and the UI mount are always registered and gated per request: while `web_enabled` is false they return 404. When it flips from true to false, an `on_change` hook deletes every row of `web_sessions`; re-enabling does not resurrect them. The session TTL is stored in each session at creation, so a changed `web_session_ttl` affects new sessions only; the idle limit is checked per lookup. `app.state.oidc_get()` returns a provider cached by the tuple of `oidc_*` values, rebuilt on change (pending logins are lost) and `None` when OIDC is not fully configured.
    - `restart_required` (built once at startup from the values visible at that time): the alert and Telegram keys (dispatcher, notifier, bot), `pull_*`, `web_admin_username`/`web_admin_password`, `ssh_key_*`, `ssh_watchdog_interval` (the task is only started when it is positive at startup) and `agent_*`. Most of these components are built in the lifespan after `attach_db`, so a database value is applied at the next start. Live rebuild of alerts, Telegram and the pull server is deferred (roadmap P3). Env-only: `API_DOCS`, `API_ALLOW_NO_AUTH`, `RECONCILER_ENABLED`, `AUTO_MIGRATE`, `API_HOST`, `API_PORT`, which are never read from the database.
    - The remaining direct `os.getenv("WGOCTOPUS_...")` readers are class A or the route-time flags above (`DATABASE_URL`, `DATA_DIR`, `MASTER_KEY*`, `API_TOKEN*`, `SCHEMA_PATH`, `AUTO_MIGRATE`, `API_HOST`, `API_PORT`). `Settings.from_env()` remains as the fallback for components constructed without settings (tests).
@@ -125,6 +125,41 @@ Management: admin UI page `/ui/api-tokens`, REST `GET/POST /v1/api-tokens` and `
 Admin only (any API token, or an admin web session with CSRF). `GET /v1/settings` lists every registry key: `key`, `group`, `type`, `value`, `source` (`env` | `file-env` | `db` | `bootstrap` | `default`), `locked`, `editable`, `restart_required`, `secret`, `description`, `db_value_shadowed`. Secret keys (and `database_url`, which may embed a password) never return a value, only `set: true|false`. `GET /v1/settings/{key}` returns one item (404 for an unknown key). `PUT /v1/settings/{key}` `{value}` validates like the registry parser, stores the value (history and a value-free `settings.changed` event) and applies it live through `LiveSettings`; keys marked `restart_required` apply after a restart. `DELETE /v1/settings/{key}` removes the stored value (back to the default). Errors: 409 `locked_by_env` (set by env or a `*_FILE` variable), 409 `would_lock_out`, 422 `invalid` (with `message`), 422 `unknown_key`, 422 `not_editable` (class A, env-only keys are listed read-only). `db_value_shadowed: true` marks an env-locked key that still has a database row (the value is not shown for secrets); it becomes effective again when the environment variable is removed.
 
 Self-lockout protection: `web_enabled=false` is refused (409 `would_lock_out`) when no API token (env or database) and no `API_ALLOW_NO_AUTH` exists, because nothing would be left to sign in with. Re-enabling and reverting to the default are always allowed. Other keys cannot remove all access: the web login stays on while `web_enabled` is true (cookie, session and OIDC settings do not affect the API or the recovery CLI), and `wgoctopus-orch reset-admin`/`reset-token` work regardless. UI: [web-ui.md](web-ui.md#settings). Bootstrap `settings.values` seed-once (above) is the file counterpart; its example is in [web-ui.md](web-ui.md#bootstrap-yaml).
+
+## Event retention (implemented)
+
+`events_retention_days` (class B, live, group `retention`, default `7`, env
+`WGOCTOPUS_EVENTS_RETENTION_DAYS`) is a positive integer capped at 36500 days.
+The settings API, UI, and environment parser reject values outside that
+range. The pruner also caps stale stored values before building a `timedelta`.
+Admins change it under **Settings → retention**; it is read at
+the start of every cleanup run, so no restart is needed.
+
+A background task starts with the application and runs independently of the
+reconciler. It prunes immediately at startup and then hourly. Each run deletes
+expired events in bounded batches (500 rows) with one transaction per batch,
+so a large backlog does not hold a long write lock. The task uses
+`asyncio.to_thread`, wakes on the shutdown event, and is awaited in the
+lifespan teardown.
+Set the retention before starting an upgraded deployment if it needs to keep more than seven days of existing history.
+
+Pruning never exposes event payloads. Per-kind pruned counts and the maximum
+pruned timestamp are folded into `event_summary` in the same transaction as the
+delete. `wgoctopus_events_total` is therefore the live count plus the folded
+count (monotonic across pruning), and
+`wgoctopus_failover_last_event_timestamp_seconds` retains the latest failover
+outcome timestamp. Metrics read live rows and the summary in one `UNION ALL`
+statement, so a concurrent batch cannot make a counter move backwards.
+
+Migration `0030_events_retention` rebuilds the SQLite `events` table with
+`AUTOINCREMENT` and an index on `(ts, id)`. Its sequence floor is the larger of
+the largest old event id and `alert_state.last_event_id`, even when the table
+is empty; the alert cursor therefore cannot skip a new event when SQLite would
+otherwise reuse the maximum ROWID. The same migration adds
+`node_observed.last_connectivity_event` and backfills it from the newest
+`node.unreachable`/`node.recovered` event, so connectivity deduplication keeps
+working after history is pruned; the value is keyed to the observed row and is
+deleted with its node, which protects against node id reuse.
 
 ## SSH keys in the database (8a.4 part 2, implemented)
 

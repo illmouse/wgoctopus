@@ -37,7 +37,7 @@ An orchestrator for fleets of AmneziaWG (AWG 3.1) nodes and UDP hop forwarders. 
 
 ## Development
 
-Requirements: Make, Python 3, and optionally `jsonschema` for schema validation. See [docs/dev.md](docs/dev.md).
+Requirements: Make, Python 3, and optionally `jsonschema` for schema validation. See [docs/dev.md](docs/dev.md). All web UI changes must follow [docs/ux-ui-guidelines.md](docs/ux-ui-guidelines.md).
 
 ```sh
 make help

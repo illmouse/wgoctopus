@@ -1,3 +1,4 @@
+{% from "_components.html" import modal, form_field %}
 <!doctype html>
 <html lang="en" data-bs-theme="light">
 <head>
@@ -33,7 +34,9 @@
         </nav>
         <div class="mt-auto pt-3">
           <div class="text-secondary small px-2">{{ info.username }} · {{ info.role }}</div>
+          <div class="text-secondary small px-2 mt-1">{{ t("prefs.time_zone") }}: <span data-timezone-label>UTC</span></div>
           <div class="d-flex flex-column gap-2 p-2">
+            <button class="btn btn-outline-light" type="button" data-open-dialog="display-settings" aria-label="{{ t('prefs.open_aria') }}">{{ t("prefs.open") }}</button>
             <button class="btn btn-outline-light" type="button" data-theme-toggle aria-label="{{ t('common.theme_aria') }}">{{ t("common.theme") }}</button>
             <button class="btn btn-ghost-light" type="button" data-logout>{{ t("base.logout") }}</button>
           </div>
@@ -57,6 +60,18 @@
 {% else %}
 </div>
 {% endif %}
+{% call modal("display-settings", t("prefs.title")) %}
+<p class="text-secondary" id="timezone-description">{{ t("prefs.description") }}</p>
+{% call form_field(t("prefs.time_zone"), "timezone-select") %}
+<select class="form-select" id="timezone-select" data-timezone-select data-browser-label="{{ t('prefs.browser_default') }}" data-timezone-changed="{{ t('prefs.changed', zone='__ZONE__') }}" aria-describedby="timezone-description">
+  <option value="browser">{{ t("prefs.browser_default") }}</option>
+</select>
+{% endcall %}
+<p class="text-secondary small mb-0">{{ t("prefs.current") }}: <span data-timezone-label>UTC</span></p>
+<p class="text-secondary small mb-0" data-timezone-status aria-live="polite"></p>
+<noscript><p class="text-secondary small mb-0">{{ t("prefs.noscript") }}</p></noscript>
+<div class="dialog-actions"><button type="button" class="btn" data-close-dialog>{{ t("common.close") }}</button></div>
+{% endcall %}
 <dialog id="confirm-dialog" class="app-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-question">
   <div class="dialog-header"><h3 class="modal-title" id="confirm-title">{{ t("base.confirm_title") }}</h3><button type="button" class="btn-close" data-close-dialog aria-label="{{ t('common.close') }}"></button></div>
   <div class="dialog-body">

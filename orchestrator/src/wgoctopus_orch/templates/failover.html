@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, card, data_table, form_field, form_actions, modal, empty_state, badge %}
+{% from "_components.html" import page_header, card, data_table, form_field, form_actions, modal, empty_state, badge, disclosure, timestamp %}
 {% block title %}Failover - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(t("failover.failover"), t("failover.policy_proposals_routing_links_and_probe_health")) %}
@@ -8,12 +8,17 @@
   {% if can_operate %}<button type="button" class="btn btn-primary" data-open-dialog="manual-failover">{{ t("failover.switch_instance") }}</button>{% endif %}
   {% if can_admin %}<button type="button" class="btn" data-open-dialog="add-hop-link">{{ t("failover.add_hop_link") }}</button><button type="button" class="btn" data-open-dialog="add-probe">{{ t("failover.add_probe") }}</button>{% endif %}
 {% endcall %}
-<details class="card" style="padding:1rem;margin-bottom:1rem"><summary><strong>{{ t("failover.howto_title") }}</strong></summary>
-  <p>{{ t("failover.howto_1") }}</p>
-  <p>{{ t("failover.howto_2") }}</p>
-  <p>{{ t("failover.howto_3") }}</p>
-  <p>{{ t("failover.howto_4") }}</p>
-</details>
+<svg class="icon-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="icon-route" viewBox="0 0 24 24"><circle cx="4" cy="6" r="2"></circle><circle cx="20" cy="18" r="2"></circle><path d="M6 6h3a4 4 0 0 1 4 4v4a4 4 0 0 0 4 4h1"></path></symbol>
+</svg>
+{% call disclosure(t("failover.howto_title"), t("failover.howto_subtitle"), "icon-route") %}
+<ol class="disclosure-steps">
+  <li><span class="step-number" aria-hidden="true">1</span><div><h3>{{ t("failover.howto_step1") }}</h3><p>{{ t("failover.howto_1") }}</p></div></li>
+  <li><span class="step-number" aria-hidden="true">2</span><div><h3>{{ t("failover.howto_step2") }}</h3><p>{{ t("failover.howto_2") }}</p></div></li>
+  <li><span class="step-number" aria-hidden="true">3</span><div><h3>{{ t("failover.howto_step3") }}</h3><p>{{ t("failover.howto_3") }}</p></div></li>
+  <li><span class="step-number" aria-hidden="true">4</span><div><h3>{{ t("failover.howto_step4") }}</h3><p>{{ t("failover.howto_4") }}</p></div></li>
+</ol>
+{% endcall %}
 {% call card(t("failover.failover_settings")) %}
   <div class="datagrid">
     <div class="datagrid-item"><div class="datagrid-title">{{ t("failover.mode") }}</div><div class="datagrid-content">{{ badge(settings.mode, 'muted' if settings.mode == 'off' else 'ok') }}{% if not settings.active %} {{ t("failover.evaluator_not_running") }}{% endif %}</div></div>
@@ -70,7 +75,7 @@
 </form>{% endcall %}
 {% endif %}
 {% call card("Hop links") %}
-{% call data_table([t("failover.hop"), t("failover.instance")] + ([t("failover.action")] if can_admin else [])) %}
+{% call data_table([t("failover.hop"), t("failover.instance")] + ([t("failover.action")] if can_admin else []), label=t("failover.hop_links")) %}
 {% for link in links %}<tr><td data-label="{{ t("failover.hop") }}">{{ link.hop }}</td><td data-label="{{ t("failover.instance") }}">{{ link.instance }}</td>{% if can_admin %}<td data-label="{{ t("failover.action") }}">
   <form method="post" action="/ui/failover/links/{{ link.hop_id }}/{{ link.instance_id }}/delete" data-confirm-form="Remove this hop link?" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="Hop link removed">
     <div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="confirm" value="yes">{% call form_actions() %}<button type="submit" class="btn btn-outline-danger btn-sm">{{ t("common.delete") }}</button>{% endcall %}
@@ -91,7 +96,7 @@
 </form>{% endcall %}
 {% endif %}
 {% call card(t("failover.probes")) %}
-{% call data_table(["#", t("failover.hop"), t("failover.instance"), t("failover.runner"), t("failover.status")] + ([t("failover.action")] if can_admin else [])) %}
+{% call data_table(["#", t("failover.hop"), t("failover.instance"), t("failover.runner"), t("failover.status")] + ([t("failover.action")] if can_admin else []), label=t("failover.probes")) %}
 {% for probe in probes %}<tr><td data-label="#">{{ probe.id }}</td><td data-label="{{ t("failover.hop") }}">{{ probe.hop }}</td><td data-label="{{ t("failover.instance") }}">{{ probe.instance }}</td><td data-label="{{ t("failover.runner") }}">{{ probe.runner }}</td><td data-label="{{ t("failover.status") }}">{{ probe.status }}</td>{% if can_admin %}<td data-label="{{ t("failover.action") }}">
   <form method="post" action="/ui/failover/probes/{{ probe.id }}/delete" data-confirm-form="{{ t("failover.delete_this_probe") }}" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("failover.probe_deleted") }}">
     <div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="confirm" value="yes">{% call form_actions() %}<button type="submit" class="btn btn-outline-danger btn-sm">{{ t("common.delete") }}</button>{% endcall %}
@@ -107,12 +112,12 @@
   {% for st in states %}<a class="btn{% if st == state %} btn-primary{% endif %}" href="/ui/failover?state={{ st }}">{{ st }}</a>{% endfor %}
 </div>
 <div id="history-rows">
-{% call data_table(["#", t("failover.instance"), t("failover.from_to"), t("failover.state"), t("failover.created"), t("failover.decided"), t("failover.by"), t("failover.error")]) %}
+{% call data_table(["#", t("failover.instance"), t("failover.from_to"), t("failover.state"), t("failover.created"), t("failover.decided"), t("failover.by"), t("failover.error")], label=t("failover.history_title", n=total)) %}
   {% for p in history %}
   <tr>
     <td data-label="#">{{ p.id }}</td><td data-label="{{ t("failover.instance") }}">{{ p.instance }}</td><td data-label="{{ t("failover.from_to") }}">{{ p.from_node }} &rarr; {{ p.to_node }}</td>
     <td data-label="{{ t("failover.state") }}">{{ badge(p.state, 'warn' if p.state == 'pending' else state_class.get(p.state, 'bad')) }}</td>
-    <td data-label="{{ t("failover.created") }}">{{ p.created_at|ts }}</td><td data-label="{{ t("failover.decided") }}">{{ p.decided_at|ts }}</td><td data-label="{{ t("failover.by") }}">{{ p.decided_by or "-" }}</td><td data-label="{{ t("failover.error") }}">{{ p.error or "" }}</td>
+    <td data-label="{{ t("failover.created") }}">{{ timestamp(p.created_at) }}</td><td data-label="{{ t("failover.decided") }}">{{ timestamp(p.decided_at) }}</td><td data-label="{{ t("failover.by") }}">{{ p.decided_by or "-" }}</td><td data-label="{{ t("failover.error") }}">{{ p.error or "" }}</td>
   </tr>
   {% else %}<tr><td data-label="#" colspan="8">{{ empty_state(t("failover.no_proposals")) }}<p>{{ t("failover.failover_proposals_will_appear_here") }}</p></td></tr>{% endfor %}
 {% endcall %}

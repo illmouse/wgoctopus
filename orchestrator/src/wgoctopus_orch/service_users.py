@@ -3,7 +3,7 @@ import secrets
 
 from sqlalchemy import func, select, update
 
-from . import service
+from . import bot_notifications, service
 from .models import (
     AdminUsernameHistory,
     BotUser,
@@ -353,7 +353,8 @@ def _request_username(row):
     return f"user{row.tg_id}"
 
 
-def _decide(session, id, status, admin_tg_id, admin_username, default_limit=3, instance_ids=None):
+def _decide(session, id, status, admin_tg_id, admin_username, default_limit=3, instance_ids=None,
+            notify_telegram=True):
     if default_limit < -1:
         raise UserError("invalid", "invalid default limit")
     with service._transaction(session):
@@ -388,6 +389,10 @@ def _decide(session, id, status, admin_tg_id, admin_username, default_limit=3, i
                 for instance_id in selected:
                     # Grant only missing access; an existing per-instance quota stays untouched.
                     ensure_instance_access(session, existing.username, instance_id)
+                if notify_telegram:
+                    bot_notifications.enqueue_access_approved(
+                        session, row, limit=existing.config_limit, language=existing.language,
+                    )
             else:
                 user = session.scalar(select(BotUser).where(BotUser.tg_id == row.tg_id))
                 if not user: raise UserError("not_found", "user not found")
@@ -397,8 +402,10 @@ def _decide(session, id, status, admin_tg_id, admin_username, default_limit=3, i
         return row
 
 
-def approve_request(session, id, admin_tg_id, admin_username, default_limit=3, instance_ids=None):
-    return _decide(session, id, "approved", admin_tg_id, admin_username, default_limit, instance_ids)
+def approve_request(session, id, admin_tg_id, admin_username, default_limit=3, instance_ids=None,
+                    notify_telegram=True):
+    return _decide(session, id, "approved", admin_tg_id, admin_username, default_limit, instance_ids,
+                   notify_telegram)
 
 
 def decline_request(session, id, admin_tg_id, admin_username):

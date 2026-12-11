@@ -12,8 +12,8 @@
 <form id="settings-form" method="post" action="/ui/settings-all" autocomplete="off"><input type="hidden" name="_csrf" value="{{ info.csrf }}">
 {% for group, items in groups.items() %}
 <section class="card"><div class="card-header"><h2 class="card-title">{{ group }}</h2></div>
-<div class="table-responsive"><table class="table card-table table-vcenter data-table settings-table"><thead><tr>
-<th>{{ t("settings.key") }}</th><th>{{ t("settings.source") }}</th><th>{{ t("settings.value") }}</th></tr></thead><tbody>
+<div class="table-responsive" data-table-scroll tabindex="0" role="region" aria-label="{{ t('settings.title') }}"><table class="table card-table table-vcenter data-table settings-table"><caption class="visually-hidden">{{ t("settings.title") }}</caption><thead><tr>
+<th scope="col">{{ t("settings.key") }}</th><th scope="col">{{ t("settings.source") }}</th><th scope="col">{{ t("settings.value") }}</th></tr></thead><tbody>
 {% for it in items %}{% set fname = "v." ~ it.key %}{% set ev = entered.get(it.key) %}<tr>
 <td data-label="{{ t('settings.key') }}"><code>{{ it.key }}</code> <span class="info-tip" tabindex="0" role="img" data-tip="{{ t('settings.help.' ~ it.key) }}" aria-label="{{ t('settings.help.' ~ it.key) }}">&#9432;</span></td>
 <td data-label="{{ t('settings.source') }}"><span title="{{ t('settings.legend.' ~ it.source) }}">{{ badge(t("settings.source." ~ it.source), "info" if it.source in ("env", "file-env") else "muted") }}</span>

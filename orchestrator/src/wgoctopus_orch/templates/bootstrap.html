@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, card, badge %}
+{% from "_components.html" import page_header, card, badge, timestamp %}
 {% block title %}{{ t("bootstrap.title") }} - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(t("bootstrap.title"), t("bootstrap.description")) %}
@@ -13,7 +13,7 @@
 {% call card() %}<div class="datagrid">
   <div class="datagrid-item"><div class="datagrid-title">{{ t("bootstrap.file") }}</div><div class="datagrid-content">{% if boot.configured %}<code>{{ boot.file }}</code>{% else %}<span class="text-secondary">{{ t("bootstrap.not_configured") }}</span>{% endif %}</div></div>
   <div class="datagrid-item"><div class="datagrid-title">{{ t("bootstrap.apply_on_start") }}</div><div class="datagrid-content">{{ badge(t("bootstrap.enabled") if boot.configured_apply else t("bootstrap.disabled"), "ok" if boot.configured_apply else "muted") }}</div></div>
-  <div class="datagrid-item"><div class="datagrid-title">{{ t("bootstrap.last_apply") }}</div><div class="datagrid-content">{% if boot.last_apply %}<time title="{{ boot.last_apply.at|ts }}">{{ boot.last_apply.at|ts }} UTC</time>
+  <div class="datagrid-item"><div class="datagrid-title">{{ t("bootstrap.last_apply") }}</div><div class="datagrid-content">{% if boot.last_apply %}{{ timestamp(boot.last_apply.at) }}
     {% for key, count in boot.last_apply.summary.items() %}{{ badge(key ~ " " ~ count) }}{% endfor %}
     {% else %}<span class="text-secondary">{{ t("bootstrap.none_since_start") }}</span>{% endif %}</div></div>
 </div>{% endcall %}

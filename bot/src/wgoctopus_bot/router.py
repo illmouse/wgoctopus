@@ -504,6 +504,7 @@ async def _approve_request_selection(data: str, actor: Actor, api: Any, config: 
             admin_username=actor.username,
             default_limit=_default_limit(config),
             instance_ids=draft.selected,
+            notify=False,
         )
     except ApiError:
         _drop_draft(actor, ident)
@@ -552,6 +553,7 @@ async def _decide_request(data: str, actor: Actor, api: Any, config: Any) -> Res
             admin_tg_id=actor.tg_id,
             admin_username=actor.username,
             default_limit=_default_limit(config),
+            notify=False,
         )
         user = await _approved_user(api, request)
         lang = lang_from_code(user.get("language") or request.get("language"))

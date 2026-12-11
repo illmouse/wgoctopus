@@ -94,6 +94,7 @@ class Settings:
     oidc_role_map: str = ""
     stats_retention_days: int = 30
     revision_history_keep: int = 50
+    events_retention_days: int = 7
     ssh_keepalive_interval: float = 15
     ssh_keepalive_count: int = 2
     ssh_watchdog_interval: float = 30

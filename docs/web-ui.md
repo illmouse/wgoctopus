@@ -35,18 +35,27 @@ does not prevent an independent agent update.
 - `admin`: operator + manage instances, nodes, hops, users, provisioning and bootstrap apply.
 - `user`: dashboard plus only granted instances and their own devices; administrators grant/revoke instance access and configure the per-instance device limit from Users or Instance details.
 
+
+Display settings are available to every signed-in role from the sidebar: users
+can follow the browser time zone or choose an IANA zone. The preference is
+stored in `localStorage` only; timestamps keep a canonical UTC `datetime`
+attribute and the server-rendered UTC fallback.
+
+
 The node list and node detail show separate connection and configuration statuses;
 the dashboard uses the same English status catalog and explanatory hover text.
 Recent events retain the event code and include a translated description and a
 resolved subject link when the related object is available. Device actions are
-shown for operators/admins and for users on their own devices. Peer tables stay
-horizontally scrollable on narrow screens.
+shown for operators/admins and for users on their own devices. Peer tables use
+horizontal scrolling at wider widths and a labelled card layout below 576px.
 
 Node details include revision history and redacted diffs with the previous revision. Administrators can restore a snapshot (which creates a new revision and pins the node) or Unpin to publish staged changes. Pinned nodes are badged in the node list; automatic reconcile is blocked until unpinned.
 
-Devices and instance peer tables show persisted online state, handshake age, and cumulative received/sent traffic in human-readable units. Snapshots refresh from the active node when older than 15 seconds; unavailable scrapes leave totals intact and display the snapshot as stale.
+Devices and instance peer tables show persisted online state, handshake age, and cumulative received/sent traffic in human-readable units. At wider widths tables scroll inside the card and long cells wrap; below 576px they become labelled cards. Snapshots refresh from the active node when older than 15 seconds; unavailable scrapes leave totals intact and display the snapshot as stale.
 
 Secrets (private keys, tokens, SSH keys) are never rendered in the UI; the peer client config download is an explicit audited action (already an event).
+
+On **New instance**, set **Client DNS** before creating the instance. On an existing instance, **Disconnect** detaches a node placement while keeping the node and peer configurations.
 
 ## Local authentication
 
@@ -60,6 +69,21 @@ With no admin and no configured admin password (and the web UI on) the app shows
 ### SSH keys
 
 Admin page `/ui/ssh-keys`: table (name, public key, fingerprint, source, created, default, delete with confirmation), a generate form (ed25519, name only), an import form (name, private key, optional passphrase; validated, encrypted, never shown again, never echoed back on errors) and "make default"/"clear default" buttons. The button "Import from key file" appears only when `WGOCTOPUS_SSH_KEY_FILE` is set and the file exists, and copies the file into the database only when clicked. While `WGOCTOPUS_SSH_KEY_FILE` is set it takes precedence and the default cannot be changed (the page says so). Deleting the default key or a key referenced by a node is refused. The node create form has an "SSH key" select ("Default (global key)" or a stored key); the key's public key must already be in the host's `authorized_keys`. The "SSH user" field has no default: it is required for push/auto and ignored (together with the other SSH fields, which the page hides) for pull nodes. REST and resolution order: [configuration.md](configuration.md#ssh-keys-in-the-database-8a4-part-2-implemented).
+
+### Events
+
+Admin-only page `/ui/events` (nav "Events", plus **View all events** beside the
+dashboard's recent-events table): the retained audit history, newest first,
+using the same safe `event_view()` projection as the dashboard (no raw event
+payload is rendered). A period selector offers the last 24 hours, 7 days, 30
+days, or whole retention; the page states the current retention. Pagination is
+keyset-based on `(ts, id)` with an opaque cursor, so timestamp ties are stable
+and the indexed query does not drift when new events arrive. Empty periods show
+the shared empty state. The page is admin-only because it exposes the full
+audit trail, and it is served with `Cache-Control: no-store` like every UI page.
+Retention is configurable in **Settings → retention**
+(`events_retention_days`, default 7); see
+[configuration.md](configuration.md#event-retention-implemented).
 
 ### Settings
 

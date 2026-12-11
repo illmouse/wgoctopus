@@ -12,12 +12,12 @@
 {% call form_field(t("agent_images.image_id"), "expected_image_id") %}<input class="form-control" name="expected_image_id" pattern="sha256:[a-f0-9]{64}" placeholder="sha256:…" required>{% endcall %}
 {% call form_actions() %}<button class="btn btn-primary" type="submit">{{ t("agent_images.upload") }}</button>{% endcall %}
 </form></div></section>
-{% call data_table([t("agent_images.version"), t("agent_images.reference"), t("agent_images.image_id"), t("agent_images.archive_sha"), t("agent_images.size"), t("agent_images.status"), t("common.actions")]) %}
-<tr><td data-label="{{ t('agent_images.version') }}">—</td><td data-label="{{ t('agent_images.reference') }}"><code>{{ default_image }}</code></td><td colspan="4" data-label="{{ t('agent_images.status') }}">{{ badge(t("agent_images.default"), "info") }} <span class="text-secondary small">{{ t("agent_images.default_help") }}</span></td><td></td></tr>
+{% call data_table([t("agent_images.version"), t("agent_images.reference"), t("agent_images.image_id"), t("agent_images.archive_sha"), {"label": t("agent_images.size"), "align": "end"}, t("agent_images.status"), t("common.actions")], label=t("agent_images.title")) %}
+<tr><td data-label="{{ t('agent_images.version') }}">—</td><td data-label="{{ t('agent_images.reference') }}"><code>{{ default_image }}</code></td><td colspan="4" data-label="{{ t('agent_images.status') }}">{{ badge(t("agent_images.default"), "info") }} <span class="text-secondary small">{{ t("agent_images.default_help") }}</span></td><td data-label="{{ t('common.actions') }}"></td></tr>
 {% for image in images %}<tr>
 <td data-label="{{ t('agent_images.version') }}">{{ image.version }}</td><td data-label="{{ t('agent_images.reference') }}"><code>{{ image.image_ref }}</code></td>
 <td data-label="{{ t('agent_images.image_id') }}"><code>{{ image.expected_image_id }}</code></td><td data-label="{{ t('agent_images.archive_sha') }}"><code>{{ image.sha256 }}</code></td>
-<td data-label="{{ t('agent_images.size') }}">{{ image.size }}</td><td data-label="{{ t('agent_images.status') }}">{{ t("agent_images.active") if image.active else "—" }}</td>
+<td class="text-end tnum" data-label="{{ t('agent_images.size') }}">{{ image.size|bytes }}</td><td data-label="{{ t('agent_images.status') }}">{{ t("agent_images.active") if image.active else "—" }}</td>
 <td data-label="{{ t('common.actions') }}"><div class="row-actions">
 {% if not image.active %}<form method="post" action="/ui/agent-images/{{ image.id }}/activate"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-sm">{{ t("agent_images.activate") }}</button></form>{% endif %}
 <form method="post" action="/ui/agent-images/{{ image.id }}/delete" data-confirm-form="{{ t('agent_images.delete_confirm') }}"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-outline-danger btn-sm">{{ t("common.delete") }}</button></form>

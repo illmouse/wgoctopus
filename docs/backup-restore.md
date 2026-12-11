@@ -20,6 +20,11 @@ Two separate artefacts make up a recoverable deployment:
    Without it the encrypted columns in the snapshot cannot be read; the rest of the
    database alone is not a recoverable deployment.
 
+Event retention does not change the backup procedure: a snapshot contains the
+events present at backup time plus `event_summary` (folded pruned counts and the
+latest pruned timestamps), so restored metric totals stay monotonic. Pruning
+never reads or rewrites the master key or the backup files.
+
 The generated default `<data_dir>/master.key` is a file next to the database and is
 not part of a single-file SQLite backup. Export it explicitly and store it separately
 from database backups.

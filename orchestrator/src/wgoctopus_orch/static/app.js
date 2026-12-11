@@ -11,16 +11,110 @@ const toast = (message) => {
   region.append(item);
   setTimeout(() => item.remove(), 3200);
 };
-document.querySelectorAll("[data-relative-time]").forEach((element) => {
-  let raw = element.dataset.relativeTime;
-  if (/T[\d:.]+$/.test(raw)) raw += "Z";
-  const date = new Date(raw);
-  if (Number.isNaN(date.valueOf())) return;
-  const seconds = Math.round((date - Date.now()) / 1000);
-  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
-  const units = [["year", 31536000], ["month", 2592000], ["week", 604800], ["day", 86400], ["hour", 3600], ["minute", 60]];
-  const [unit, size] = units.find(([, amount]) => Math.abs(seconds) >= amount) || ["second", 1];
-  element.textContent = rtf.format(Math.round(seconds / size), unit);
+// Times: UTC stays the canonical <time datetime> value; the browser formats the
+// visible text in the browser default zone or an explicit IANA zone.
+const TZ_KEY = "wgoctopus.timezone";
+let timeZoneOverride = null;
+const timeZonePreference = () => {
+  if (timeZoneOverride) return timeZoneOverride;
+  try { return localStorage.getItem(TZ_KEY) || "browser"; } catch (_) { return "browser"; }
+};
+let cachedBrowserZone = null;
+const browserTimeZone = () => {
+  if (cachedBrowserZone) return cachedBrowserZone;
+  try { cachedBrowserZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch (_) { cachedBrowserZone = "UTC"; }
+  return cachedBrowserZone;
+};
+const timeZoneValidity = new Map();
+const validTimeZone = (zone) => {
+  if (typeof zone !== "string" || !zone) return false;
+  if (timeZoneValidity.has(zone)) return timeZoneValidity.get(zone);
+  let valid = true;
+  try { new Intl.DateTimeFormat("en-US", { timeZone: zone }).format(0); } catch (_) { valid = false; }
+  timeZoneValidity.set(zone, valid);
+  return valid;
+};
+const activeTimeZone = () => {
+  const pref = timeZonePreference();
+  return pref === "browser" || !validTimeZone(pref) ? browserTimeZone() : pref;
+};
+const timeFormatters = new Map();
+const formatterFor = (zone) => {
+  let formatter = timeFormatters.get(zone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(undefined, {
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+      timeZone: zone, timeZoneName: "short",
+    });
+    timeFormatters.set(zone, formatter);
+  }
+  return formatter;
+};
+const formatInTimeZone = (date, zone) => formatterFor(zone).format(date);
+const applyTimeZones = (root = document) => {
+  const zone = activeTimeZone();
+  root.querySelectorAll("time[datetime]").forEach((element) => {
+    const date = new Date(element.getAttribute("datetime"));
+    if (Number.isNaN(date.valueOf())) return;
+    const text = formatInTimeZone(date, zone);
+    element.textContent = text;
+    element.title = text;
+    element.dataset.timezone = zone;
+  });
+  document.querySelectorAll("[data-timezone-label]").forEach((element) => { element.textContent = zone; });
+};
+const initTimeZoneControls = () => {
+  const select = document.querySelector("[data-timezone-select]");
+  if (!select) { applyTimeZones(); return; }
+  if (!select.dataset.bound) {
+    const zones = new Set([browserTimeZone(), "UTC"]);
+    try { Intl.supportedValuesOf("timeZone").forEach((zone) => zones.add(zone)); } catch (_) { /* older browser */ }
+    const browserLabel = select.dataset.browserLabel || "Browser default";
+    select.replaceChildren(new Option(`${browserLabel} (${browserTimeZone()})`, "browser"));
+    [...zones].sort().forEach((zone) => select.add(new Option(zone, zone)));
+    select.addEventListener("change", () => {
+      try {
+        localStorage.setItem(TZ_KEY, select.value);
+        timeZoneOverride = null;
+      } catch (_) {
+        // Private mode or storage disabled: keep the chosen zone for this page.
+        timeZoneOverride = select.value;
+      }
+      const zone = activeTimeZone();
+      applyTimeZones();
+      const status = document.querySelector("[data-timezone-status]");
+      const message = (select.dataset.timezoneChanged || "Times now show in __ZONE__.").replace("__ZONE__", zone);
+      if (status) status.textContent = message;
+      toast(message);
+    });
+    select.dataset.bound = "1";
+  }
+  let pref = timeZonePreference();
+  if (pref !== "browser" && !validTimeZone(pref)) {
+    pref = "browser";
+    try {
+      localStorage.setItem(TZ_KEY, "browser");
+      timeZoneOverride = null;
+    } catch (_) {
+      timeZoneOverride = "browser";
+    }
+  }
+  if (pref !== "browser" && ![...select.options].some((option) => option.value === pref)) select.add(new Option(pref, pref));
+  select.value = pref;
+  applyTimeZones();
+};
+const syncTableScrollers = (root = document) => {
+  root.querySelectorAll("[data-table-scroll]").forEach((element) => {
+    element.tabIndex = element.scrollWidth > element.clientWidth + 1 ? 0 : -1;
+  });
+};
+initTimeZoneControls();
+syncTableScrollers();
+addEventListener("load", () => syncTableScrollers());
+addEventListener("resize", () => syncTableScrollers());
+addEventListener("storage", (event) => {
+  if (event.key === TZ_KEY) initTimeZoneControls();
 });
 const bulkUpdate = (form) => {
   const boxes = [...form.querySelectorAll("input[data-row-select]")];
@@ -49,7 +143,8 @@ const initPeerBulk = (root = document) => {
 };
 initPeerBulk();
 document.addEventListener("htmx:afterSwap", () => initPeerBulk());
-document.addEventListener("htmx:afterSettle", () => initPeerBulk());
+document.addEventListener("htmx:afterSettle", () => { initPeerBulk(); initTimeZoneControls(); syncTableScrollers(); });
+document.addEventListener("htmx:load", () => { initTimeZoneControls(); syncTableScrollers(); });
 document.addEventListener("htmx:afterRequest", () => initPeerBulk());
 document.addEventListener("change", (event) => {
   const form = event.target.closest("[data-peer-bulk]");

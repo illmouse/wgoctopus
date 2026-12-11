@@ -68,8 +68,9 @@ class OrchApi:
     async def get_request(self, request_id: int) -> dict[str, Any]:
         return await self._request("GET", f"/v1/requests/{request_id}")
 
-    async def approve_request(self, request_id: int, **data: Any) -> Any:
-        return await self._request("POST", f"/v1/requests/{request_id}/approve", json=data)
+    async def approve_request(self, request_id: int, *, notify: bool | None = None, **data: Any) -> Any:
+        headers = None if notify is None else {"X-WGOCTOPUS-NOTIFY": "1" if notify else "0"}
+        return await self._request("POST", f"/v1/requests/{request_id}/approve", json=data, headers=headers)
 
     async def decline_request(self, request_id: int, **data: Any) -> Any:
         return await self._request("POST", f"/v1/requests/{request_id}/decline", json=data)
@@ -82,6 +83,16 @@ class OrchApi:
 
     async def set_request_refs(self, request_id: int, refs: list[list[int]]) -> Any:
         return await self._request("PUT", f"/v1/requests/{request_id}/refs", json={"refs": refs})
+
+    async def claim_notifications(self, limit: int = 1) -> list[dict[str, Any]]:
+        return await self._request("POST", "/v1/bot/notifications/claim", params={"limit": limit})
+
+    async def ack_notification(self, notification_id: int, *, attempts: int, ok: bool,
+                               error: str | None = None, permanent: bool = False) -> Any:
+        return await self._request(
+            "POST", f"/v1/bot/notifications/{notification_id}/ack",
+            json={"attempts": attempts, "ok": ok, "error": error, "permanent": permanent},
+        )
 
     async def devices(self, username: str) -> list[dict[str, Any]]:
         return await self._request("GET", f"/v1/users/{username}/devices")

@@ -6,17 +6,24 @@ UI path (including the instance deletion guard).
 """
 
 import asyncio
+import base64
+import html
+import json
+import re
+import threading
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import sessionmaker
 
-from wgoctopus_orch import service, webauth
+from wgoctopus_orch import bot_notifications, events_retention, service, service_users, webauth
 from wgoctopus_orch.api import create_app
 from wgoctopus_orch.config import Settings
 from wgoctopus_orch.db import make_engine, make_session_factory, upgrade_to_head
-from wgoctopus_orch.models import Event
+from wgoctopus_orch.metrics import render_metrics
+from wgoctopus_orch.models import AlertState, Event, EventSummary, TelegramNotification, User
 from wgoctopus_orch.push import PushOutcome, PushStatus
 from wgoctopus_orch.reconciler import Reconciler
 from wgoctopus_orch.transport import DirectHttpTransport
@@ -151,7 +158,10 @@ def test_peer_bulk_delete_subset_audit_and_instance_guard(ui):
     login(client, "ops")
     page = client.get(f"/ui/instances/{iid}")
     assert "data-peer-bulk" in page.text and 'name="peer_ids"' in page.text
-    assert 'data-select-all="#peer-rows"' in page.text and "Delete selected" in page.text
+    assert 'data-select-all="#peer-rows"' in page.text
+    assert '<th scope="col" class="w-1">Select</th>' in page.text
+    assert 'data-label="Select"' in page.text
+    assert 'data-select-all="#peer-rows"' not in page.text.split("<thead>")[1].split("</thead>")[0] and "Delete selected" in page.text
     assert 'name="offset"' in page.text and "Selection applies to rows on this page only." in page.text
     token = {"_csrf": csrf_of(client)["X-CSRF-Token"]}
     assert client.post(f"/ui/instances/{iid}/peers/delete",
@@ -182,3 +192,256 @@ def test_peer_bulk_delete_subset_audit_and_instance_guard(ui):
     guard = client.post(f"/ui/instances/{iid}/delete",
                         data={"_csrf": csrf_of(client)["X-CSRF-Token"], "confirm": "yes"})
     assert guard.status_code == 409 and "peers or placements" in guard.text
+
+
+def test_access_approval_schedules_one_notification_and_failed_recipient_does_not_block(session, crypto):
+    instance = service.create_instance(session, "wg0", 12000, "10.0.0.1/24", crypto=crypto)
+    instance_ids = [instance.id]
+    first = service_users.create_request(session, "access", 4242, "smoke_first", "Smoke", None)
+    service_users.approve_request(session, first.id, None, None, instance_ids=instance_ids)
+    telegram = service_users.create_request(session, "access", 4243, "telegram_approved", "Bot", None)
+    service_users.approve_request(session, telegram.id, 999, "root", instance_ids=instance_ids,
+                                  notify_telegram=False)  # bot already notifies directly
+    second = service_users.create_request(session, "access", 4244, "later_recipient", "Later", None)
+    service_users.approve_request(session, second.id, None, None, instance_ids=instance_ids)
+    session.commit()
+
+    # Compatibility signal: a legacy caller without the header is treated as the old
+    # inline-notifying bot; a new bot opts out explicitly and a new API client opts in.
+    assert bot_notifications.notify_for_approval(None, 999) is False
+    assert bot_notifications.notify_for_approval("0", 999) is False
+    assert bot_notifications.notify_for_approval("1", 999) is True
+
+    queued = list(session.scalars(select(TelegramNotification).order_by(TelegramNotification.id)))
+    assert [(row.request_id, row.tg_id, row.status) for row in queued] == [
+        (first.id, 4242, "pending"),
+        (second.id, 4244, "pending"),
+    ]
+
+    failed = bot_notifications.claim(session, limit=1)[0]
+    assert failed.tg_id == 4242 and failed.attempts == 1
+    # A stale worker cannot acknowledge a newer lease generation.
+    assert bot_notifications.acknowledge(session, failed.id, 0, ok=True)[1] is False
+    bot_notifications.acknowledge(session, failed.id, failed.attempts, ok=False,
+                                  error="Forbidden", permanent=True)
+    session.commit()
+    assert session.get(TelegramNotification, failed.id).status == "failed"
+
+    # A permanently undeliverable applicant must not hold back the next one.
+    next_row = bot_notifications.claim(session, limit=1)[0]
+    assert next_row.tg_id == 4244
+    bot_notifications.acknowledge(session, next_row.id, next_row.attempts, ok=True)
+    session.commit()
+    assert session.get(TelegramNotification, next_row.id).status == "sent"
+
+    with pytest.raises(service_users.UserError):
+        service_users.approve_request(session, first.id, None, None)
+    session.commit()
+    assert len(list(session.scalars(select(TelegramNotification)))) == 2
+
+
+def test_ack_cas_allows_only_one_concurrent_winner(session, crypto):
+    instance = service.create_instance(session, "wg0", 12300, "10.11.0.1/24", crypto=crypto)
+    request = service_users.create_request(session, "access", 9301, "cas_applicant", "Cas", None)
+    service_users.approve_request(session, request.id, None, None, instance_ids=[instance.id])
+    session.commit()
+    row = bot_notifications.claim(session, limit=1)[0]
+    session.commit()
+    ident, generation = row.id, row.attempts
+    factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
+    barrier = threading.Barrier(2)
+    results = []
+
+    def worker():
+        with factory() as s:
+            barrier.wait(timeout=5)
+            _, applied = bot_notifications.acknowledge(s, ident, generation, ok=True)
+            s.commit()
+            results.append(applied)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(results) == [False, True]
+    with factory() as s:
+        assert s.get(TelegramNotification, ident).status == "sent"
+
+
+def test_webui_approve_route_queues_and_claim_ack_uses_lease_generation(ui, crypto):
+    client, sessions = ui
+    assert login(client).status_code == 200
+    with sessions.begin() as s:
+        instance = service.create_instance(s, "notify0", 12100, "10.9.0.1/24", crypto=crypto)
+        request = service_users.create_request(s, "access", 9101, "smoke_applicant", "Smoke", None)
+        iid = instance.id
+
+    csrf = csrf_of(client)["X-CSRF-Token"]
+    approved = client.post(
+        f"/ui/requests/{request.id}/approve",
+        data={"default_limit": "3", "instance_ids": [str(iid)]},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert approved.status_code == 204, approved.text
+    with sessions() as s:
+        row = s.scalar(select(TelegramNotification).where(
+            TelegramNotification.request_id == request.id))
+        assert row is not None and row.status == "pending" and row.tg_id == 9101
+        ident = row.id
+
+    # The real route writes web.request_approve, so this single replay is allowed
+    # and idempotent; it does not create a second row.
+    replay = client.post("/v1/bot/notifications/replay",
+                         json={"request_id": request.id}, headers=BEARER)
+    assert replay.status_code == 200 and replay.json()["id"] == ident
+
+    claimed = client.post("/v1/bot/notifications/claim", headers=BEARER).json()
+    assert [item["id"] for item in claimed] == [ident] and claimed[0]["attempts"] == 1
+    stale = client.post(f"/v1/bot/notifications/{ident}/ack",
+                        json={"attempts": 0, "ok": True}, headers=BEARER)
+    assert stale.status_code == 409
+
+    # Expire the first lease and verify the next claim is a new generation.
+    with sessions.begin() as s:
+        s.get(TelegramNotification, ident).lease_until = datetime.now(UTC) - timedelta(seconds=1)
+    taken_over = client.post("/v1/bot/notifications/claim", headers=BEARER).json()
+    assert [item["id"] for item in taken_over] == [ident] and taken_over[0]["attempts"] == 2
+    old_ack = client.post(f"/v1/bot/notifications/{ident}/ack",
+                          json={"attempts": 1, "ok": True}, headers=BEARER)
+    assert old_ack.status_code == 409
+    ack = client.post(f"/v1/bot/notifications/{ident}/ack",
+                      json={"attempts": 2, "ok": True}, headers=BEARER)
+    assert ack.status_code == 200 and ack.json()["status"] == "sent"
+
+    # Replay stays narrow: the applicant must still be the active Telegram user.
+    with sessions.begin() as s:
+        s.scalar(select(User).where(User.tg_id == 9101)).status = "disabled"
+    rejected = client.post("/v1/bot/notifications/replay",
+                           json={"request_id": request.id}, headers=BEARER)
+    assert rejected.status_code == 409
+
+    # Even an explicit replay must not reset a terminal row or its attempt generation.
+    with sessions.begin() as s:
+        s.scalar(select(User).where(User.tg_id == 9101)).status = "enabled"
+        terminal = s.get(TelegramNotification, ident)
+        terminal.status, terminal.attempts, terminal.last_error = "failed", 3, "Forbidden"
+    replayed = client.post("/v1/bot/notifications/replay",
+                           json={"request_id": request.id}, headers=BEARER)
+    assert replayed.status_code == 200 and replayed.json()["status"] == "failed"
+    with sessions() as s:
+        terminal = s.get(TelegramNotification, ident)
+        assert terminal.status == "failed" and terminal.attempts == 3
+
+
+def test_old_bot_approval_does_not_queue_and_api_notifications_use_generation(ui, crypto):
+    client, sessions = ui
+    with sessions.begin() as s:
+        instance = service.create_instance(s, "notify1", 12200, "10.10.0.1/24", crypto=crypto)
+        old_bot = service_users.create_request(s, "access", 9201, "old_bot_applicant", "Old", None)
+        opted_out = service_users.create_request(s, "access", 9202, "opted_out", "Out", None)
+        opted_in = service_users.create_request(s, "access", 9203, "opted_in", "In", None)
+        no_audit = service_users.create_request(s, "access", 9204, "no_audit", "No", None)
+        iid = instance.id
+        # A direct Web UI-style decision without the audit event cannot be replayed.
+        service_users.approve_request(s, no_audit.id, None, None, instance_ids=[iid],
+                                      notify_telegram=False)
+    body = {"admin_tg_id": 777, "admin_username": "root", "default_limit": 3,
+            "instance_ids": [iid]}
+    # Exact old-bot request: no compatibility header, Telegram admin id present.
+    assert client.post(f"/v1/requests/{old_bot.id}/approve", json=body,
+                       headers=BEARER).status_code == 200
+    assert client.post(f"/v1/requests/{opted_out.id}/approve", json=body,
+                       headers={**BEARER, "X-WGOCTOPUS-NOTIFY": "0"}).status_code == 200
+    assert client.post(f"/v1/requests/{opted_in.id}/approve", json=body,
+                       headers={**BEARER, "X-WGOCTOPUS-NOTIFY": "1"}).status_code == 200
+    with sessions() as s:
+        queued = list(s.scalars(select(TelegramNotification)))
+        assert [(row.request_id, row.status) for row in queued] == [(opted_in.id, "pending")]
+    claimed = client.post("/v1/bot/notifications/claim", headers=BEARER).json()
+    assert [row["id"] for row in claimed] == [queued[0].id] and claimed[0]["tg_id"] == 9203
+    assert client.post(f"/v1/bot/notifications/{claimed[0]['id']}/ack",
+                       json={"attempts": 0, "ok": True}, headers=BEARER).status_code == 409
+    ack = client.post(f"/v1/bot/notifications/{claimed[0]['id']}/ack",
+                      json={"attempts": claimed[0]["attempts"], "ok": True}, headers=BEARER)
+    assert ack.status_code == 200 and ack.json()["status"] == "sent"
+    # Old bot approvals and service decisions without Web UI audit evidence are rejected.
+    for request_id in (old_bot.id, no_audit.id):
+        replay = client.post("/v1/bot/notifications/replay",
+                             json={"request_id": request_id}, headers=BEARER)
+        assert replay.status_code == 409
+
+
+
+def test_event_retention_prunes_keeps_totals_and_never_reuses_ids(session):
+    now = datetime.now(UTC)
+    cursor_event = Event(id=5000, ts=now - timedelta(days=10), kind="failover.executed",
+                         subject="1", data={})
+    session.add_all([
+        cursor_event,
+        Event(ts=now - timedelta(days=9), kind="instance.switched", subject="1", data={}),
+        AlertState(key="last_event_id", value="5000"),
+    ])
+    session.commit()
+    factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
+
+    assert events_retention.prune_events(factory, 7, should_stop=lambda: True) == 0
+    with factory() as stopped:
+        assert stopped.get(Event, 5000) is not None
+    assert events_retention.prune_events(factory, 7) == 2
+    session.expire_all()
+    assert session.get(Event, 5000) is None
+    assert session.get(EventSummary, "failover.executed").pruned_count == 1
+    assert session.get(EventSummary, "instance.switched").pruned_count == 1
+    metrics = render_metrics(session, settings=Settings())
+    assert 'wgoctopus_events_total{kind="failover.executed"} 1' in metrics
+    assert 'wgoctopus_events_total{kind="instance.switched"} 1' in metrics
+    assert 'wgoctopus_failover_last_event_timestamp_seconds{kind="failover.executed"}' in metrics
+
+    fresh = Event(ts=now, kind="failover.executed", subject="1", data={})
+    session.add(fresh)
+    session.commit()
+    assert fresh.id > 5000  # AUTOINCREMENT: the alert cursor cannot skip this event
+    assert 'wgoctopus_events_total{kind="failover.executed"} 2' in render_metrics(session, settings=Settings())
+
+
+def test_events_page_is_admin_only_keyset_paginated_and_hides_payloads(ui):
+    client, sessions = ui
+    login(client)
+    timestamp = datetime.now(UTC)
+    with sessions.begin() as s:
+        for _ in range(101):
+            s.add(Event(ts=timestamp, kind="node.recovered", subject="1",
+                        data={"secret": "do-not-render"}))
+    page = client.get("/ui/events")
+    assert page.status_code == 200
+    assert page.headers["cache-control"] == "no-store"
+    assert "do-not-render" not in page.text
+    assert "Whole retention" in page.text and "7 day(s)" in page.text
+    assert page.text.count("<code>node.recovered</code>") == 100
+    assert "Newest" not in page.text
+    match = re.search(r'href="(/ui/events\?[^"]*cursor[^"]*)"', page.text)
+    assert match
+    second = client.get(html.unescape(match.group(1)))
+    assert second.status_code == 200
+    assert second.text.count("<code>node.recovered</code>") == 1
+    assert "Newest" in second.text
+
+    def malformed_cursor(payload):
+        raw = json.dumps(payload) if not isinstance(payload, str) else payload
+        return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+    assert client.get("/ui/events", params={"cursor": "x" * 200}).status_code == 200
+    assert client.get("/ui/events", params={"cursor": malformed_cursor(
+        [timestamp.isoformat(), 2**63])}).status_code == 200
+    assert client.get("/ui/events", params={"cursor": malformed_cursor(
+        ["9999-12-31T23:59:59.999999-12:00", 1])}).status_code == 200
+    settings_page = client.get("/ui/settings")
+    assert settings_page.status_code == 200 and "events_retention_days" in settings_page.text
+    with sessions.begin() as s:
+        s.execute(delete(Event))
+    empty = client.get("/ui/events")
+    assert empty.status_code == 200 and 'colspan="4"' in empty.text
+    assert "No events are retained" in empty.text
+    login(client, "ops")
+    assert client.get("/ui/events").status_code == 403

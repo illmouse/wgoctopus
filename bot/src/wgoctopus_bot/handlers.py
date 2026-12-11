@@ -1,5 +1,6 @@
 """Thin python-telegram-bot integration."""
 
+import asyncio
 import json
 import logging
 import re
@@ -28,6 +29,7 @@ from telegram.ext import (
 from .api import ApiError, OrchApi
 from .config import Config
 from .i18n import lang_from_code, t
+from .notifications import run_delivery
 from .router import (
     Actor,
     AskInput,
@@ -341,9 +343,19 @@ async def post_init(application: Application) -> None:
                 failed += 1
                 logger.warning("User seeding failed: %s", type(exc).__name__)
     logger.info("User seeding complete: %d succeeded, %d failed", succeeded, failed)
+    application.bot_data["notification_task"] = asyncio.create_task(
+        run_delivery(api, application.bot)
+    )
 
 
 async def post_shutdown(application: Application) -> None:
+    task = application.bot_data.pop("notification_task", None)
+    if task is not None:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
     await application.bot_data["api"].close()
 
 

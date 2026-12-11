@@ -3,7 +3,7 @@
 {% for section in ("created", "updated", "unchanged", "pruned") %}
 <h3 class="mb-3">{{ section }}</h3>
 {% if report[section] %}
-{% call data_table([t("bootstrap.kind"), t("bootstrap.names")]) %}
+{% call data_table([t("bootstrap.kind"), t("bootstrap.names")], label=t("bootstrap.applied") ~ " · " ~ section) %}
   {% for kind, names in report[section].items() %}
   <tr><td data-label="{{ t('bootstrap.kind') }}">{{ kind }}</td><td data-label="{{ t('bootstrap.names') }}">{{ names|join(", ") }}</td></tr>
   {% endfor %}

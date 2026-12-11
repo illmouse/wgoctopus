@@ -49,6 +49,7 @@ S = {
     "nodes.healthy": "Healthy",
     "nodes.last_seen": "Last seen",
     "nodes.revision": "Revision",
+    "nodes.flags": "Flags",
     "nodes.empty_title": "No nodes yet",
     "nodes.empty_description": "Add a node to start managing your fleet.",
     "node.delete": "Delete node",

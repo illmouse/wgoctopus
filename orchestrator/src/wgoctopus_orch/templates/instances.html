@@ -46,7 +46,7 @@
   <details class="mb-4">
     <summary class="fw-medium">{{ t("instances.generated_meaning") }}</summary>
     <div class="mt-3">
-    {% call data_table([t("instances.parameter"), t("instances.scope"), t("instances.what_it_does")]) %}
+    {% call data_table([t("instances.parameter"), t("instances.scope"), t("instances.what_it_does")], label=t("instances.parameter_table")) %}
       <tr><td data-label="{{ t('instances.parameter') }}"><code>Jc</code></td><td data-label="{{ t('instances.scope') }}">{{ scope("client") }}</td><td data-label="{{ t('instances.what_it_does') }}">{{ t("instances.jc_desc") }}</td></tr>
       <tr><td data-label="{{ t('instances.parameter') }}"><code>Jmin</code>, <code>Jmax</code></td><td data-label="{{ t('instances.scope') }}">{{ scope("client") }}</td><td data-label="{{ t('instances.what_it_does') }}">{{ t("instances.jmin_desc") }}</td></tr>
       <tr><td data-label="{{ t('instances.parameter') }}"><code>S1</code>–<code>S4</code></td><td data-label="{{ t('instances.scope') }}">{{ scope("both") }}</td><td data-label="{{ t('instances.what_it_does') }}">{{ t("instances.s_desc") }}</td></tr>
@@ -88,7 +88,7 @@
     <div class="col-12"><details>
       <summary class="fw-medium">{{ t("instances.which_mimic") }}</summary>
       <div class="mt-3">
-      {% call data_table([t("instances.profile"), t("instances.imitates"), t("instances.choose_when")]) %}
+      {% call data_table([t("instances.profile"), t("instances.imitates"), t("instances.choose_when")], label=t("instances.profile_table")) %}
         <tr><td data-label="{{ t('instances.profile') }}">QUIC Initial</td><td data-label="{{ t('instances.imitates') }}">{{ t("instances.quic_first") }}</td><td data-label="{{ t('instances.choose_when') }}">{{ t("instances.unsure") }}</td></tr>
         <tr><td data-label="{{ t('instances.profile') }}">QUIC 0-RTT</td><td data-label="{{ t('instances.imitates') }}">{{ t("instances.quic_resume") }}</td><td data-label="{{ t('instances.choose_when') }}">{{ t("instances.quic_returning") }}</td></tr>
         <tr><td data-label="{{ t('instances.profile') }}">HTTP/3</td><td data-label="{{ t('instances.imitates') }}">{{ t("instances.http3_packets") }}</td><td data-label="{{ t('instances.choose_when') }}">{{ t("instances.http3_host") }}</td></tr>
@@ -122,10 +122,11 @@
     <input type="hidden" name="obfuscation_json" value="">
     <input type="hidden" name="awg_version" value="3.1">
     <input type="hidden" name="mtu" value="1280">
-    <div class="col-12 col-md-6">{% call form_field("Name", "ci-name") %}<input class="form-control" id="ci-name" name="name" required pattern="[A-Za-z0-9_=+.-]{1,15}">{% endcall %}</div>
+    <div class="col-12 col-md-6">{% call form_field("Name", "ci-name") %}<input class="form-control" id="ci-name" name="name" required pattern="[A-Za-z0-9_=+.\-]{1,15}">{% endcall %}</div>
     <div class="col-12 col-md-6">{% call form_field("Address", "ci-address") %}<input class="form-control" id="ci-address" name="address" required placeholder="10.0.0.1/24">{% endcall %}</div>
     <div class="col-12 col-md-6">{% call form_field("Listen port", "ci-port") %}<input class="form-control" id="ci-port" name="listen_port" type="number" min="1" max="65535" required>{% endcall %}</div>
     <div class="col-12 col-md-6">{% call form_field("Endpoint host", "ci-endpoint") %}<input class="form-control" id="ci-endpoint" name="endpoint_host">{% endcall %}</div>
+    <div class="col-12 col-md-6">{% call form_field(t("instance.client_dns"), "ci-dns", t("instance.client_dns_hint")) %}<input class="form-control" id="ci-dns" name="client_dns" placeholder="1.1.1.1, 9.9.9.9">{% endcall %}</div>
     <div class="col-12">{% call form_actions() %}<button class="btn btn-primary" type="submit">{{ t("instances.create_instance") }}</button>{% endcall %}</div>
   </form>
 </div></section>
@@ -142,13 +143,13 @@
 {% endif %}
 {% if new_only %}<p class="mt-3"><a class="btn" href="/ui/instances">{{ t("common.cancel") }}</a></p>{% else %}
 <div class="mb-3">{% call form_field(t("instances.search_instances"), "instance-search") %}<input class="form-control" id="instance-search" type="search" placeholder="{{ t('instances.search_placeholder') }}" data-table-search="#instance-rows tr" aria-label="{{ t('instances.search_instances') }}">{% endcall %}</div>
-{% call data_table([t("instances.instance"), t("instances.state"), t("instances.awg"), t("instances.address"), t("instances.endpoint"), t("instances.active_node"), t("instances.peers")], body_id="instance-rows") %}
+{% call data_table([t("instances.instance"), t("instances.state"), t("instances.awg"), t("instances.address"), t("instances.endpoint"), t("instances.active_node"), {"label": t("instances.peers"), "align": "end"}], body_id="instance-rows", label=t("instances.instances")) %}
   {% for i in instances %}
   <tr class="instance-entry">
     <td data-label="{{ t('instances.instance') }}"><a href="/ui/instances/{{ i.id }}"><strong>{{ i.name }}</strong></a><small class="text-secondary"> · {{ t("instances.port", port=i.listen_port) }}</small></td>
      <td data-label="{{ t('instances.state') }}">{{ badge(t("instances.active") if i.active_node_id else t("instances.unassigned"), 'ok' if i.active_node_id else 'muted') }}</td><td data-label="{{ t('instances.awg') }}">{{ badge('AWG ' ~ i.awg_version) }}</td><td data-label="{{ t('instances.address') }}">{{ i.address }}</td><td data-label="{{ t('instances.endpoint') }}">{{ i.endpoint_host or "—" }}</td>
     <td data-label="{{ t('instances.active_node') }}">{{ node_names.get(i.active_node_id, "-") if i.active_node_id else "-" }}</td>
-    <td data-label="{{ t('instances.peers') }}">{{ i.peer_count }}</td>
+    <td class="text-end tnum" data-label="{{ t('instances.peers') }}">{{ i.peer_count }}</td>
   </tr>
   {% else %}<tr><td data-label="{{ t('instances.instance') }}" colspan="7">{{ empty_state(t("instances.no_instances"), t("instances.get_started") ~ (" <a href=\"/ui/instances/new\" class=\"btn btn-primary\">" ~ t("instances.add") ~ "</a>" if can_create else "")) }}</td></tr>{% endfor %}
 {% endcall %}

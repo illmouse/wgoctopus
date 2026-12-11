@@ -12,17 +12,31 @@ from .models import Event, Node, NodeObserved
 log = logging.getLogger(__name__)
 
 
-def record_connectivity_event(session, node_id, kind):
-    """Avoid repeating the latest connectivity transition for a node."""
-    latest = session.scalar(
-        select(Event.kind)
-        .where(Event.subject == str(node_id), Event.kind.in_(("node.unreachable", "node.recovered")))
-        .order_by(Event.id.desc())
-        .limit(1)
-    )
+CONNECTIVITY_KINDS = ("node.unreachable", "node.recovered")
+
+
+def record_connectivity_event(session, node_id, kind, observed=None):
+    """Avoid repeating the latest connectivity transition for a node.
+
+    The last transition is stored on ``node_observed`` so pruning old events cannot
+    resurrect a duplicate. The row is keyed by the node id and is deleted with the
+    node, so a reused SQLite id starts with no transition state. If the row is
+    missing (or was created before migration 0030), fall back to the newest event.
+    """
+    observed = observed if observed is not None else session.get(NodeObserved, node_id)
+    latest = observed.last_connectivity_event if observed is not None else None
+    if latest is None:
+        latest = session.scalar(
+            select(Event.kind)
+            .where(Event.subject == str(node_id), Event.kind.in_(CONNECTIVITY_KINDS))
+            .order_by(Event.id.desc())
+            .limit(1)
+        )
     if latest == kind:
         return False
     session.add(Event(kind=kind, subject=str(node_id), data={}))
+    if observed is not None:
+        observed.last_connectivity_event = kind
     return True
 
 
@@ -71,7 +85,7 @@ class HealthChecker:
                 observed.last_error = None
                 self.failures[ident] = 0
                 if not was_healthy and previous_error:
-                    record_connectivity_event(session, ident, "node.recovered")
+                    record_connectivity_event(session, ident, "node.recovered", observed)
             else:
                 failures = self.failures.get(ident, 0) + 1
                 self.failures[ident] = failures
@@ -79,7 +93,7 @@ class HealthChecker:
                     observed.healthy = False
                     observed.last_error = error
                     if was_healthy or previous_error is None:
-                        record_connectivity_event(session, ident, "node.unreachable")
+                        record_connectivity_event(session, ident, "node.unreachable", observed)
             session.commit()
 
     async def run(self, stop_event):

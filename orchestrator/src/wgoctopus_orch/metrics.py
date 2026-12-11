@@ -2,12 +2,13 @@
 
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, union_all
 from sqlalchemy.orm import Session
 
 from .config import Settings
 from .models import (
     Event,
+    EventSummary,
     FailoverProposal,
     HopLink,
     Instance,
@@ -156,19 +157,35 @@ def render_metrics(session: Session, reconciler=None, version="0.1.0", now=None,
         if hop and instance and backend and backend.backend_ip:
             sample("wgoctopus_hop_route", {"hop": hop.name, "instance": instance.name, "port": instance.listen_port}, 1)
     family("wgoctopus_events_total", "counter", "Persisted event count by kind.")
-    for kind, count in session.execute(select(Event.kind, func.count(Event.id)).group_by(Event.kind).order_by(Event.kind)):
-        sample("wgoctopus_events_total", {"kind": kind}, count)
+    # One statement reads live rows and the pruned-event fold, so a concurrent
+    # batch cannot make the counter move backwards between two queries.
+    live_events = select(
+        Event.kind.label("kind"), func.count(Event.id).label("total"), func.max(Event.ts).label("latest")
+    ).group_by(Event.kind)
+    archived_events = select(
+        EventSummary.kind.label("kind"), EventSummary.pruned_count.label("total"), EventSummary.max_ts.label("latest")
+    )
+    combined_events = union_all(live_events, archived_events).subquery()
+    event_totals_query = (
+        select(
+            combined_events.c.kind,
+            func.sum(combined_events.c.total),
+            func.max(combined_events.c.latest),
+        )
+        .group_by(combined_events.c.kind)
+        .order_by(combined_events.c.kind)
+    )
+    event_totals = session.execute(event_totals_query).all()
+    for kind, count, _latest in event_totals:
+        sample("wgoctopus_events_total", {"kind": kind}, count or 0)
     # Narrow recency signal for failover outcomes. A counter sample exists only
     # after a kind has appeared, so increase() cannot see the first event; this
     # gauge is emitted as soon as the first row exists and carries its time.
     failover_outcome_kinds = ("failover.executed", "failover.failed", "failover.no_candidate")
     family("wgoctopus_failover_last_event_timestamp_seconds", "gauge",
            "Timestamp of the latest failover outcome event by kind; absent if none was recorded.")
-    for kind, latest in session.execute(
-            select(Event.kind, func.max(Event.ts))
-            .where(Event.kind.in_(failover_outcome_kinds))
-            .group_by(Event.kind).order_by(Event.kind)):
-        if latest is None:
+    for kind, _count, latest in event_totals:
+        if kind not in failover_outcome_kinds or latest is None:
             continue
         if isinstance(latest, str):
             latest = datetime.fromisoformat(latest)

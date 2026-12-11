@@ -107,6 +107,7 @@ S = {
     "settings.help.oidc_role_map": 'Mapping of OIDC groups to roles, e.g. group=admin,other=viewer. SSO is enabled only when this is set.',
     "settings.help.stats_retention_days": 'Peer statistics older than this are deleted.',
     "settings.help.revision_history_keep": 'How many configuration revisions are kept per node.',
+    "settings.help.events_retention_days": 'Audit events older than this are deleted in the background. Prometheus totals keep the pruned counts. 1-36500 days; changes apply on the next cleanup run.',
     "settings.help.ssh_keepalive_interval": 'Interval of SSH keepalive messages. 0 disables them.',
     "settings.help.ssh_keepalive_count": 'Missed SSH keepalives before the connection is dropped.',
     "settings.help.ssh_watchdog_interval": 'How often SSH connections are checked for liveness. 0 disables the check.',

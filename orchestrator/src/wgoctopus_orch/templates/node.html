@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, modal, data_table, form_actions, form_field, badge %}
+{% from "_components.html" import page_header, modal, data_table, form_actions, form_field, badge, timestamp %}
 {% block title %}{{ node.name }} - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(node.name) %}
@@ -42,12 +42,12 @@
     <div class="datagrid-item"><div class="datagrid-title">{{ t("nodes.connection") }}</div><div class="datagrid-content"><span title="{{ node.status_labels.connection_help }}">{{ badge(node.status_labels.connection) }}</span></div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("nodes.configuration") }}</div><div class="datagrid-content"><span title="{{ node.status_labels.config_help }}">{{ badge(node.status_labels.config) }}</span>{% if node.pinned %} {{ badge(t("node.pinned"), "warn") }}{% endif %}{% if node.status_labels.config_key == 'node.config.blocked' and can_provision %}<form method="post" action="/ui/nodes/{{ node.id }}/apply-dangerous" class="d-inline" data-confirm-form="{{ t('node.accept_dangerous_confirm') }}"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-sm">{{ t("node.accept_dangerous") }}</button></form>{% endif %}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.revision") }}</div><div class="datagrid-content">{{ node.observed.applied_revision if node.observed else "-" }} / {{ node.desired_revision if node.desired_revision is not none else "-" }}</div></div>
-    <div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_seen") }}</div><div class="datagrid-content">{% if node.observed and node.observed.last_seen_at %}<time data-relative-time="{{ node.observed.last_seen_at|iso_utc }}" title="{{ node.observed.last_seen_at|ts }}">{{ node.observed.last_seen_at|ts }}</time>{% else %}—{% endif %}</div></div>
+    <div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_seen") }}</div><div class="datagrid-content">{% if node.observed and node.observed.last_seen_at %}{{ timestamp(node.observed.last_seen_at) }}{% else %}—{% endif %}</div></div>
     {% if node.observed and node.observed.last_error %}<div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_error") }}</div><div class="datagrid-content text-danger">{{ node.observed.last_error }}</div></div>{% endif %}
 </div></div></div>
 <h2 class="mb-3">{{ t("node.addresses") }}</h2>
 <p class="text-secondary">{{ t("node.addresses_hint") }}</p>
-{% call data_table([t("node.address"), t("node.address_interface"), t("node.address_mode"), t("node.address_state"), t("node.address_gateway"), t("node.address_source"), t("common.actions")]) %}
+{% call data_table([t("node.address"), t("node.address_interface"), t("node.address_mode"), t("node.address_state"), t("node.address_gateway"), t("node.address_source"), t("common.actions")], label=t("node.addresses")) %}
 {% for a in node.addresses %}
 <tr>
   <td data-label="{{ t('node.address') }}"><code>{{ a.address }}{% if a.prefix_len is not none %}/{{ a.prefix_len }}{% endif %}</code></td>
@@ -97,11 +97,11 @@
 </div></div>
 {% endif %}
 <h2 class="mb-3">{{ t("node.revisions") }}</h2>
-{% call data_table([t("node.revision"), t("node.revision_time"), t("node.revision_actor"), t("node.revision_reason"), t("node.revision_summary"), t("common.actions")]) %}
+{% call data_table([t("node.revision"), t("node.revision_time"), t("node.revision_actor"), t("node.revision_reason"), t("node.revision_summary"), t("common.actions")], label=t("node.revisions")) %}
 {% for revision in revisions %}
 <tr>
   <td data-label="{{ t('node.revision') }}">{{ revision.revision }}</td>
-  <td data-label="{{ t('node.revision_time') }}"><time title="{{ revision.created_at|ts }}">{{ revision.created_at|ts }}</time></td>
+  <td data-label="{{ t('node.revision_time') }}">{{ timestamp(revision.created_at) }}</td>
   <td data-label="{{ t('node.revision_actor') }}">{{ revision.actor }}</td>
   <td data-label="{{ t('node.revision_reason') }}">{{ revision.reason }}</td>
   <td data-label="{{ t('node.revision_summary') }}">{{ revision.summary|length }} {{ t("node.changes") }}</td>
@@ -115,8 +115,8 @@
 {% if diff_revision is not none %}
 <h3>{{ t("node.diff_title", revision=diff_revision) }}</h3>
 {% if diff_changes is none %}<p>{{ t("node.revision_missing") }}</p>{% elif diff_changes %}
-{% call data_table([t("node.diff_path"), t("node.diff_before"), t("node.diff_after")]) %}
-{% for change in diff_changes %}<tr><td>{{ change.path }}</td><td><code>{{ change.before|tojson }}</code></td><td><code>{{ change.after|tojson }}</code></td></tr>{% endfor %}
+{% call data_table([t("node.diff_path"), t("node.diff_before"), t("node.diff_after")], label=t("node.diff_title", revision=diff_revision)) %}
+{% for change in diff_changes %}<tr><td data-label="{{ t('node.diff_path') }}">{{ change.path }}</td><td data-label="{{ t('node.diff_before') }}"><code>{{ change.before|tojson }}</code></td><td data-label="{{ t('node.diff_after') }}"><code>{{ change.after|tojson }}</code></td></tr>{% endfor %}
 {% endcall %}
 {% else %}<p>{{ t("node.no_changes") }}</p>{% endif %}
 {% endif %}
@@ -139,12 +139,12 @@
 </div></div>
 <div id="action-result"></div>
 {% endif %}
-{% call data_table([t("node.job"), t("node.state"), t("node.started"), t("node.finished"), t("node.error")]) %}
+{% call data_table([t("node.job"), t("node.state"), t("node.started"), t("node.finished"), t("node.error")], label=t("node.provisioning")) %}
   {% for j in jobs %}
   <tr>
     <td data-label="{{ t('node.job') }}">{% if can_provision %}<a href="/ui/jobs/{{ j.id }}">#{{ j.id }}</a>{% else %}#{{ j.id }}{% endif %}</td>
     <td data-label="{{ t('node.state') }}">{{ badge(j.state, state_class.get(j.state, 'bad')) }}</td>
-    <td data-label="{{ t('node.started') }}">{{ j.started_at|ts }}</td><td data-label="{{ t('node.finished') }}">{{ j.finished_at|ts }}</td><td data-label="{{ t('node.error') }}">{{ j.error or "" }}</td>
+    <td data-label="{{ t('node.started') }}">{{ timestamp(j.started_at) }}</td><td data-label="{{ t('node.finished') }}">{{ timestamp(j.finished_at) }}</td><td data-label="{{ t('node.error') }}">{{ j.error or "" }}</td>
   </tr>
   {% else %}<tr><td data-label="{{ t('node.job') }}" colspan="5" class="text-secondary">{{ t("node.never_provisioned") }}</td></tr>{% endfor %}
 {% endcall %}

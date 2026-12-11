@@ -3,14 +3,16 @@
 Pages authenticate with the session cookie only (never the static bearer token) and
 never expose /v1 to cookie sessions; they call the same service functions as the API.
 """
+import base64
+import binascii
 import ipaddress
 import json
 import os
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 import qrcode
 from fastapi import HTTPException, Request
@@ -19,7 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from qrcode.image.svg import SvgPathImage
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
 
 from . import (
@@ -109,12 +111,16 @@ def nav_items(role):
     if role == "admin":
         items.append(("/ui/agent-images", t("agent_images.title")))
         items.append(("/ui/api-tokens", t("py.nav_api_tokens")))
+        items.append(("/ui/events", t("py.nav_events")))
         items.append(("/ui/ssh-keys", t("py.nav_ssh_keys")))
         items.append(("/ui/settings", t("py.nav_settings")))
     return items
 
 
 LIST_PAGE = 50
+EVENT_PAGE = 100
+EVENT_PERIOD_DAYS = {"1d": 1, "7d": 7, "30d": 30}
+EVENT_PERIODS = ("1d", "7d", "30d", "all")
 FAILOVER_STATES = ("pending", "executed", "rejected", "expired", "cancelled", "failed")
 REQUEST_STATES = ("pending", "approved", "declined")
 STATE_CLASS = {"IN_SYNC": "ok", "SYNCING": "warn", "BLOCKED_PINNED": "warn",
@@ -296,6 +302,30 @@ def event_view(session, event):
     description = t(key, **values) if key else t("events.unknown", kind=kind)
     return {"ts": event.ts, "kind": kind, "description": description,
             "subject": resolved, "subject_url": url}
+
+
+def event_cursor(event):
+    """Opaque keyset cursor: full timestamp precision plus the id tie-breaker."""
+    raw = json.dumps([as_utc(event.ts).isoformat(), event.id], separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+
+def parse_event_cursor(value):
+    if not value or len(value) > 128:
+        return None
+    try:
+        padded = value + "=" * (-len(value) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded))
+        if not isinstance(payload, list) or len(payload) != 2:
+            return None
+        raw_ts, ident = payload
+        if not isinstance(raw_ts, str) or not isinstance(ident, int) or isinstance(ident, bool):
+            return None
+        if not 1 <= ident <= 2**63 - 1:
+            return None
+        return as_utc(datetime.fromisoformat(raw_ts)), ident
+    except (ValueError, TypeError, OverflowError, binascii.Error, json.JSONDecodeError):
+        return None
 
 
 def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instances, instance_view, peers_page, ops,
@@ -778,6 +808,39 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         info, denied = check(request, "user", page=False)
         return denied or render("_status.html", request, info, **dashboard_data(info))
 
+    # events: admin-only audit history, keyset paginated on (ts, id)
+    def events_data(request):
+        period = request.query_params.get("period", "all")
+        if period not in EVENT_PERIODS:
+            period = "all"
+        cursor = parse_event_cursor(request.query_params.get("cursor"))
+        retention_days = live.events_retention_days if live is not None else 7
+        with sessions() as s:
+            query = select(Event)
+            days = EVENT_PERIOD_DAYS.get(period)
+            if days is not None:
+                query = query.where(Event.ts >= datetime.now(UTC) - timedelta(days=days))
+            if cursor is not None:
+                ts, ident = cursor
+                query = query.where(tuple_(Event.ts, Event.id) < (ts, ident))
+            rows = list(s.scalars(
+                query.order_by(Event.ts.desc(), Event.id.desc()).limit(EVENT_PAGE + 1)
+            ))
+            has_more = len(rows) > EVENT_PAGE
+            rows = rows[:EVENT_PAGE]
+            events = [event_view(s, event) for event in rows]
+        next_url = None
+        if has_more and rows:
+            next_url = "/ui/events?" + urlencode({"period": period, "cursor": event_cursor(rows[-1])})
+        return {"events": events, "period": period, "periods": EVENT_PERIODS,
+                "retention_days": retention_days, "next_url": next_url,
+                "has_cursor": cursor is not None}
+
+    @app.get("/ui/events", include_in_schema=False)
+    def events_page(request: Request):
+        info, denied = check(request, "admin")
+        return denied or render("events.html", request, info, **events_data(request))
+
     # nodes
     def nodes_data():
         with sessions() as s:
@@ -1237,12 +1300,16 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             obfuscation = json.loads(form["obfuscation_json"]) if form.get("obfuscation_json") else None
             if obfuscation is not None and any(f["severity"] == "error" for f in _awg_findings(obfuscation, version, mtu)):
                 raise ValueError
+            client_dns = str(form.get("client_dns", "")).strip() or None
+            if client_dns:
+                client_dns = service.validate_client_dns(client_dns)
             with sessions.begin() as s:
                 instance = service.create_instance(
                     s, name, port,
                     str(form.get("address", "")).strip(),
                     obfuscation=obfuscation, mtu=mtu, awg_version=version,
                     endpoint_host=str(form.get("endpoint_host", "")).strip() or None,
+                    client_dns=client_dns,
                     crypto=crypto,
                 )
                 ident = instance.id

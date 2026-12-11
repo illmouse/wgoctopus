@@ -38,6 +38,7 @@ from . import (
     agent_images,
     api_tokens,
     bootstrap,
+    bot_notifications,
     key_rotation,
     service,
     settings_api,
@@ -58,6 +59,7 @@ from .device_stats import (
     peer_snapshot_is_stale,
     stored_peer_stats,
 )
+from .events_retention import retention_loop
 from .failover import FailoverError, build_failover
 from .health import HealthChecker
 from .keystore import DeferredCrypto, data_dir_for, load_crypto
@@ -147,6 +149,17 @@ class DecisionIn(Strict):
 class ApproveIn(DecisionIn):
     default_limit: int = Field(default=3, ge=-1)
     instance_ids: list[int] | None = None
+
+
+class NotificationAckIn(Strict):
+    attempts: int = Field(ge=0)
+    ok: bool
+    error: str | None = None
+    permanent: bool = False
+
+
+class NotificationReplayIn(Strict):
+    request_id: int
 
 class RefsIn(Strict):
     refs: list[tuple[int, int]]
@@ -574,6 +587,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             else:
                 app.state.alerts = None
             stop = asyncio.Event()
+            retention_task = asyncio.create_task(
+                retention_loop(stop, sessions, lambda: alert_settings.events_retention_days))
             task = asyncio.create_task(app.state.reconciler.run(stop)) if app.state.reconciler else None
             transport_factory = getattr(app.state.reconciler, "transport_factory", None)
             health_checker = (HealthChecker(sessions, transport_factory, alert_settings)
@@ -617,6 +632,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             service.set_revision_keep_source(None)
             if 'stop' in locals():
                 stop.set()
+            if 'retention_task' in locals() and retention_task:
+                await retention_task
             if 'bot_task' in locals() and bot_task:
                 bot_task.cancel()
                 try:
@@ -2397,8 +2414,11 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         return request_json(r)
 
     @app.post("/v1/requests/{ident}/approve", dependencies=[Depends(auth)])
-    def approve_request(ident: int, body: ApproveIn, s: Session = Depends(db)):
-        r=user_call(users.approve_request,s,ident,body.admin_tg_id,body.admin_username,body.default_limit,body.instance_ids)
+    def approve_request(ident: int, body: ApproveIn,
+                        x_wgoctopus_notify: str | None = Header(default=None),
+                        s: Session = Depends(db)):
+        notify = bot_notifications.notify_for_approval(x_wgoctopus_notify, body.admin_tg_id)
+        r=user_call(users.approve_request,s,ident,body.admin_tg_id,body.admin_username,body.default_limit,body.instance_ids,notify)
         return request_json(r)
 
     @app.post("/v1/requests/{ident}/decline", dependencies=[Depends(auth)])
@@ -2408,5 +2428,46 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     @app.put("/v1/requests/{ident}/refs", dependencies=[Depends(auth)])
     def request_refs(ident: int, body: RefsIn, s: Session = Depends(db)):
         return request_json(user_call(users.set_request_refs,s,ident,body.refs))
+
+    @app.post("/v1/bot/notifications/claim", dependencies=[Depends(auth)])
+    def bot_claim_notifications(limit: int = Query(1, ge=1, le=10), s: Session = Depends(db)):
+        rows = bot_notifications.claim(s, limit)
+        s.commit()  # the lease must be durable before the bot may send
+        return [dict(id=r.id, tg_id=r.tg_id, username=r.username, language=r.language,
+                     kind=r.kind, payload=r.payload, attempts=r.attempts)
+                for r in rows]
+
+    @app.post("/v1/bot/notifications/{ident}/ack", dependencies=[Depends(auth)])
+    def bot_notification_ack(ident: int, body: NotificationAckIn, s: Session = Depends(db)):
+        r, applied = bot_notifications.acknowledge(
+            s, ident, body.attempts, ok=body.ok, error=body.error, permanent=body.permanent,
+        )
+        if not r: raise HTTPException(404, detail={"error":"not_found","detail":"notification not found"})
+        if not applied:
+            raise HTTPException(409, detail={"error":"stale","detail":"notification lease changed"})
+        s.commit()
+        return {"id": r.id, "status": r.status}
+
+    @app.post("/v1/bot/notifications/replay", dependencies=[Depends(auth)])
+    def bot_notification_replay(body: NotificationReplayIn, s: Session = Depends(db)):
+        r = s.get(UserRequest, body.request_id)
+        if not r: raise HTTPException(404, detail={"error":"not_found","detail":"request not found"})
+        if r.type != "access" or r.status != "approved":
+            raise HTTPException(409, detail={"error":"conflict","detail":"only approved access requests can be notified"})
+        # Only requests approved by the Web UI (no Telegram admin) with matching
+        # audit evidence can be replayed. Events retention may have pruned it.
+        if r.admin_id is not None or not bot_notifications.has_web_approval_evidence(s, r):
+            raise HTTPException(409, detail={"error":"conflict","detail":"no Web UI approval evidence"})
+        username = users._request_username(r)
+        user = s.scalar(select(User).where(User.tg_id == r.tg_id))
+        if user is None or user.status != "enabled" or user.username != username:
+            raise HTTPException(409, detail={"error":"conflict","detail":"applicant is not an active Telegram user"})
+        row = bot_notifications.enqueue_access_approved(
+            s, r, limit=user.config_limit, language=user.language,
+        )
+        if row is None:
+            raise HTTPException(409, detail={"error":"conflict","detail":"notification could not be scheduled"})
+        s.commit()
+        return {"id": row.id, "status": row.status}
 
     return app
