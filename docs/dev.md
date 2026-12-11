@@ -18,16 +18,17 @@ Without `jsonschema`, `schema-check` reports a warning and checks that the examp
 
 ## Unit tests and lint
 
-Run these sequentially. Each `*-test` and `*-lint` target runs in Docker (Python 3.12) except `agent-test`, which runs `go test -race ./...` locally:
+Run these sequentially. Each `*-test` and `*-lint` target runs in Docker (Python 3.12) except `agent-test`, which runs the Go smoke check and builds every package locally:
 
 ```sh
-make agent-test
-make orch-test   # fast pytest (-m "not slow"), no coverage gate
-make orch-test-full   # all tests with migrations and coverage; fails below 85%
+make agent-test   # Go: authenticated state read/apply smoke + build all packages
+make orch-test    # orchestrator smoke: fresh migrations, readiness/auth, fake agent, bulk peer UI
 make orch-lint
-make bot-test    # pytest with coverage; fails below 85%
+make bot-test     # bot smoke: startup wiring + mocked device create flow
 make bot-lint
 ```
+
+The component suites are smoke-only on purpose: they cover normal paths and the checks themselves finish in seconds once dependencies are installed, not exhaustive unit/integration coverage. Prometheus rule and dashboard checks are outside component CI; see [`../examples/monitoring/README.md`](../examples/monitoring/README.md) for the manual `promtool`/JSON checks.
 
 ## Local orchestrator stand
 

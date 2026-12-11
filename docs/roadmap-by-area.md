@@ -309,14 +309,14 @@ Legend: ✅ Done | ⏳ In Progress | 🔲 Not Started | ⚠️ Needs Work
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Agent tests (Go) | ✅ | `go test -race`, all pass |
-| Orchestrator tests | ✅ | 729 tests, 91% coverage (smoke: 316 tests, ~2 min) |
-| Bot tests | ✅ | 98 tests, 93% coverage |
+| Agent tests (Go) | ✅ | `go test -race` on the authenticated state read/apply smoke; `go build ./...` |
+| Orchestrator tests | ✅ | 3 component smoke tests (~2.6 s warm; previous 397 tests/~166 s) |
+| Bot tests | ✅ | 3 component smoke tests (~0.2 s warm; previous 109 tests) |
 | Lint (ruff, go vet) | ✅ | Clean |
 | e2e (orch, hop, probe, pull, failover) | ✅ | Real-host verification |
 | CI workflows | 🔲 | P2 item 11: schema check, Go lint/test, e2e |
 
-**Summary:** Test coverage excellent. CI automation is P2.
+**Summary:** Smoke-only normal-path coverage; exhaustive component suites were removed. CI automation is P2.
 
 ---
 

@@ -14,9 +14,9 @@
 </div>
 {% endmacro %}
 
-{% macro data_table(columns, body_id=none) %}
+{% macro data_table(columns, body_id=none, select_all=none) %}
 <div class="card"><div class="table-responsive"><table class="table table-vcenter card-table data-table">
-  <thead><tr>{% for column in columns %}<th scope="col">{{ column }}</th>{% endfor %}</tr></thead>
+  <thead><tr>{% if select_all %}<th scope="col" class="w-1"><input class="form-check-input" type="checkbox" data-select-all="{{ '#' ~ body_id }}" aria-label="{{ select_all }}"></th>{% endif %}{% for column in columns %}<th scope="col">{{ column }}</th>{% endfor %}</tr></thead>
   <tbody{% if body_id %} id="{{ body_id }}"{% endif %}>{% if caller is defined %}{{ caller() }}{% endif %}</tbody>
 </table></div></div>
 {% endmacro %}
@@ -50,5 +50,22 @@
 {% endmacro %}
 
 {% macro last_seen(value) %}{% if value %}<div class="text-secondary small">{{ value|ts }} · <time data-relative-time="{{ value|iso_utc }}">{{ value|ts }}</time></div>{% endif %}{% endmacro %}
+
+{% macro peer_row(peer, can_operate, selectable=true) %}
+{% set online = peer.online|default(false) %}{% set stale = peer.stale|default(false) %}
+{% set handshake = peer.latest_handshake_at|default(none) %}
+<tr>
+  {% if selectable and can_operate %}<td data-label="{{ t('peer.select_row', name=peer.name) }}"><input class="form-check-input" type="checkbox" name="peer_ids" value="{{ peer.id }}" data-row-select aria-label="{{ t('peer.select_row', name=peer.name) }}"></td>{% endif %}
+  <td data-label="{{ t('peer.name') }}"><a href="/ui/peers/{{ peer.id }}">{{ peer.name }}</a></td><td data-label="{{ t('peer.owner') }}">{{ peer.owner or "—" }}</td><td data-label="{{ t('peer.address') }}"><code>{{ peer.allowed_ip }}</code></td>
+  <td data-label="{{ t('peer.status') }}">{{ badge(t("peer.enabled") if peer.enabled else t("peer.disabled"), 'ok' if peer.enabled else 'muted') }}{% if not peer.has_private_key %} {{ badge(t("peer.no_private_key"), 'warn') }}{% endif %}</td>
+  <td data-label="{{ t('devices.online') }}">{{ badge(t("devices.stale") if stale else t("devices.online") if online else t("devices.offline"), 'muted' if stale else 'ok' if online else 'muted') }}</td>
+  <td data-label="{{ t('devices.handshake') }}">{{ handshake|age }}{{ last_seen(handshake) }}</td><td data-label="{{ t('devices.rx') }}">{{ peer.rx_total|default(0)|bytes }}</td><td data-label="{{ t('devices.tx') }}">{{ peer.tx_total|default(0)|bytes }}</td>
+  <td data-label="{{ t('peer.created_label') }}"><time data-relative-time="{{ peer.created_at|iso_utc }}" title="{{ peer.created_at|ts }}">{{ peer.created_at|ts }}</time></td><td data-label="{{ t('common.actions') }}"><div class="row-actions">
+  {% if can_operate %}<button type="button" class="btn btn-sm" hx-post="/ui/peers/{{ peer.id }}/enabled?value={{ 'false' if peer.enabled else 'true' }}" hx-target="#peer-add-result">{{ t("peer.disable") if peer.enabled else t("peer.enable") }}</button>
+  {% if peer.has_private_key %}<a class="btn btn-sm" href="/ui/peers/{{ peer.id }}/config" download>{{ t("peer.download_config") }}</a>{% else %}<button type="button" class="btn btn-sm" hx-post="/ui/peers/{{ peer.id }}/reissue" hx-target="#peer-add-result" data-toast-success="{{ t('peer.reissued') }}">{{ t("peer.reissue") }}</button>{% endif %}
+  {% call row_menu(t("common.more")) %}<a href="/ui/peers/{{ peer.id }}">{{ t("peer.details") }}</a><button type="button" data-copy-config="/ui/peers/{{ peer.id }}/config">{{ t("peer.copy_config") }}</button><button type="button" data-show-qr="/ui/peers/{{ peer.id }}/qr" aria-label="{{ t('peer.show_qr_for', name=peer.name) }}">{{ t("peer.qr_code") }}</button>
+  <button type="button" class="text-danger" hx-post="/ui/peers/{{ peer.id }}/delete" hx-target="closest tr" hx-swap="delete" hx-confirm="{{ t('peer.delete_confirm', name=peer.name) }}" data-toast-success="{{ t('peer.deleted') }}">{{ t("common.delete") }}</button>{% endcall %}{% endif %}</div></td>
+</tr>
+{% endmacro %}
 
 {% macro row_menu(label) %}<details class="row-menu"><summary class="btn btn-sm" aria-label="{{ label }}" title="{{ label }}">&#8943;</summary><div class="row-menu-panel">{% if caller is defined %}{{ caller() }}{% endif %}</div></details>{% endmacro %}

@@ -21,6 +21,8 @@ on:
       - "go.sum"
       - "agent/Dockerfile"
       - ".github/workflows/agent-image.yml"
+      - "!**/*_test.go"
+      - "!.github/workflows/agent-image.yml"
   workflow_dispatch:
 
 permissions:

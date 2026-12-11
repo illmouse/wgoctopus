@@ -54,6 +54,7 @@ from .models import (
     Placement,
     Probe,
     SshKey,
+    User,
     UserInstanceAccess,
     UserRequest,
     WebAccount,
@@ -1163,9 +1164,15 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         with sessions.begin() as s:
             service._event(s, kind, info.username, data)
 
+    def audit_many(kind, info, rows):
+        with sessions.begin() as s:
+            for data in rows:
+                service._event(s, kind, info.username, data)
+
     def run(op, *args, **kwargs):
         """Run an API operation in its own transaction; returns (result, error text)."""
         with sessions() as s:
+            _begin_sqlite_outer_transaction(s)
             try:
                 result = op(s, *args, **kwargs)
                 s.commit()
@@ -1679,10 +1686,15 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 node_names = {n["id"]: n["name"] for n in all_nodes}
                 access_users = service_users.list_instance_access_users(s, instance_id)
                 access_candidates = service_users.list_users(s)
+        try:
+            deleted = int(request.query_params.get("deleted") or 0)
+        except ValueError:
+            deleted = 0
+        notice = t("peer.bulk_deleted", count=deleted) if deleted > 0 else None
         return render("instance.html", request, info, instance=instance, peers=peers, total=total, offset=offset, page_size=PEER_PAGE,
                       node_names=node_names, can_operate=webauth.has_role(info.role, "operator"),
                       can_create=webauth.has_role(info.role, "admin"), available_nodes=all_nodes,
-                      access_users=access_users, access_candidates=access_candidates,
+                      access_users=access_users, access_candidates=access_candidates, notice=notice,
                       obfuscation_json=json.dumps({k: v for k, v in instance["obfuscation"].items()
                                                    if k != "header_protection_key_set"}, indent=2))
 
@@ -1771,10 +1783,52 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         if error:
             return render("_error.html", request, info, text=error)
         audit("web.peer_add", info, {"instance_id": instance_id, "peer_id": result["id"]})
-        response = render("_peer_row_created.html", request, info, peer=result)
+        response = render("_peer_row_created.html", request, info, peer=result,
+                          can_operate=webauth.has_role(info.role, "operator"))
         response.headers.update({"HX-Retarget": "#peer-rows", "HX-Reswap": "afterbegin",
                                  "HX-Trigger": "peerAdded"})
         return response
+
+    @app.post("/ui/instances/{instance_id}/peers/delete", include_in_schema=False)
+    async def peers_bulk_delete(instance_id: int, request: Request):
+        info, denied = check(request, "user", page=False)
+        if denied:
+            return denied
+        if info.role == "viewer":
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        form = parse_qs((await request.body()).decode("utf-8", "replace"))
+        flat = {key: values[0] for key, values in form.items()}
+        if not valid_csrf(request, info, flat):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            peer_ids = [int(value) for value in form.get("peer_ids", [])]
+            offset = max(int(flat.get("offset") or 0), 0)
+        except ValueError:
+            return message(request, info, 400, t("py.invalid_peer_selection"))
+        if not peer_ids:
+            return message(request, info, 400, t("peer.bulk_none_selected"))
+        result, error = run(ops.remove_peers, instance_id, peer_ids,
+                            info.username if info.role == "user" else None)
+        if error:
+            return message(request, info, 404 if error == "unknown peer" else 400, error)
+        peer_ids, node_ids = result
+        audit_many("web.peer_delete", info, [{"peer_id": peer_id} for peer_id in peer_ids])
+        if kick:
+            kick(node_ids)
+        with sessions() as s:
+            total_query = select(func.count(Peer.id)).where(
+                Peer.instance_id == instance_id,
+                Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery(),
+            )
+            if info.role == "user":
+                user = service_users.get_user(s, info.username)
+                total_query = total_query.where(Peer.user_id == user.id)
+            total = s.scalar(total_query) or 0
+        last_offset = ((total - 1) // PEER_PAGE) * PEER_PAGE if total else 0
+        offset = min(offset, last_offset)
+        query = f"tab=peers&deleted={len(peer_ids)}" + (f"&offset={offset}" if offset else "")
+        return RedirectResponse(f"/ui/instances/{instance_id}?{query}", status_code=303,
+                                headers=SECURITY_HEADERS)
 
     def peer_permission(request, peer_id, *, write=False, page=False):
         info, denied = check(request, "user", write=write, page=page)

@@ -1,7 +1,8 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, form_field, form_actions, modal, badge, empty_state, last_seen, row_menu %}
+{% from "_components.html" import page_header, data_table, form_field, form_actions, modal, badge, empty_state, last_seen, row_menu, peer_row %}
 {% block title %}{{ instance.name }} - wgoctopus{% endblock %}
 {% block body %}
+{% if notice %}<div class="alert alert-success" role="status">{{ notice }}</div>{% endif %}
 {% call page_header(instance.name, instance.address ~ " · AWG " ~ instance.awg_version ~ " · " ~ total ~ " peers") %}<a class="btn" href="/ui/instances">{{ t("instance.all_instances") }}</a>{% if can_create %}<button type="button" class="btn btn-danger" data-open-dialog="delete-instance">{{ t("instance.delete_instance") }}</button>{% endif %}{% endcall %}
 {% if can_create %}{% call modal("delete-instance", t("instance.delete_title", name=instance.name)) %}<p>{{ t("instance.delete_restriction") }}</p><form method="post" action="/ui/instances/{{ instance.id }}/delete" class="dialog-danger" data-confirm-form="{{ t('instance.delete_confirm', name=instance.name) }}" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t('instance.deleted') }}"><div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="confirm" value="yes"><div class="dialog-actions"><button type="submit" class="btn btn-danger">{{ t("instance.delete_instance") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div></form>{% endcall %}{% endif %}
 <div class="btn-list mb-3" role="tablist" aria-label="{{ t('instance.sections') }}">
@@ -35,17 +36,20 @@
   </form>{% endcall %}{% endif %}
   <div id="peer-add-result" aria-live="polite"></div>
   <div class="mb-3">{% call form_field(t("peer.search_peers"), "peer-search") %}<input class="form-control" id="peer-search" type="search" placeholder="{{ t('peer.search_placeholder') }}" data-table-search="#peer-rows tr" aria-label="{{ t('peer.search_peers') }}">{% endcall %}</div>
-  {% call data_table([t("peer.name"), t("peer.owner"), t("peer.address"), t("peer.status"), t("devices.online"), t("devices.handshake"), t("devices.rx"), t("devices.tx"), t("peer.created_label"), t("common.actions")], body_id="peer-rows") %}
-  {% for p in peers %}<tr><td data-label="{{ t('peer.name') }}"><a href="/ui/peers/{{ p.id }}">{{ p.name }}</a></td><td data-label="{{ t('peer.owner') }}">{{ p.owner or "—" }}</td><td data-label="{{ t('peer.address') }}"><code>{{ p.allowed_ip }}</code></td><td data-label="{{ t('peer.status') }}">{{ badge(t("peer.enabled") if p.enabled else t("peer.disabled"), 'ok' if p.enabled else 'muted') }}{% if not p.has_private_key %} {{ badge(t("peer.no_private_key"), 'warn') }}{% endif %}</td>
-    <td data-label="{{ t('devices.online') }}">{{ badge(t("devices.stale") if p.stale else t("devices.online") if p.online else t("devices.offline"), 'muted' if p.stale else 'ok' if p.online else 'muted') }}</td>
-    <td data-label="{{ t('devices.handshake') }}">{{ p.latest_handshake_at|age }}{{ last_seen(p.latest_handshake_at) }}</td><td data-label="{{ t('devices.rx') }}">{{ p.rx_total|bytes }}</td><td data-label="{{ t('devices.tx') }}">{{ p.tx_total|bytes }}</td>
-    <td data-label="{{ t('peer.created_label') }}"><time data-relative-time="{{ p.created_at|iso_utc }}" title="{{ p.created_at|ts }}">{{ p.created_at|ts }}</time></td><td data-label="{{ t('common.actions') }}"><div class="row-actions">
-    {% if can_operate %}<button type="button" class="btn btn-sm" hx-post="/ui/peers/{{ p.id }}/enabled?value={{ 'false' if p.enabled else 'true' }}" hx-target="#peer-add-result">{{ t("peer.disable") if p.enabled else t("peer.enable") }}</button>
-    {% if p.has_private_key %}<a class="btn btn-sm" href="/ui/peers/{{ p.id }}/config" download>{{ t("peer.download_config") }}</a>{% else %}<button type="button" class="btn btn-sm" hx-post="/ui/peers/{{ p.id }}/reissue" hx-target="#peer-add-result" data-toast-success="{{ t('peer.reissued') }}">{{ t("peer.reissue") }}</button>{% endif %}
-    {% call row_menu(t("common.more")) %}<a href="/ui/peers/{{ p.id }}">{{ t("peer.details") }}</a><button type="button" data-copy-config="/ui/peers/{{ p.id }}/config">{{ t("peer.copy_config") }}</button><button type="button" data-show-qr="/ui/peers/{{ p.id }}/qr" aria-label="{{ t('peer.show_qr_for', name=p.name) }}">{{ t("peer.qr_code") }}</button>
-    <button type="button" class="text-danger" hx-post="/ui/peers/{{ p.id }}/delete" hx-target="closest tr" hx-swap="delete" hx-confirm="{{ t('peer.delete_confirm', name=p.name) }}" data-toast-success="{{ t('peer.deleted') }}">{{ t("common.delete") }}</button>{% endcall %}{% endif %}</div></td></tr>
-  {% else %}<tr><td data-label="{{ t('peer.name') }}" colspan="10">{{ empty_state(t("peer.no_peers"), t("peer.add_to_connect") if can_operate else t("peer.will_appear")) }}</td></tr>{% endfor %}
-  {% endcall %}<p class="d-flex gap-2 mt-3">{% if offset > 0 %}<a class="btn btn-sm" href="?offset={{ [offset - page_size, 0]|max }}">{{ t("instance.previous") }}</a>{% endif %}{% if offset + page_size < total %}<a class="btn btn-sm" href="?offset={{ offset + page_size }}">{{ t("instance.next") }}</a>{% endif %}</p>
+  {% if can_operate %}<form method="post" action="/ui/instances/{{ instance.id }}/peers/delete" data-peer-bulk
+        data-confirm-form="{{ t('peer.bulk_delete_confirm', count=0) }}"
+        data-confirm-template="{{ t('peer.bulk_delete_confirm', count='__COUNT__') }}"
+        data-selection-template="{{ t('peer.selected_count', count='__COUNT__') }}">
+    <input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="offset" value="{{ offset }}">
+    <div class="d-flex align-items-center gap-2 mb-2 flex-wrap">
+      <span class="text-secondary" data-selection-count aria-live="polite">{{ t("peer.selected_count", count=0) }}</span>
+      <button type="submit" class="btn btn-danger btn-sm" data-bulk-delete disabled>{{ t("peer.bulk_delete") }}</button>
+      <span class="text-secondary small">{{ t("peer.bulk_delete_scope") }}</span>
+    </div>
+  {% endif %}
+  {% call data_table([t("peer.name"), t("peer.owner"), t("peer.address"), t("peer.status"), t("devices.online"), t("devices.handshake"), t("devices.rx"), t("devices.tx"), t("peer.created_label"), t("common.actions")], body_id="peer-rows", select_all=t("peer.select_all") if can_operate else none) %}
+  {% for p in peers %}{{ peer_row(p, can_operate) }}{% else %}<tr><td data-label="{{ t('peer.name') }}" colspan="{{ 11 if can_operate else 10 }}">{{ empty_state(t("peer.no_peers"), t("peer.add_to_connect") if can_operate else t("peer.will_appear")) }}</td></tr>{% endfor %}
+  {% endcall %}{% if can_operate %}</form>{% endif %}<p class="d-flex gap-2 mt-3">{% if offset > 0 %}<a class="btn btn-sm" href="?offset={{ [offset - page_size, 0]|max }}">{{ t("instance.previous") }}</a>{% endif %}{% if offset + page_size < total %}<a class="btn btn-sm" href="?offset={{ offset + page_size }}">{{ t("instance.next") }}</a>{% endif %}</p>
 </section>
 {% if info.role != 'user' %}<section id="tab-obfuscation" role="tabpanel" class="tab-panel" data-ui-panel="obfuscation" hidden>
   <section class="card"><div class="card-header"><h2 class="card-title">{{ t("instance.obfuscation_parameters") }}</h2></div><div class="card-body"><div class="datagrid">{% for key, value in instance.obfuscation.items() if key != "header_protection_key_set" %}<div class="datagrid-item"><div class="datagrid-title">{{ key }}</div><div class="datagrid-content"><code>{{ value }}</code></div></div>{% endfor %}{% if instance.obfuscation.header_protection_key_set %}<div class="datagrid-item"><div class="datagrid-title">{{ t("instance.header_protection_key") }}</div><div class="datagrid-content">{{ badge(t("instance.header_protection_masked")) }}</div></div>{% endif %}</div></div></section>

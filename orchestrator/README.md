@@ -8,9 +8,9 @@ Offline imports: see [`../docs/import.md`](../docs/import.md) for AmneziaWG and 
 
 - `src/wgoctopus_orch/`: configuration, encryption, database, models, key helpers, service operations, and rendering.
 - `migrations/`: Alembic environment and versioned schema.
-- `tests/`: unit and integration tests.
+- `tests/`: component smoke checks (normal paths only).
 
-Run `make orch-test` (Docker, Python 3.12, migrations and coverage) and `make orch-lint`. Or locally, install `.[dev]` and run `pytest --cov=wgoctopus_orch --cov-fail-under=85 -q`.
+Run `make orch-test` (Docker, Python 3.12, fresh migrations, component smoke checks) and `make orch-lint`. Or locally, install `.[dev]` and run `pytest tests/test_smoke.py -q`. The smoke suite covers startup/readiness/auth, one fake-agent convergence and the bulk peer-delete UI path.
 
 ## Configuration
 

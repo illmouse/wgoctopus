@@ -1885,6 +1885,23 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if not service.remove_peer(s,ident,cipher): raise HTTPException(404,"unknown peer")
         kick(s,nodes)
 
+    def peer_bulk_remove_op(s,instance_id,peer_ids,username=None):
+        ids=list(dict.fromkeys(peer_ids))
+        if not ids: raise HTTPException(422,"no peers selected")
+        peers=list(s.scalars(select(Peer).where(Peer.id.in_(ids))).all())
+        by_id={p.id:p for p in peers}
+        if len(by_id) != len(ids): raise HTTPException(404,"unknown peer")
+        user=users.get_user(s,username) if username is not None else None
+        if username is not None and user is None: raise HTTPException(404,"unknown peer")
+        for ident in ids:
+            p=by_id[ident]
+            if p.instance_id != instance_id or p.owner == service.PROBE_OWNER: raise HTTPException(404,"unknown peer")
+            if user is not None and p.user_id != user.id: raise HTTPException(404,"unknown peer")
+        nodes=placed_nodes(s,instance_id)
+        for ident in ids:
+            if not service.remove_peer(s,ident,cipher): raise HTTPException(404,"unknown peer")
+        return ids,nodes
+
     @app.delete("/v1/peers/{ident}",dependencies=[Depends(auth)],status_code=204)
     def delete_peer(ident:int,s:Session=Depends(db)):
         peer_remove_op(s,ident); return Response(status_code=204)
@@ -2133,6 +2150,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 instances=lambda s: [inst(i, s) for i in s.scalars(select(Instance).order_by(Instance.name))],
                 instance_view=instance_view, peers_page=peers_page,
                 ops=SimpleNamespace(add_peer=add_peer_op, set_enabled=peer_enabled_op, remove_peer=peer_remove_op,
+                                    remove_peers=peer_bulk_remove_op,
                                     config=peer_config_op, switch=switch_op, failover=failover_op, approve=approve_op,
                                      decline=decline_op, bootstrap=bootstrap_file_op, reissue=peer_reissue_op,
                                      delete_instance=ui_delete_instance, delete_node=ui_delete_node, remove_placement=remove_placement_op),

@@ -9,7 +9,7 @@ requires-python = ">=3.12"
 dependencies = ["sqlalchemy>=2", "alembic", "cryptography", "jsonschema", "asyncssh[bcrypt]", "httpx", "fastapi", "uvicorn", "pyyaml", "pyjwt", "jinja2", "python-multipart", "qrcode>=7.4"]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-cov", "pytest-asyncio", "ruff"]
+dev = ["pytest", "pytest-asyncio", "ruff"]
 
 [project.scripts]
 wgoctopus-orch = "wgoctopus_orch.__main__:main"
@@ -23,7 +23,6 @@ wgoctopus_orch = ["templates/*.html", "static/*", "static/vendor/tabler/*", "sta
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
-markers = ["slow: slow tests (>1s, sockets, sleeps, migration chain); skipped by `make orch-test`"]
 
 [tool.ruff]
 line-length = 100

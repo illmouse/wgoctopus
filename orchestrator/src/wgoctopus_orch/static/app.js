@@ -22,12 +22,56 @@ document.querySelectorAll("[data-relative-time]").forEach((element) => {
   const [unit, size] = units.find(([, amount]) => Math.abs(seconds) >= amount) || ["second", 1];
   element.textContent = rtf.format(Math.round(seconds / size), unit);
 });
+const bulkUpdate = (form) => {
+  const boxes = [...form.querySelectorAll("input[data-row-select]")];
+  const visible = boxes.filter((box) => !box.closest("tr").hidden);
+  const selected = boxes.filter((box) => box.checked).length;
+  const count = form.querySelector("[data-selection-count]");
+  if (count && form.dataset.selectionTemplate) count.textContent = form.dataset.selectionTemplate.replace("__COUNT__", selected);
+  const button = form.querySelector("[data-bulk-delete]");
+  if (button) button.disabled = selected === 0;
+  const all = form.querySelector("[data-select-all]");
+  if (all) {
+    all.checked = visible.length > 0 && visible.every((box) => box.checked);
+    all.indeterminate = visible.some((box) => box.checked) && !all.checked;
+  }
+  if (form.dataset.confirmTemplate) form.dataset.confirmForm = form.dataset.confirmTemplate.replace("__COUNT__", selected);
+};
+const initPeerBulk = (root = document) => {
+  root.querySelectorAll("[data-peer-bulk]").forEach((form) => {
+    const body = form.querySelector("tbody");
+    if (body && !form.dataset.peerBulkObserved) {
+      new MutationObserver(() => bulkUpdate(form)).observe(body, { childList: true });
+      form.dataset.peerBulkObserved = "1";
+    }
+    bulkUpdate(form);
+  });
+};
+initPeerBulk();
+document.addEventListener("htmx:afterSwap", () => initPeerBulk());
+document.addEventListener("htmx:afterSettle", () => initPeerBulk());
+document.addEventListener("htmx:afterRequest", () => initPeerBulk());
+document.addEventListener("change", (event) => {
+  const form = event.target.closest("[data-peer-bulk]");
+  if (!form) return;
+  if (event.target.matches("[data-select-all]")) {
+    form.querySelectorAll("input[data-row-select]").forEach((box) => {
+      if (!box.closest("tr").hidden) box.checked = event.target.checked;
+    });
+  }
+  bulkUpdate(form);
+});
 document.addEventListener("input", (event) => {
   if (!event.target.matches("[data-table-search]")) return;
   const query = event.target.value.trim().toLocaleLowerCase();
   document.querySelectorAll(event.target.dataset.tableSearch).forEach((row) => {
     row.hidden = !row.textContent.toLocaleLowerCase().includes(query);
+    if (row.hidden) {
+      const box = row.querySelector("input[data-row-select]");
+      if (box) box.checked = false;
+    }
   });
+  document.querySelectorAll("[data-peer-bulk]").forEach(bulkUpdate);
 });
 function selectTab(name, updateUrl = true) {
   const tab = [...document.querySelectorAll("[data-ui-tab]")].find((item) => item.dataset.uiTab === name);
