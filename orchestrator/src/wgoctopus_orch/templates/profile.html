@@ -2,19 +2,27 @@
 {% from "_components.html" import page_header, form_field, badge %}
 {% block title %}{{ t("profile.title") }} - wgoctopus{% endblock %}
 {% block body %}
-{% call page_header(t("profile.title"), t("profile.description")) %}{% endcall %}
-<div class="row g-3">
-  <div class="col-12 col-lg-5">
-    <section class="card h-100"><div class="card-header"><h2 class="card-title">{{ t("profile.account") }}</h2></div>
-    <div class="card-body"><dl class="row mb-0 small">
-      <dt class="col-4">{{ t("profile.username") }}</dt>
-      <dd class="col-8"><code>{{ info.username }}</code></dd>
-      <dt class="col-4 mb-0">{{ t("profile.role") }}</dt>
-      <dd class="col-8 mb-0">{{ badge(info.role, "info") }}</dd>
-    </dl></div></section>
+{% call page_header(t("profile.title"), t("profile.description"), icon="profile") %}{% endcall %}
+<div class="row row-deck row-cards">
+  <div class="col-12 col-lg-4">
+    <section class="card"><div class="card-header"><h2 class="card-title">{{ t("profile.account") }}</h2></div>
+      <div class="card-body">
+        <div class="d-flex align-items-center gap-3">
+          <span class="avatar avatar-lg bg-primary-lt" aria-hidden="true">{{ info.username[:1]|upper }}</span>
+          <div class="text-break">
+            <div class="text-secondary">{{ t("profile.username") }}</div>
+            <div class="h2 mb-0">{{ info.username }}</div>
+          </div>
+        </div>
+      </div>
+      <div class="card-footer d-flex align-items-center gap-2">
+        <span class="text-secondary">{{ t("profile.role") }}</span>
+        {{ badge(info.role, "info") }}
+      </div>
+    </section>
   </div>
-  <div class="col-12 col-lg-7">
-    <section class="card h-100"><div class="card-header"><h2 class="card-title">{{ t("profile.preferences") }}</h2></div>
+  <div class="col-12 col-lg-8">
+    <section class="card"><div class="card-header"><h2 class="card-title">{{ t("profile.preferences") }}</h2></div>
     <div class="card-body">
     <p class="text-secondary">{{ t("profile.preferences_hint") }}</p>
     <div class="row g-3">

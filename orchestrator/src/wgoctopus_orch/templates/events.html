@@ -2,7 +2,7 @@
 {% from "_components.html" import page_header, data_table, empty_state, timestamp, table_toolbar with context %}
 {% block title %}{{ t("events.title") }} - wgoctopus{% endblock %}
 {% block body %}
-{% call page_header(t("events.title"), t("events.subtitle", days=retention_days)) %}{% endcall %}
+{% call page_header(t("events.title"), t("events.subtitle", days=retention_days), icon="activity") %}{% endcall %}
 {% set period_options = [] %}
 {% for option in periods %}{% set _ = period_options.append({"value": option, "label": t("events.period." ~ option)}) %}{% endfor %}
 {% set event_filters = [{"label": t("events.period"), "name": "period", "value": period, "options": period_options}] %}

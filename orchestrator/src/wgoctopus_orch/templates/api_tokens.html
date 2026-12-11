@@ -2,7 +2,7 @@
 {% from "_components.html" import page_header, data_table, form_field, form_actions, empty_state, timestamp, table_toolbar with context %}
 {% block title %}{{ t("api_tokens.title") }} - wgoctopus{% endblock %}
 {% block body %}
-{% call page_header(t("api_tokens.title"), t("api_tokens.description")) %}{% endcall %}
+{% call page_header(t("api_tokens.title"), t("api_tokens.description"), icon="settings") %}{% endcall %}
 {% if error %}<div class="alert alert-danger" role="alert">{{ error }}</div>{% endif %}
 {% if reveal %}<section class="card"><div class="card-header"><h2 class="card-title">{{ t("api_tokens.reveal_title") }}: {{ reveal.name }}</h2></div><div class="card-body">
 <p><code id="new-api-token">{{ reveal.token }}</code></p>

@@ -2,7 +2,7 @@
 {% from "_components.html" import page_header, data_table, form_field, modal, badge, empty_state, timestamp, table_toolbar with context %}
 {% block title %}Users - wgoctopus{% endblock %}
 {% block body %}
-{% call page_header(t("users.header"), t("users.subtitle")) %}{% if editable %}<button type="button" class="btn btn-primary" data-open-dialog="create-user">{{ t("users.add") }}</button>{% endif %}{% endcall %}
+{% call page_header(t("users.header"), t("users.subtitle"), icon="users") %}{% if editable %}<button type="button" class="btn btn-primary" data-open-dialog="create-user">{{ t("users.add") }}</button>{% endif %}{% endcall %}
 {% if editable %}
 {% call modal("create-user", t("users.create_title")) %}
 <form method="post" action="/ui/users/create" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("users.created") }}">

@@ -2,22 +2,20 @@
 {% from "_components.html" import page_header, badge, table_shell, help_tip %}
 {% block title %}{{ t("settings.title") }} - wgoctopus{% endblock %}
 {% block body %}
-{% call page_header(t("settings.title"), t("settings.description")) %}{% endcall %}
-<nav class="settings-sections" aria-label="{{ t('settings.sections') }}">
-  <ul class="nav nav-tabs">
-  {% for item in sections %}<li class="nav-item"><a class="nav-link{% if item.slug == section %} active{% endif %}" href="/ui/settings?section={{ item.slug }}"{% if item.slug == section %} aria-current="page"{% endif %}>{{ item.label }}</a></li>{% endfor %}
-  </ul>
+{% call page_header(t("settings.title"), t("settings.description"), icon="settings") %}{% endcall %}
+<nav class="settings-sections btn-list" aria-label="{{ t('settings.sections') }}">
+  {% for item in sections %}<a class="btn{% if item.slug == section %} btn-primary{% endif %}" href="/ui/settings?section={{ item.slug }}"{% if item.slug == section %} aria-current="page"{% endif %}>{{ item.label }}</a>{% endfor %}
 </nav>
 {% if error %}<div class="alert alert-danger" role="alert">{{ error }}</div>{% endif %}
 {% if notice %}<div class="alert alert-success" role="status">{{ notice }}</div>{% endif %}
 {% if section == "administration" %}
 <section class="card"><div class="card-header"><h2 class="card-title">{{ t("settings.admin.title") }}</h2></div>
-<div class="list-group list-group-flush">
+<div class="list-group list-group-flush list-group-hoverable">
 {% for link in admin_links %}
 <a class="list-group-item list-group-item-action" href="{{ link.href }}">
-  <div class="d-flex align-items-start justify-content-between gap-3">
-    <div><div class="fw-semibold">{{ link.title }}</div><div class="text-secondary small">{{ link.description }}</div></div>
-    {% if link.badge %}{{ badge(link.badge, link.badge_kind) }}{% endif %}
+  <div class="row g-2 align-items-start">
+    <div class="col-12 col-sm"><div class="fw-semibold">{{ link.title }}</div><div class="text-secondary small">{{ link.description }}</div></div>
+    {% if link.badge %}<div class="col-auto">{{ badge(link.badge, link.badge_kind) }}</div>{% endif %}
   </div>
 </a>
 {% endfor %}

@@ -2,7 +2,7 @@
 {% from "_components.html" import page_header, form_field, badge, last_seen, timestamp %}
 {% block title %}{{ peer.name }} - wgoctopus{% endblock %}
 {% block body %}
-{% call page_header(t("peer_card.title", name=peer.name), instance_name ~ " · " ~ peer.allowed_ip) %}<a class="btn" href="/ui/devices">{{ t("peer_card.back") }}</a><a class="btn" href="/ui/peers/{{ peer.id }}/config" download>{{ t("peer.download_config") }}</a><a class="btn" href="/ui/peers/{{ peer.id }}/qr" target="_blank" rel="noopener">{{ t("peer.qr_code") }}</a>{% endcall %}
+{% call page_header(t("peer_card.title", name=peer.name), instance_name ~ " · " ~ peer.allowed_ip, icon="devices") %}<a class="btn" href="/ui/devices">{{ t("peer_card.back") }}</a><a class="btn" href="/ui/peers/{{ peer.id }}/config" download>{{ t("peer.download_config") }}</a><a class="btn" href="/ui/peers/{{ peer.id }}/qr" target="_blank" rel="noopener">{{ t("peer.qr_code") }}</a>{% endcall %}
 <section class="card"><div class="card-header"><h2 class="card-title">{{ t("peer_card.info") }}</h2></div><div class="card-body"><div class="datagrid">
   <div class="datagrid-item"><div class="datagrid-title">{{ t("devices.instance") }}</div><div class="datagrid-content"><a href="/ui/instances/{{ peer.instance_id }}">{{ instance_name }}</a></div></div>
   <div class="datagrid-item"><div class="datagrid-title">{{ t("devices.owner") }}</div><div class="datagrid-content">{{ peer.owner or "—" }}</div></div>

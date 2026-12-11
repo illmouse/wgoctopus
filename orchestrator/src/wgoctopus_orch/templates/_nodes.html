@@ -1,5 +1,5 @@
-{% from "_components.html" import data_table, badge, timestamp, help_tip with context %}
-{% call data_table([
+{% from "_components.html" import table_shell, badge, timestamp, help_tip with context %}
+{% call table_shell([
   {"label": t("nodes.name"), "sort": "name", "type": "text"},
   {"label": t("nodes.kind"), "sort": "kind", "type": "text"},
   {"label": t("nodes.mode"), "sort": "mode", "type": "text"},
@@ -12,7 +12,7 @@
 ], body_id="node-rows", label=t("nodes.title"), sort="name", dir="asc") %}
   {% for n in nodes %}
   <tr data-connection="{{ n.status_labels.connection_key }}">
-    <td data-label="{{ t('nodes.name') }}"><a href="/ui/nodes/{{ n.id }}">{{ n.name }}</a></td>
+    <td data-label="{{ t('nodes.name') }}"><a class="fw-semibold" href="/ui/nodes/{{ n.id }}">{{ n.name }}</a></td>
     <td data-label="{{ t('nodes.kind') }}">{{ badge(n.kind) }}</td>
     <td data-label="{{ t('nodes.mode') }}">{{ n.mgmt_mode }}</td>
     <td data-label="{{ t('nodes.connection') }}" data-sort-value="{{ {'online': 0, 'auth_failed': 1}.get(n.status_labels.connection_key, 2) }}">{{ badge(n.status_labels.connection, 'ok' if n.status_labels.connection_key == 'online' else 'warn' if n.status_labels.connection_key == 'auth_failed' else 'muted') }} {{ help_tip(n.status_labels.connection_help, label=t('nodes.connection')) }}</td>
@@ -22,5 +22,5 @@
     <td data-label="{{ t('nodes.revision') }}">{{ n.observed.applied_revision if n.observed else "-" }} / {{ n.desired_revision if n.desired_revision is not none else "-" }}</td>
     <td data-label="{{ t('nodes.flags') }}">{% if n.protected %}{{ badge("protected", "warn") }}{% endif %}</td>
   </tr>
-  {% else %}<tr data-table-empty><td colspan="9"><div class="empty-state"><h2>{{ t("nodes.empty_title") }}</h2><p>{{ t("nodes.empty_description") }}</p></div></td></tr>{% endfor %}
+  {% else %}<tr data-table-empty><td colspan="9"><div class="empty"><p class="empty-title">{{ t("nodes.empty_title") }}</p><p class="empty-subtitle text-secondary">{{ t("nodes.empty_description") }}</p></div></td></tr>{% endfor %}
 {% endcall %}

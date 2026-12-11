@@ -1,13 +1,13 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, badge, empty_state, timestamp, table_toolbar, help_tip with context %}
+{% from "_components.html" import page_header, table_shell, badge, empty_state, timestamp, table_toolbar, help_tip with context %}
 {% block title %}{{ t("dashboard.page_title") }}{% endblock %}
 {% block body %}
-{% call page_header(t("dashboard.header"), t("dashboard.subtitle")) %}{% if info.role != 'user' %}<a class="btn" href="/ui/nodes">{{ t("dashboard.view_nodes") }}</a>{% endif %}<a class="btn btn-primary" href="/ui/instances">{{ t("dashboard.manage_instances") }}</a>{% endcall %}
-<div id="status" hx-get="/ui/fragments/status" hx-trigger="every 10s [!document.activeElement || !document.activeElement.closest('#status')]" hx-swap="innerHTML">
+{% call page_header(t("dashboard.header"), t("dashboard.subtitle"), icon="dashboard") %}{% if info.role != 'user' %}<a class="btn" href="/ui/nodes">{{ t("dashboard.view_nodes") }}</a>{% endif %}<a class="btn btn-primary" href="/ui/instances">{{ t("dashboard.manage_instances") }}</a>{% endcall %}
+<div id="status" class="gap-3" hx-get="/ui/fragments/status" hx-trigger="every 10s [!document.activeElement || !document.activeElement.closest('#status')]" hx-swap="innerHTML">
 {% include "_status.html" %}
 </div>
-<section aria-labelledby="dashboard-instances-title">
-  <h2 class="page-subtitle" id="dashboard-instances-title">{{ t("dashboard.instances") }}</h2>
+<section class="card" aria-labelledby="dashboard-instances-title">
+  <div class="card-header py-2"><h2 class="card-title" id="dashboard-instances-title">{{ t("dashboard.instances") }}</h2></div>
   {% set instance_columns = [
     {"label": t("instances.instance"), "sort": "name", "type": "text"},
     {"label": t("instances.state"), "sort": "state", "type": "enum"},
@@ -24,8 +24,10 @@
     {"value": "unassigned", "label": t("instances.unassigned")}
   ]}] %}
   {% set instance_sorts = [{"key": "name", "label": t("instances.instance")}, {"key": "state", "label": t("instances.state")}, {"key": "node", "label": t("instances.active_node")}, {"key": "peers", "label": t("instances.peers")}] %}
-  {{ table_toolbar("dashboard-instance-rows", t("instances.search_instances"), t("instances.search_placeholder"), filters=instance_filters, sort_columns=instance_sorts if info.role != 'user' else [instance_sorts[0], instance_sorts[1], instance_sorts[2]], sort="name", dir="asc", prefix="instances") }}
-  {% call data_table(instance_columns, body_id="dashboard-instance-rows", label=t("dashboard.instances"), sort="name", dir="asc") %}
+  <div class="card-body py-2">
+    {{ table_toolbar("dashboard-instance-rows", t("instances.search_instances"), t("instances.search_placeholder"), filters=instance_filters, sort_columns=instance_sorts if info.role != 'user' else [instance_sorts[0], instance_sorts[1], instance_sorts[2]], sort="name", dir="asc", prefix="instances") }}
+  </div>
+  {% call table_shell(instance_columns, body_id="dashboard-instance-rows", label=t("dashboard.instances"), sort="name", dir="asc", table_class="table-sm") %}
     {% for item in instances %}
     {% set status = item.dashboard_status %}
     <tr data-state="{{ 'active' if item.active_node_id else 'unassigned' }}">
@@ -38,8 +40,8 @@
   {% endcall %}
 </section>
 {% if info.role != 'user' %}
-<section aria-labelledby="dashboard-nodes-title">
-  <h2 class="page-subtitle" id="dashboard-nodes-title">{{ t("nodes.title") }}</h2>
+<section class="card" aria-labelledby="dashboard-nodes-title">
+  <div class="card-header py-2"><h2 class="card-title" id="dashboard-nodes-title">{{ t("nodes.title") }}</h2></div>
   {% set node_columns = [
     {"label": t("nodes.name"), "sort": "name", "type": "text"},
     {"label": t("nodes.connection"), "sort": "connection", "type": "enum"},
@@ -53,8 +55,10 @@
     {"value": "offline", "label": t("node.connection.offline")}
   ]}] %}
   {% set node_sorts = [{"key": "name", "label": t("nodes.name")}, {"key": "connection", "label": t("nodes.connection")}, {"key": "configuration", "label": t("nodes.configuration")}, {"key": "last_seen", "label": t("nodes.last_seen")}] %}
-  {{ table_toolbar("dashboard-node-rows", t("nodes.search"), t("nodes.search_placeholder"), filters=node_filters, sort_columns=node_sorts, sort="name", dir="asc", prefix="nodes") }}
-  {% call data_table(node_columns, body_id="dashboard-node-rows", label=t("nodes.title"), sort="name", dir="asc") %}
+  <div class="card-body py-2">
+    {{ table_toolbar("dashboard-node-rows", t("nodes.search"), t("nodes.search_placeholder"), filters=node_filters, sort_columns=node_sorts, sort="name", dir="asc", prefix="nodes") }}
+  </div>
+  {% call table_shell(node_columns, body_id="dashboard-node-rows", label=t("nodes.title"), sort="name", dir="asc", table_class="table-sm") %}
     {% for n in nodes %}
     <tr data-connection="{{ n.status_labels.connection_key }}">
       <td data-label="{{ t('nodes.name') }}"><a href="/ui/nodes/{{ n.id }}">{{ n.name }}</a></td>

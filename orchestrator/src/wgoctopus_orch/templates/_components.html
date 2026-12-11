@@ -1,10 +1,38 @@
-{% macro page_header(title, subtitle=none) %}
-<div class="page-header d-print-none">
-  <div class="row align-items-center g-2">
-    <div class="col"><h1 class="page-title">{{ title }}</h1>{% if subtitle %}<div class="text-secondary mt-1">{{ subtitle }}</div>{% endif %}</div>
-    {% if caller is defined %}<div class="col-12 col-sm-auto ms-sm-auto"><div class="btn-list">{{ caller() }}</div></div>{% endif %}
+{% set _ui_icon_paths = {
+  'activity': 'M3 12h4l3 8l4 -16l3 8h4',
+  'archive': 'M3 4m0 2a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v2a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2z M5 10v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-8 M10 14h4',
+  'dashboard': 'M4 13h6v-9h-6z M14 20h6v-9h-6z M14 4h6v3h-6z M4 17h6v3h-6z',
+  'devices': 'M13 16h-9a1 1 0 0 1 -1 -1v-8a1 1 0 0 1 1 -1h11a1 1 0 0 1 1 1v2 M7 20h5 M9 16v4 M17 11h3a1 1 0 0 1 1 1v7a1 1 0 0 1 -1 1h-3a1 1 0 0 1 -1 -1v-7a1 1 0 0 1 1 -1z M18.5 17h.01',
+  'logout': 'M14 8v-2a2 2 0 0 0 -2 -2h-6a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h6a2 2 0 0 0 2 -2v-2 M9 12h12l-3 -3 M21 12l-3 3',
+  'more': 'M5 12h.01 M12 12h.01 M19 12h.01',
+  'network': 'M12 5a2 2 0 1 0 0 -4a2 2 0 0 0 0 4z M5 21a2 2 0 1 0 0 -4a2 2 0 0 0 0 4z M19 21a2 2 0 1 0 0 -4a2 2 0 0 0 0 4z M12 5v6 M5 17v-2a4 4 0 0 1 4 -4h6a4 4 0 0 1 4 4v2',
+  'profile': 'M12 11a4 4 0 1 0 0 -8a4 4 0 0 0 0 8z M6 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2',
+  'requests': 'M9 5h-3a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-12a2 2 0 0 0 -2 -2h-3 M9 5a2 2 0 0 1 2 -2h2a2 2 0 0 1 0 4h-2a2 2 0 0 1 -2 -2z M9 12h6 M9 16h6',
+  'search': 'M10 10m-6 0a6 6 0 1 0 12 0a6 6 0 1 0 -12 0 M20 20l-6 -6',
+  'server': 'M3 4m0 2a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v2a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2z M3 14m0 2a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v2a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2z M7 7h.01 M7 17h.01',
+  'settings': 'M4 6h16 M4 12h16 M4 18h16 M8 4v4 M15 10v4 M10 16v4',
+  'users': 'M9 11a4 4 0 1 0 0 -8a4 4 0 0 0 0 8z M3 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2 M16 3.13a4 4 0 0 1 0 7.75 M21 21v-2a4 4 0 0 0 -3 -3.87'
+} %}
+{% macro ui_icon(name) %}
+{% if name in _ui_icon_paths %}
+<svg class="icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="{{ _ui_icon_paths[name] }}"/></svg>
+{% endif %}
+{% endmacro %}
+
+{% macro page_header(title, subtitle=none, icon=none) %}
+{% set actions %}{% if caller is defined %}{{ caller() }}{% endif %}{% endset %}
+<header class="page-header app-page-header d-print-none">
+  <div class="row align-items-center g-3">
+    <div class="col d-flex align-items-center gap-3">
+      {% if icon %}<span class="avatar bg-primary-lt">{{ ui_icon(icon) }}</span>{% endif %}
+      <div class="app-page-heading">
+        <h1 class="page-title">{{ title }}</h1>
+        {% if subtitle %}<p class="text-secondary mt-1 mb-0">{{ subtitle }}</p>{% endif %}
+      </div>
+    </div>
+    {% if actions|trim %}<div class="col-12 col-sm-auto ms-sm-auto"><div class="btn-list">{{ actions }}</div></div>{% endif %}
   </div>
-</div>
+</header>
 {% endmacro %}
 
 {% macro card(title=none) %}
@@ -16,7 +44,7 @@
 
 {% macro table_shell(columns, body_id=none, select_all=none, label=none, caption=none, sort=none, dir='asc', mode='local', table_class='', body=none) %}
 <div class="table-responsive" data-table-scroll tabindex="0" role="region" aria-label="{{ label or caption or t('common.table') }}">
-<table class="table table-vcenter card-table data-table{{ (' ' ~ table_class) if table_class else '' }}"{% if label %} aria-label="{{ label }}"{% endif %} data-table-mode="{{ mode }}" data-sort-key="{{ sort or '' }}" data-sort-dir="{{ dir }}">
+<table class="table table-vcenter table-hover card-table data-table{{ (' ' ~ table_class) if table_class else '' }}"{% if label %} aria-label="{{ label }}"{% endif %} data-table-mode="{{ mode }}" data-sort-key="{{ sort or '' }}" data-sort-dir="{{ dir }}">
   {% if caption %}<caption class="visually-hidden">{{ caption }}</caption>{% endif %}
   <thead><tr>{% if select_all %}<th scope="col" class="w-1">{{ select_all }}</th>{% endif %}{% for column in columns %}{% if column is mapping %}{% set head = column.label %}{% set align = column.align|default('') %}{% set sort_key = column.sort|default(none) %}{% set sort_type = column.type|default('text') %}{% else %}{% set head = column %}{% set align = '' %}{% set sort_key = none %}{% set sort_type = 'text' %}{% endif %}<th scope="col"{% if align %} class="text-{{ align }}{% if align == 'end' %} tnum{% endif %}"{% endif %}{% if sort_key %} data-sort-column="{{ sort_key }}"{% if sort == sort_key %} aria-sort="{{ 'ascending' if dir == 'asc' else 'descending' }}"{% endif %}{% endif %}>{% if sort_key %}{% set next_dir = 'desc' if sort == sort_key and dir == 'asc' else 'asc' %}{% if mode == 'server' %}<a class="table-sort" href="{{ request.url.remove_query_params(['offset', 'cursor']).include_query_params(sort=sort_key, dir=next_dir) }}" data-sort-link data-sort-key="{{ sort_key }}" aria-label="{{ t('table.sort_by', column=head) }}">{{ head }}<span class="table-sort-indicator" aria-hidden="true"></span></a>{% else %}<button type="button" class="table-sort" data-sort-key="{{ sort_key }}" data-sort-type="{{ sort_type }}" data-sort-index="{{ loop.index0 + (1 if select_all else 0) }}" aria-label="{{ t('table.sort_by', column=head) }}">{{ head }}<span class="table-sort-indicator" aria-hidden="true"></span></button>{% endif %}{% else %}{{ head }}{% endif %}</th>{% endfor %}</tr></thead>
   <tbody{% if body_id %} id="{{ body_id }}"{% endif %}>{% if caller is defined %}{{ caller() }}{% elif body is not none %}{{ body }}{% endif %}</tbody>
@@ -38,7 +66,10 @@
   {% for item in hidden %}<input type="hidden" name="{{ item.name }}" value="{{ item.value }}">{% endfor %}
   <div class="table-toolbar-field table-toolbar-search">
     <label class="form-label" for="{{ target }}-search">{{ search_label }}{% if help %} {{ help_tip(help) }}{% endif %}</label>
-    <input class="form-control" id="{{ target }}-search" type="search" name="{{ field_prefix }}q" value="{{ q }}" placeholder="{{ search_placeholder }}" autocomplete="off">
+    <div class="input-icon">
+      <span class="input-icon-addon">{{ ui_icon('search') }}</span>
+      <input class="form-control" id="{{ target }}-search" type="search" name="{{ field_prefix }}q" value="{{ q }}" placeholder="{{ search_placeholder }}" autocomplete="off">
+    </div>
   </div>
   {% for f in filters %}
   <div class="table-toolbar-field">
@@ -138,4 +169,4 @@
 </tr>
 {% endmacro %}
 
-{% macro row_menu(label) %}<details class="row-menu"><summary class="btn btn-sm" aria-label="{{ label }}" title="{{ label }}">&#8943;</summary><div class="row-menu-panel">{% if caller is defined %}{{ caller() }}{% endif %}</div></details>{% endmacro %}
+{% macro row_menu(label) %}<details class="row-menu"><summary class="btn btn-sm btn-icon" aria-label="{{ label }}" title="{{ label }}">{{ ui_icon('more') }}</summary><div class="row-menu-panel">{% if caller is defined %}{{ caller() }}{% endif %}</div></details>{% endmacro %}

@@ -2,7 +2,7 @@
 {% from "_components.html" import page_header, card, badge, timestamp %}
 {% block title %}{{ t("bootstrap.title") }} - wgoctopus{% endblock %}
 {% block body %}
-{% call page_header(t("bootstrap.title"), t("bootstrap.description")) %}
+{% call page_header(t("bootstrap.title"), t("bootstrap.description"), icon="archive") %}
 {% if boot.configured and can_apply %}
 <div class="btn-list">
 <button type="button" class="btn" hx-post="/ui/bootstrap/apply?dry_run=true" hx-target="#bootstrap-result">{{ t("bootstrap.dry_run") }}</button>

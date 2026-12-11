@@ -2,7 +2,7 @@
 {% from "_components.html" import page_header, form_field, form_actions, table_toolbar with context %}
 {% block title %}{{ t("nodes.title") }} - wgoctopus{% endblock %}
 {% block body %}
-{% call page_header(t("nodes.add") if create_only else t("nodes.title"), t("nodes.description")) %}
+{% call page_header(t("nodes.add") if create_only else t("nodes.title"), t("nodes.description"), icon="server") %}
 {% if can_create and not create_only %}<a class="btn btn-primary" href="/ui/nodes/new">{{ t("nodes.add") }}</a>{% endif %}
 {% endcall %}
 {% if create_only and can_create %}
@@ -47,9 +47,13 @@
   {"value": "offline", "label": t("node.connection.offline")}
 ]}] %}
 {% set node_sorts = [{"key": "name", "label": t("nodes.name")}, {"key": "kind", "label": t("nodes.kind")}, {"key": "mode", "label": t("nodes.mode")}, {"key": "connection", "label": t("nodes.connection")}, {"key": "configuration", "label": t("nodes.configuration")}, {"key": "agent", "label": t("nodes.agent_version")}, {"key": "last_seen", "label": t("nodes.last_seen")}] %}
-{{ table_toolbar("node-rows", t("nodes.search"), t("nodes.search_placeholder"), filters=node_filters, sort_columns=node_sorts, sort="name", dir="asc") }}
-<div hx-get="/ui/fragments/nodes" hx-trigger="every 10s" hx-swap="innerHTML">
-{% include "_nodes.html" %}
+<div class="card">
+  <div class="card-body">
+    {{ table_toolbar("node-rows", t("nodes.search"), t("nodes.search_placeholder"), filters=node_filters, sort_columns=node_sorts, sort="name", dir="asc") }}
+  </div>
+  <div hx-get="/ui/fragments/nodes" hx-trigger="every 10s" hx-swap="innerHTML">
+    {% include "_nodes.html" %}
+  </div>
 </div>
 {% else %}<p><a class="btn" href="/ui/nodes">{{ t("common.cancel") }}</a></p>{% endif %}
 {% endblock %}

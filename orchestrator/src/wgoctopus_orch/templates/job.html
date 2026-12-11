@@ -3,6 +3,6 @@
 {% block body %}
 <p class="text-secondary"><a href="/ui/nodes/{{ job.node_id }}">{{ t("job.node") }}</a> / {{ t("job.breadcrumb", id=job.id) }}</p>
 {% from "_components.html" import page_header %}
-{% call page_header(t("job.header", id=job.id)) %}<a class="btn" href="/ui/nodes/{{ job.node_id }}">{{ t("job.back") }}</a>{% endcall %}
+{% call page_header(t("job.header", id=job.id), icon="activity") %}<a class="btn" href="/ui/nodes/{{ job.node_id }}">{{ t("job.back") }}</a>{% endcall %}
 {% include "_job.html" %}
 {% endblock %}

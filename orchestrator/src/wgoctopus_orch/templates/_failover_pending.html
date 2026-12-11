@@ -1,6 +1,8 @@
-{% from "_components.html" import data_table, empty_state, timestamp %}
-<div id="pending" hx-get="/ui/fragments/failover" hx-trigger="every 10s" hx-swap="outerHTML">
-{% call data_table(["#", t("failover.instance"), t("failover.hop"), t("failover.from"), t("failover.to"), t("failover.reason"), t("failover.expires"), t("common.actions")], label=t("failover.pending_proposals")) %}
+{% from "_components.html" import table_shell, empty_state, timestamp %}
+<section class="card" id="pending" aria-labelledby="pending-proposals-title" hx-get="/ui/fragments/failover" hx-trigger="every 10s" hx-swap="outerHTML">
+{% if proposals %}<div class="card-status-top bg-warning" aria-hidden="true"></div>{% endif %}
+<div class="card-header"><h2 class="card-title" id="pending-proposals-title">{{ t("failover.pending_proposals") }}</h2></div>
+{% call table_shell(["#", t("failover.instance"), t("failover.hop"), t("failover.from"), t("failover.to"), t("failover.reason"), t("failover.expires"), t("common.actions")], label=t("failover.pending_proposals")) %}
   {% for p in proposals %}
   <tr id="proposal-{{ p.id }}">
     <td data-label="#">{{ p.id }}</td><td data-label="{{ t("failover.instance") }}">{{ p.instance }}</td><td data-label="{{ t("failover.hop") }}">{{ p.hop }}</td><td data-label="{{ t("failover.from") }}">{{ p.from_node }}</td><td data-label="{{ t("failover.to") }}">{{ p.to_node }}</td>
@@ -16,4 +18,4 @@
   </tr>
   {% else %}<tr><td data-label="#" colspan="8" class="text-secondary">{{ empty_state(t("failover.no_pending_proposals")) }}</td></tr>{% endfor %}
 {% endcall %}
-</div>
+</section>

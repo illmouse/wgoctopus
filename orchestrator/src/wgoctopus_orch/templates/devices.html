@@ -2,7 +2,7 @@
 {% from "_components.html" import page_header, data_table, form_field, form_actions, modal, badge, empty_state, last_seen, row_menu, table_toolbar with context %}
 {% block title %}Devices - wgoctopus{% endblock %}
 {% block body %}
-{% call page_header(t("devices.title"), t("devices.subtitle")) %}{% if info.role == 'admin' %}<button type="button" class="btn btn-primary" data-open-dialog="create-device">{{ t("devices.add") }}</button>{% endif %}{% endcall %}
+{% call page_header(t("devices.title"), t("devices.subtitle"), icon="devices") %}{% if info.role == 'admin' %}<button type="button" class="btn btn-primary" data-open-dialog="create-device">{{ t("devices.add") }}</button>{% endif %}{% endcall %}
 {% if info.role == 'admin' %}
 {% call modal("create-device", t("devices.create_title")) %}
 <form method="post" action="/ui/devices/create" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("devices.created") }}">

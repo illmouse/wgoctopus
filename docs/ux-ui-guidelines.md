@@ -16,6 +16,12 @@ Related: [component macros](ui-guidelines.md), [web UI architecture](web-ui.md),
 - Use the shared macros in `_components.html` (`page_header`, `card`,
   `data_table`, `form_field`, `form_actions`, `modal`, `badge`, `empty_state`)
   before writing one-off markup.
+- Check the [Tabler component docs](https://docs.tabler.io/llms.txt) and
+  [demo](https://preview.tabler.io/) for the closest pattern. Use Tabler's
+  layout, spacing, and color utilities before adding CSS, and verify that
+  the documented classes exist in the bundled version. Apply visual changes
+  to shared components so the same control looks and behaves the same across
+  pages.
 - Prefer native HTML (`<table>`, `<dialog>`, `<details>`, `<time>`) and
   progressive enhancement. Pages must remain readable with JavaScript off.
 

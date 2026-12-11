@@ -1,8 +1,8 @@
 {% from "_components.html" import badge, timestamp, help_tip %}
-<section class="card" aria-labelledby="dashboard-readiness-title">
-  <div class="card-body d-flex flex-wrap align-items-center gap-3">
+<section class="card card-sm" aria-labelledby="dashboard-readiness-title">
+  <div class="card-body py-2 d-flex flex-wrap align-items-center gap-2">
     <h2 class="visually-hidden" id="dashboard-readiness-title">{{ t("dashboard.readiness") }}</h2>
-    <span class="text-secondary small">{{ t("dashboard.readyz_label") }} {{ help_tip(t("dashboard.process_help")) }}</span>
+    <span class="fw-medium">{{ t("dashboard.readyz_label") }} {{ help_tip(t("dashboard.process_help")) }}</span>
     {% if process_ready is none %}{{ badge(t("dashboard.unknown"), "muted") }}
     {% elif process_ready %}{{ badge(t("dashboard.ready"), "ok") }}
     {% else %}{{ badge(t("dashboard.not_ready"), "warn") }}{% endif %}
@@ -10,28 +10,41 @@
   </div>
 </section>
 <section class="card" aria-labelledby="dashboard-attention-title">
-  <div class="card-header"><h2 class="card-title" id="dashboard-attention-title">{{ t("dashboard.needs_attention") }}</h2></div>
-  <div class="card-body">
-    {% if queue.failovers or queue.requests %}
-    <ul class="list-unstyled mb-0 d-flex flex-column gap-2">
+  {% if queue.failovers or queue.requests %}<div class="card-status-top bg-warning" aria-hidden="true"></div>{% endif %}
+  <div class="card-header py-2"><h2 class="card-title" id="dashboard-attention-title">{{ t("dashboard.needs_attention") }}</h2></div>
+  {% if queue.failovers or queue.requests %}
+    <ul class="list-group list-group-flush">
       {% for p in queue.failovers %}
-      <li class="d-flex flex-wrap align-items-center gap-2">
-        {{ badge(t("dashboard.failover_badge"), "warn") }}
-        <span>{{ t("dashboard.failover_item", instance=p.instance, hop=p.hop, from_node=p.from_node, to_node=p.to_node) }}</span>
-        <span class="text-secondary small">{{ t("dashboard.expires") }} {{ timestamp(p.expires_at) }}</span>
-        <a class="btn btn-sm ms-auto" href="/ui/failover#proposal-{{ p.id }}">{{ t("dashboard.review_failover") }}</a>
+      <li class="list-group-item py-2">
+        <div class="row align-items-center g-2">
+          <div class="col-12 col-sm d-flex flex-wrap align-items-center gap-2">
+            {{ badge(t("dashboard.failover_badge"), "warn") }}
+            <span class="fw-medium">{{ t("dashboard.failover_item", instance=p.instance, hop=p.hop, from_node=p.from_node, to_node=p.to_node) }}</span>
+            <span class="text-secondary small">{{ t("dashboard.expires") }} {{ timestamp(p.expires_at) }}</span>
+          </div>
+          <div class="col-auto"><a class="btn btn-sm" href="/ui/failover#proposal-{{ p.id }}">{{ t("dashboard.review_failover") }}</a></div>
+        </div>
       </li>
       {% endfor %}
       {% for r in queue.requests %}
-      <li class="d-flex flex-wrap align-items-center gap-2">
-        {{ badge(t("dashboard.request_badge"), "warn") }}
-        <span>{% if r.type == 'limit' %}{{ t("dashboard.request_limit_item", username=r.username, requested=r.requested_limit if r.requested_limit is not none else "—", previous=r.previous_limit if r.previous_limit is not none else "—") }}{% else %}{{ t("dashboard.request_access_item", username=r.username) }}{% endif %}</span>
-        <a class="btn btn-sm ms-auto" href="/ui/requests?status=pending&amp;request_id={{ r.id }}#request-{{ r.id }}">{{ t("dashboard.review_request") }}</a>
+      <li class="list-group-item py-2">
+        <div class="row align-items-center g-2">
+          <div class="col-12 col-sm d-flex flex-wrap align-items-center gap-2">
+            {{ badge(t("dashboard.request_badge"), "warn") }}
+            <span class="fw-medium">{% if r.type == 'limit' %}{{ t("dashboard.request_limit_item", username=r.username, requested=r.requested_limit if r.requested_limit is not none else "—", previous=r.previous_limit if r.previous_limit is not none else "—") }}{% else %}{{ t("dashboard.request_access_item", username=r.username) }}{% endif %}</span>
+          </div>
+          <div class="col-auto"><a class="btn btn-sm" href="/ui/requests?status=pending&amp;request_id={{ r.id }}#request-{{ r.id }}">{{ t("dashboard.review_request") }}</a></div>
+        </div>
       </li>
       {% endfor %}
     </ul>
-    {% if queue.failovers_more %}<p class="mt-3 mb-0"><a href="/ui/failover#pending">{{ t("dashboard.view_all_failovers", count=queue.failovers_total) }}</a></p>{% endif %}
-    {% if queue.requests_more %}<p class="mt-2 mb-0"><a href="/ui/requests?status=pending">{{ t("dashboard.view_all_requests", count=queue.requests_total) }}</a></p>{% endif %}
-    {% else %}<p class="text-secondary mb-0">{{ t("dashboard.nothing_attention") }}</p>{% endif %}
-  </div>
+    {% if queue.failovers_more or queue.requests_more %}
+    <div class="card-footer py-2 d-flex flex-wrap gap-3">
+      {% if queue.failovers_more %}<a href="/ui/failover#pending">{{ t("dashboard.view_all_failovers", count=queue.failovers_total) }}</a>{% endif %}
+      {% if queue.requests_more %}<a href="/ui/requests?status=pending">{{ t("dashboard.view_all_requests", count=queue.requests_total) }}</a>{% endif %}
+    </div>
+    {% endif %}
+  {% else %}
+    <div class="card-body py-2 text-secondary">{{ t("dashboard.nothing_attention") }}</div>
+  {% endif %}
 </section>

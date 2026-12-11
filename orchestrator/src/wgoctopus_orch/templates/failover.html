@@ -1,13 +1,15 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, card, data_table, form_field, form_actions, modal, empty_state, badge, disclosure, timestamp, table_toolbar with context %}
+{% from "_components.html" import page_header, card, table_shell, form_field, form_actions, modal, empty_state, badge, disclosure, timestamp, table_toolbar with context %}
 {% block title %}Failover - wgoctopus{% endblock %}
 {% block body %}
-{% call page_header(t("failover.failover"), t("failover.policy_proposals_routing_links_and_probe_health")) %}
+{% call page_header(t("failover.failover"), t("failover.policy_proposals_routing_links_and_probe_health"), icon="activity") %}
   {{ badge(settings.mode|title, 'muted' if settings.mode == 'off' else 'ok') }}
   {% if can_admin %}<button type="button" class="btn" data-open-dialog="failover-settings">{{ t("failover.edit_settings") }}</button>{% endif %}
   {% if can_operate %}<button type="button" class="btn btn-primary" data-open-dialog="manual-failover">{{ t("failover.switch_instance") }}</button>{% endif %}
   {% if can_admin %}<button type="button" class="btn" data-open-dialog="add-hop-link">{{ t("failover.add_hop_link") }}</button><button type="button" class="btn" data-open-dialog="add-probe">{{ t("failover.add_probe") }}</button>{% endif %}
 {% endcall %}
+<div id="failover-result"></div>
+{% include "_failover_pending.html" %}
 <svg class="icon-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
   <symbol id="icon-route" viewBox="0 0 24 24"><circle cx="4" cy="6" r="2"></circle><circle cx="20" cy="18" r="2"></circle><path d="M6 6h3a4 4 0 0 1 4 4v4a4 4 0 0 0 4 4h1"></path></symbol>
 </svg>
@@ -48,10 +50,6 @@
 </form>{% endcall %}
 {% endif %}
 
-<div id="failover-result"></div>
-{% call card(t("failover.pending_proposals")) %}
-{% include "_failover_pending.html" %}
-{% endcall %}
 
 {% if can_operate %}
 {% call modal("manual-failover", t("failover.manual_failover")) %}<form method="post" action="/ui/failover/manual" data-confirm-form="{{ t("failover.switch_this_instance_to_the_selected_node") }}" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("failover.failover_started") }}">
@@ -74,15 +72,16 @@
   <div class="dialog-actions"><button type="submit" class="btn btn-primary">{{ t("failover.add_hop_link") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div>
 </form>{% endcall %}
 {% endif %}
-{% call card("Hop links") %}
-{% call data_table([t("failover.hop"), t("failover.instance")] + ([t("failover.action")] if can_admin else []), label=t("failover.hop_links")) %}
+<section class="card">
+<div class="card-header"><h2 class="card-title">{{ t("failover.hop_links") }}</h2></div>
+{% call table_shell([t("failover.hop"), t("failover.instance")] + ([t("failover.action")] if can_admin else []), label=t("failover.hop_links")) %}
 {% for link in links %}<tr><td data-label="{{ t("failover.hop") }}">{{ link.hop }}</td><td data-label="{{ t("failover.instance") }}">{{ link.instance }}</td>{% if can_admin %}<td data-label="{{ t("failover.action") }}">
   <form method="post" action="/ui/failover/links/{{ link.hop_id }}/{{ link.instance_id }}/delete" data-confirm-form="Remove this hop link?" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="Hop link removed">
     <div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="confirm" value="yes">{% call form_actions() %}<button type="submit" class="btn btn-outline-danger btn-sm">{{ t("common.delete") }}</button>{% endcall %}
   </form>
 </td>{% endif %}</tr>{% else %}<tr><td data-label="{{ t("failover.hop") }}" colspan="{{ 3 if can_admin else 2 }}">{{ empty_state("No hop links") }}</td></tr>{% endfor %}
 {% endcall %}
-{% endcall %}
+</section>
 
 {% if can_admin %}
 {% call modal("add-probe", t("failover.add_probe")) %}<form method="post" action="/ui/failover/probes" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("failover.probe_added") }}">
@@ -95,24 +94,28 @@
   <div class="dialog-actions"><button type="submit" class="btn btn-primary">{{ t("failover.add_probe") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div>
 </form>{% endcall %}
 {% endif %}
-{% call card(t("failover.probes")) %}
-{% call data_table(["#", t("failover.hop"), t("failover.instance"), t("failover.runner"), t("failover.status")] + ([t("failover.action")] if can_admin else []), label=t("failover.probes")) %}
+<section class="card">
+<div class="card-header"><h2 class="card-title">{{ t("failover.probes") }}</h2></div>
+{% call table_shell(["#", t("failover.hop"), t("failover.instance"), t("failover.runner"), t("failover.status")] + ([t("failover.action")] if can_admin else []), label=t("failover.probes")) %}
 {% for probe in probes %}<tr><td data-label="#">{{ probe.id }}</td><td data-label="{{ t("failover.hop") }}">{{ probe.hop }}</td><td data-label="{{ t("failover.instance") }}">{{ probe.instance }}</td><td data-label="{{ t("failover.runner") }}">{{ probe.runner }}</td><td data-label="{{ t("failover.status") }}">{{ probe.status }}</td>{% if can_admin %}<td data-label="{{ t("failover.action") }}">
   <form method="post" action="/ui/failover/probes/{{ probe.id }}/delete" data-confirm-form="{{ t("failover.delete_this_probe") }}" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("failover.probe_deleted") }}">
     <div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="confirm" value="yes">{% call form_actions() %}<button type="submit" class="btn btn-outline-danger btn-sm">{{ t("common.delete") }}</button>{% endcall %}
   </form>
 </td>{% endif %}</tr>{% else %}<tr><td data-label="#" colspan="{{ 6 if can_admin else 5 }}">{{ empty_state(t("failover.no_probes")) }}</td></tr>{% endfor %}
 {% endcall %}
-{% endcall %}
+</section>
 
-{% call card(t("failover.history_title", n=total)) %}
+<section class="card">
+<div class="card-header"><h2 class="card-title">{{ t("failover.history_title", n=total) }}</h2></div>
 {% set state_options = [{"value": "", "label": t("table.all")}] %}
 {% for st in states %}{% set _ = state_options.append({"value": st, "label": st}) %}{% endfor %}
 {% set history_filters = [{"label": t("failover.state"), "name": "state", "value": state, "options": state_options}] %}
 {% set history_sorts = [{"key": "id", "label": "#"}, {"key": "instance", "label": t("failover.instance")}, {"key": "from_to", "label": t("failover.from_to")}, {"key": "state", "label": t("failover.state")}, {"key": "created", "label": t("failover.created")}, {"key": "decided", "label": t("failover.decided")}, {"key": "by", "label": t("failover.by")}, {"key": "error", "label": t("failover.error")}] %}
-{{ table_toolbar("failover-history-rows", t("failover.search_history"), t("failover.instance_node_or_state"), q=q, filters=history_filters, sort_columns=history_sorts, sort=sort, dir=dir, mode="server", clear_url=request.url.remove_query_params(['q', 'state', 'offset', 'sort', 'dir'])) }}
+<div class="card-body">
+  {{ table_toolbar("failover-history-rows", t("failover.search_history"), t("failover.instance_node_or_state"), q=q, filters=history_filters, sort_columns=history_sorts, sort=sort, dir=dir, mode="server", clear_url=request.url.remove_query_params(['q', 'state', 'offset', 'sort', 'dir'])) }}
+</div>
 <div id="history-rows">
-{% call data_table([
+{% call table_shell([
   {"label": "#", "sort": "id", "type": "number"},
   {"label": t("failover.instance"), "sort": "instance", "type": "text"},
   {"label": t("failover.from_to"), "sort": "from_to", "type": "text"},
@@ -131,9 +134,11 @@
   {% else %}<tr data-table-empty><td data-label="#" colspan="8">{% if q or state %}{{ empty_state(t("table.no_matches")) }}{% else %}{{ empty_state(t("failover.no_proposals")) }}<p>{{ t("failover.failover_proposals_will_appear_here") }}</p>{% endif %}</td></tr>{% endfor %}
 {% endcall %}
 </div>
-<p class="d-flex gap-2 mt-3">
+{% if offset > 0 or offset + page_size < total %}
+<div class="card-footer btn-list">
   {% if offset > 0 %}<a class="btn btn-sm" href="{{ request.url.remove_query_params('offset').include_query_params(offset=[offset - page_size, 0]|max) }}">{{ t("failover.newer") }}</a>{% endif %}
   {% if offset + page_size < total %}<a class="btn btn-sm" href="{{ request.url.remove_query_params('offset').include_query_params(offset=offset + page_size) }}">{{ t("failover.older") }}</a>{% endif %}
-</p>
-{% endcall %}
+</div>
+{% endif %}
+</section>
 {% endblock %}

@@ -1,8 +1,8 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, form_field, form_actions, badge, empty_state, table_toolbar with context %}
+{% from "_components.html" import page_header, data_table, table_shell, form_field, form_actions, badge, empty_state, table_toolbar with context %}
 {% block title %}Instances - wgoctopus{% endblock %}
 {% block body %}
-{% call page_header(t("instances.new_instance") if new_only else t("instances.instances"), t("instances.configure_new") if new_only else t("instances.fleet_services")) %}{% if can_create and not new_only %}<a class="btn btn-primary" href="/ui/instances/new">{{ t("instances.add") }}</a>{% endif %}{% endcall %}
+{% call page_header(t("instances.new_instance") if new_only else t("instances.instances"), t("instances.configure_new") if new_only else t("instances.fleet_services"), icon="network") %}{% if can_create and not new_only %}<a class="btn btn-primary" href="/ui/instances/new">{{ t("instances.add") }}</a>{% endif %}{% endcall %}
 {% if can_create and not new_only %}
 <section class="card mb-3">
   <div class="card-header"><h2 class="card-title">{{ t("instances.import_wgeasy") }}</h2></div>
@@ -148,8 +148,11 @@
   {"value": "unassigned", "label": t("instances.unassigned")}
 ]}] %}
 {% set instance_sorts = [{"key": "name", "label": t("instances.instance")}, {"key": "state", "label": t("instances.state")}, {"key": "awg", "label": t("instances.awg")}, {"key": "address", "label": t("instances.address")}, {"key": "endpoint", "label": t("instances.endpoint")}, {"key": "node", "label": t("instances.active_node")}, {"key": "peers", "label": t("instances.peers")}] %}
-{{ table_toolbar("instance-rows", t("instances.search_instances"), t("instances.search_placeholder"), filters=instance_filters, sort_columns=instance_sorts, sort="name", dir="asc") }}
-{% call data_table([
+<div class="card">
+  <div class="card-body">
+    {{ table_toolbar("instance-rows", t("instances.search_instances"), t("instances.search_placeholder"), filters=instance_filters, sort_columns=instance_sorts, sort="name", dir="asc") }}
+  </div>
+{% call table_shell([
   {"label": t("instances.instance"), "sort": "name", "type": "text"},
   {"label": t("instances.state"), "sort": "state", "type": "enum"},
   {"label": t("instances.awg"), "sort": "awg", "type": "text"},
@@ -167,5 +170,6 @@
   </tr>
   {% else %}<tr data-table-empty><td data-label="{{ t('instances.instance') }}" colspan="7">{{ empty_state(t("instances.no_instances"), t("instances.get_started") ~ (" <a href=\"/ui/instances/new\" class=\"btn btn-primary\">" ~ t("instances.add") ~ "</a>" if can_create else "")) }}</td></tr>{% endfor %}
 {% endcall %}
+</div>
 {% endif %}
 {% endblock %}

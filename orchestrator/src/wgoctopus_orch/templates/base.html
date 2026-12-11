@@ -1,3 +1,4 @@
+{% from "_components.html" import ui_icon -%}
 <!doctype html>
 <html lang="en" data-bs-theme="light">
 <head>
@@ -17,28 +18,45 @@
 <body>
 {% if info %}
 <div class="page">
-  <aside class="navbar navbar-vertical navbar-expand-lg" data-bs-theme="dark">
+  <aside class="navbar navbar-vertical navbar-expand-lg app-sidebar d-print-none" data-bs-theme="dark">
     <div class="container-fluid">
       <div class="navbar-brand navbar-brand-autodark">
-        <a href="/ui/" aria-label="{{ t('base.dashboard_aria') }}">wgoctopus</a>
+        <a class="d-inline-flex align-items-center gap-2 text-reset text-decoration-none" href="/ui/" aria-label="{{ t('base.dashboard_aria') }}">
+          <span class="avatar avatar-sm bg-primary text-white">{{ ui_icon('network') }}</span>
+          wgoctopus
+        </a>
         <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#sidebar-menu" aria-controls="sidebar-menu" aria-expanded="false" aria-label="{{ t('base.toggle_nav') }}">
           <span class="navbar-toggler-icon"></span>
         </button>
       </div>
       <div class="collapse navbar-collapse" id="sidebar-menu">
-        <nav class="navbar-nav pt-lg-3" aria-label="{{ t('base.main_nav') }}">
-          {% for href, label in nav %}{% set active = path == href or (href != "/ui/" and path.startswith(href)) or (href == "/ui/settings" and path.startswith(("/ui/bootstrap", "/ui/api-tokens", "/ui/events", "/ui/ssh-keys"))) %}<a href="{{ href }}" class="nav-link{% if active %} active{% endif %}"{% if active %} aria-current="page"{% endif %}>
-            <span class="nav-link-title">{{ label }}</span>
-          </a>{% endfor %}
+        {% set nav_icons = {
+          '/ui/': 'dashboard', '/ui/nodes': 'server', '/ui/instances': 'network',
+          '/ui/failover': 'activity', '/ui/requests': 'requests', '/ui/users': 'users',
+          '/ui/devices': 'devices', '/ui/agent-images': 'archive', '/ui/settings': 'settings'
+        } %}
+        <nav aria-label="{{ t('base.main_nav') }}">
+          <ul class="navbar-nav">
+            {% for href, label in nav %}
+              {% set active = path == href or (href != "/ui/" and path.startswith(href)) or (href == "/ui/settings" and path.startswith(("/ui/bootstrap", "/ui/api-tokens", "/ui/events", "/ui/ssh-keys"))) %}
+              <li class="nav-item{% if active %} active{% endif %}">
+                <a href="{{ href }}" class="nav-link{% if active %} active{% endif %}"{% if active %} aria-current="page"{% endif %}>
+                  {% if href in nav_icons %}<span class="nav-link-icon">{{ ui_icon(nav_icons[href]) }}</span>{% endif %}
+                  <span class="nav-link-title">{{ label }}</span>
+                </a>
+              </li>
+            {% endfor %}
+          </ul>
         </nav>
-        <div class="mt-auto pt-3">
+        <div class="navbar-footer">
           <details class="user-menu">
             <summary class="user-menu-summary" aria-label="{{ t('base.account_menu') }}">
+              <span class="avatar avatar-sm bg-primary-lt" aria-hidden="true">{{ info.username[:1]|upper }}</span>
               <span class="text-truncate"><span class="d-block text-white">{{ info.username }}</span><span class="d-block text-secondary small">{{ info.role }}</span></span>
             </summary>
             <div class="user-menu-panel">
-              <a href="/ui/profile" class="user-menu-item"{% if path == "/ui/profile" %} aria-current="page"{% endif %}>{{ t("base.profile") }}</a>
-              <button type="button" class="user-menu-item" data-logout>{{ t("base.logout") }}</button>
+              <a href="/ui/profile" class="user-menu-item"{% if path == "/ui/profile" %} aria-current="page"{% endif %}>{{ ui_icon('profile') }} {{ t("base.profile") }}</a>
+              <button type="button" class="user-menu-item" data-logout>{{ ui_icon('logout') }} {{ t("base.logout") }}</button>
             </div>
           </details>
         </div>
@@ -51,7 +69,7 @@
 {% else %}
 <div class="page page-center">
 {% endif %}
-        <main>{% block body %}{% endblock %}</main>
+        <main{% if info %} class="app-main"{% endif %}>{% block body %}{% endblock %}</main>
 {% if info %}
       </div>
     </div>

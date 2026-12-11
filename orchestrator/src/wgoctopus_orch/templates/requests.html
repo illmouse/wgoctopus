@@ -1,22 +1,24 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, form_field, form_actions, empty_state, badge, timestamp, table_toolbar with context %}
+{% from "_components.html" import page_header, table_shell, form_field, form_actions, empty_state, badge, timestamp, table_toolbar with context %}
 {% block title %}{{ t("requests.page_title") }}{% endblock %}
 {% block body %}
-{% call page_header(t("requests.header", total=total), t("requests.subtitle")) %}{{ badge(status|title, 'warn') }}{% endcall %}
+{% call page_header(t("requests.header", total=total), t("requests.subtitle"), icon="requests") %}{{ badge(status|title, 'warn' if status == 'pending' else 'muted') }}{% endcall %}
 <div id="request-result"></div>
 {% if focused_request_id %}
-<p class="alert alert-info" role="status">
-  {% if focused_missing %}{{ t("requests.focused_missing", id=focused_request_id) }}{% else %}{{ t("requests.focused", id=focused_request_id) }}{% endif %}
-  <a class="btn btn-sm ms-2" href="/ui/requests?status={{ status }}">{{ t("requests.clear_focus") }}</a>
-</p>
+<div class="alert alert-info d-flex flex-wrap align-items-center gap-2" role="status">
+  <span>{% if focused_missing %}{{ t("requests.focused_missing", id=focused_request_id) }}{% else %}{{ t("requests.focused", id=focused_request_id) }}{% endif %}</span>
+  <a class="btn btn-sm ms-sm-auto" href="/ui/requests?status={{ status }}">{{ t("requests.clear_focus") }}</a>
+</div>
 {% endif %}
 {% set status_options = [{"value": "all", "label": t("table.all")}] %}
 {% for st in states %}{% set _ = status_options.append({"value": st, "label": st}) %}{% endfor %}
 {% set request_filters = [{"label": t("requests.status"), "name": "status", "value": status, "options": status_options}] %}
 {% set request_sorts = [{"key": "id", "label": "#"}, {"key": "type", "label": t("requests.type")}, {"key": "requester", "label": t("requests.requester")}, {"key": "status", "label": t("requests.status")}, {"key": "requested", "label": t("requests.requested")}, {"key": "decided", "label": t("requests.decided")}] %}
-{{ table_toolbar("requests-rows", t("requests.search"), t("requests.search_placeholder"), q=q, filters=request_filters, sort_columns=request_sorts, sort=sort, dir=dir, mode="server", clear_url=request.url.remove_query_params(['q', 'sort', 'dir', 'offset', 'request_id'])) }}
-<div id="requests-table">
-{% call data_table([
+<div id="requests-table" class="card">
+  <div class="card-body">
+    {{ table_toolbar("requests-rows", t("requests.search"), t("requests.search_placeholder"), q=q, filters=request_filters, sort_columns=request_sorts, sort=sort, dir=dir, mode="server", clear_url=request.url.remove_query_params(['q', 'sort', 'dir', 'offset', 'request_id'])) }}
+  </div>
+{% call table_shell([
   {"label": "#", "sort": "id", "type": "number"},
   {"label": t("requests.type"), "sort": "type", "type": "text"},
   {"label": t("requests.requester"), "sort": "requester", "type": "text"},
@@ -56,9 +58,11 @@
     {% else %}{{ empty_state(t("requests.empty"), t("requests.empty_hint")) }}{% endif %}
   </td></tr>{% endfor %}
 {% endcall %}
-</div>
-<p class="d-flex gap-2 mt-3">
+{% if offset > 0 or offset + page_size < total %}
+<div class="card-footer btn-list">
   {% if offset > 0 %}<a class="btn btn-sm" href="{{ request.url.remove_query_params(['offset', 'request_id']).include_query_params(offset=[offset - page_size, 0]|max) }}">{{ t("requests.newer") }}</a>{% endif %}
   {% if offset + page_size < total %}<a class="btn btn-sm" href="{{ request.url.remove_query_params(['offset', 'request_id']).include_query_params(offset=offset + page_size) }}">{{ t("requests.older") }}</a>{% endif %}
-</p>
+</div>
+{% endif %}
+</div>
 {% endblock %}

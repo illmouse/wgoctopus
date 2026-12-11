@@ -1,9 +1,22 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, form_field, form_actions, modal, badge, empty_state, last_seen, row_menu, peer_row, table_toolbar with context %}
+{% from "_components.html" import page_header, ui_icon, data_table, form_field, form_actions, modal, badge, empty_state, last_seen, row_menu, peer_row, table_toolbar with context %}
+{% macro overview_card(label, value, icon, width) %}
+<div class="col-12 col-sm-6 {{ width }}">
+  <div class="card card-sm">
+    <div class="card-body d-flex align-items-center gap-3">
+      <span class="avatar bg-primary-lt">{{ ui_icon(icon) }}</span>
+      <div class="text-break">
+        <div class="text-secondary">{{ label }}</div>
+        <div class="h3 mb-0">{{ value }}</div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endmacro %}
 {% block title %}{{ instance.name }} - wgoctopus{% endblock %}
 {% block body %}
 {% if notice %}<div class="alert alert-success" role="status">{{ notice }}</div>{% endif %}
-{% call page_header(instance.name, instance.address ~ " · AWG " ~ instance.awg_version ~ " · " ~ total ~ " peers") %}<a class="btn" href="/ui/instances">{{ t("instance.all_instances") }}</a>{% if can_create %}<button type="button" class="btn btn-danger" data-open-dialog="delete-instance">{{ t("instance.delete_instance") }}</button>{% endif %}{% endcall %}
+{% call page_header(instance.name, instance.address ~ " · AWG " ~ instance.awg_version ~ " · " ~ total ~ " peers", icon="network") %}<a class="btn" href="/ui/instances">{{ t("instance.all_instances") }}</a>{% if can_create %}<button type="button" class="btn btn-danger" data-open-dialog="delete-instance">{{ t("instance.delete_instance") }}</button>{% endif %}{% endcall %}
 {% if can_create %}{% call modal("delete-instance", t("instance.delete_title", name=instance.name)) %}<p>{{ t("instance.delete_restriction") }}</p><form method="post" action="/ui/instances/{{ instance.id }}/delete" class="dialog-danger" data-confirm-form="{{ t('instance.delete_confirm', name=instance.name) }}" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t('instance.deleted') }}"><div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="confirm" value="yes"><div class="dialog-actions"><button type="submit" class="btn btn-danger">{{ t("instance.delete_instance") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div></form>{% endcall %}{% endif %}
 <div class="btn-list mb-3" role="tablist" aria-label="{{ t('instance.sections') }}">
   <button type="button" class="btn btn-primary" role="tab" aria-selected="true" aria-controls="tab-overview" data-ui-tab="overview">{{ t("instance.overview") }}</button>
@@ -12,11 +25,14 @@
   <button type="button" class="btn" role="tab" aria-selected="false" aria-controls="tab-settings" data-ui-tab="settings">{{ t("instance.settings") }}</button>{% endif %}
 </div>
 <section id="tab-overview" role="tabpanel" class="tab-panel" data-ui-panel="overview">
-  <div class="row row-cards mb-3">
-    <div class="col-12 col-sm-6 col-xl-3"><div class="card card-sm"><div class="card-body"><div class="text-secondary">{{ t("instance.address") }}</div><div class="h3 mb-0">{{ instance.address }}</div></div></div></div>
-    <div class="col-12 col-sm-6 col-xl-3"><div class="card card-sm"><div class="card-body"><div class="text-secondary">{{ t("instance.listen_port") }}</div><div class="h3 mb-0">{{ instance.listen_port }}</div></div></div></div>
-    {% if info.role != 'user' %}<div class="col-12 col-sm-6 col-xl-3"><div class="card card-sm"><div class="card-body"><div class="text-secondary">{{ t("instance.active_node") }}</div><div class="h3 mb-0">{{ node_names.get(instance.active_node_id, "—") if instance.active_node_id else "—" }}</div></div></div></div>{% endif %}
-    <div class="col-12 col-sm-6 col-xl-3"><div class="card card-sm"><div class="card-body"><div class="text-secondary">{{ t("instance.peers") }}</div><div class="h3 mb-0">{{ total }}</div></div></div></div>
+  <div class="row row-deck row-cards mb-3">
+    {% set overview_width = 'col-xl-4' if info.role == 'user' else 'col-xl-3' %}
+    {{ overview_card(t("instance.address"), instance.address, "network", overview_width) }}
+    {{ overview_card(t("instance.listen_port"), instance.listen_port, "activity", overview_width) }}
+    {% if info.role != 'user' %}
+      {{ overview_card(t("instance.active_node"), node_names.get(instance.active_node_id, "—") if instance.active_node_id else "—", "server", overview_width) }}
+    {% endif %}
+    {{ overview_card(t("instance.peers"), total, "devices", overview_width) }}
   </div>
   <section class="card"><div class="card-header"><h2 class="card-title">{{ t("instance.connection_details") }}</h2></div><div class="card-body"><div class="datagrid">
     <div class="datagrid-item"><div class="datagrid-title">{{ t("instance.public_key") }}</div><div class="datagrid-content"><code class="d-block text-break mb-2">{{ instance.public_key }}</code><button type="button" class="btn btn-sm" data-copy="{{ instance.public_key }}">{{ t("common.copy") }}</button></div></div>
