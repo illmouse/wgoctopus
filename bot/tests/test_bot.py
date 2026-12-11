@@ -19,6 +19,7 @@ from wgoctopus_bot.router import (
     handle_input,
 )
 from wgoctopus_bot.screens import (
+    Screen,
     device_card,
     devices_screen,
     format_bytes,
@@ -27,7 +28,7 @@ from wgoctopus_bot.screens import (
     request_admin_screen,
 )
 
-CFG = type("Settings", (), {"bot_instance": "test", "default_limit": 3})()
+CFG = type("Settings", (), {"bot_instance": "test", "default_config_limit": 3})()
 
 
 def callbacks(screen):
@@ -144,11 +145,19 @@ async def test_access_requests_admin_notifications_and_double_decision():
     request_id = next(iter(api.requests))
     assert api.refs[request_id] == [[100, 200]]
     admin = Actor("root", 2, "admin")
-    decided = await handle_callback(f"req:a:{request_id}", admin, api, CFG)
+    picker = await handle_callback(f"req:a:{request_id}", admin, api, CFG)
+    assert isinstance(picker, ShowScreen) and "reqtoggle:" in picker.screen.buttons[0][0].data
+    toggled = await handle_callback(f"reqtoggle:{request_id}:9", admin, api, CFG)
+    review_data = next(b.data for row in toggled.screen.buttons for b in row if b.data.startswith(f"reqreview:{request_id}:"))
+    review = await handle_callback(review_data, admin, api, CFG)
+    approve_data = next(b.data for row in review.screen.buttons for b in row if b.data.startswith(f"reqapprove:{request_id}:"))
+    decided = await handle_callback(approve_data, admin, api, CFG)
     assert isinstance(decided, ResultBundle)
     assert isinstance(decided.results[0], EditAdminCopies)
     assert decided.results[0].refs == [[100, 200]]
     assert isinstance(decided.results[1], Notify)
+    assert isinstance(decided.results[1].screen, Screen) and "start" in decided.results[1].screen.text.lower()
+    assert api.instance_access["new"] == [9]
     again = await handle_callback(f"req:a:{request_id}", admin, api, CFG)
     assert isinstance(again, Toast) and again.text == t("en", "already_processed")
     assert isinstance(await handle_callback(f"req:d:{request_id}", Actor("alice", 1, "user"), api, CFG), Toast)

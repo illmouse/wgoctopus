@@ -1,0 +1,206 @@
+# Promtool unit tests for the shipped rules.
+#
+# Run from this directory (rule_files are resolved relative to the working
+# directory):
+#   cd examples/monitoring && promtool test rules wgoctopus.rules.test.yaml
+#
+# Validated with promtool 3.16.0 (`promtool check rules` and
+# `promtool test rules`).
+rule_files:
+  - wgoctopus.rules.yaml
+  - wgoctopus-backup.rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - name: node unreachable alerts only for enabled nodes
+    interval: 1m
+    input_series:
+      - series: 'wgoctopus_node_state{node="n1",kind="awg",state="UNREACHABLE"}'
+        values: '0x4 1x10'
+      - series: 'wgoctopus_node_enabled{node="n1",kind="awg"}'
+        values: '1x14'
+      # Same state but disabled: must not alert.
+      - series: 'wgoctopus_node_state{node="n2",kind="awg",state="UNREACHABLE"}'
+        values: '1x14'
+      - series: 'wgoctopus_node_enabled{node="n2",kind="awg"}'
+        values: '0x14'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: WgoctopusNodeUnreachable
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              node: n1
+              kind: awg
+              state: UNREACHABLE
+            exp_annotations:
+              summary: "Node n1 is unreachable"
+              description: "The latest reconcile of awg node n1 failed and the state is UNREACHABLE. Check the node and its management transport (SSH/pull)."
+
+  - name: orchestrator label prevents cross-target enabled-node joins
+    interval: 1m
+    input_series:
+      # Same node name on two targets: "a" is unreachable but disabled, "b" is
+      # enabled but not unreachable. Without the orchestrator join this would
+      # falsely alert on a.
+      - series: 'wgoctopus_node_state{orchestrator="a",node="n1",kind="awg",state="UNREACHABLE"}'
+        values: '1x20'
+      - series: 'wgoctopus_node_enabled{orchestrator="a",node="n1",kind="awg"}'
+        values: '0x20'
+      - series: 'wgoctopus_node_enabled{orchestrator="b",node="n1",kind="awg"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: WgoctopusNodeUnreachable
+        exp_alerts: []
+
+  - name: stale handshake ignores never-used and recently used peers
+    interval: 1m
+    input_series:
+      - series: 'wgoctopus_peer_handshake_age_seconds{node="n1",instance="wg0",peer="laptop"}'
+        values: '90000x20'
+      - series: 'wgoctopus_peer_handshake_age_seconds{node="n1",instance="wg0",peer="phone"}'
+        values: '10x20'
+      # Never-used peer: only the timestamp exists and it is zero, so there is
+      # no age series and the alert cannot fire.
+      - series: 'wgoctopus_peer_last_handshake_timestamp_seconds{node="n1",instance="wg0",peer="new"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: WgoctopusPeerHandshakeStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              node: n1
+              instance: wg0
+              peer: laptop
+            exp_annotations:
+              summary: "Peer laptop on wg0 has not handshaked for a day"
+              description: "Handshake age is 90000s (n1). This peer has handshaked before and is still enabled. Raise the threshold or silence peers that are expected to be idle."
+
+  - name: probe down fires and unknown does not
+    interval: 1m
+    input_series:
+      - series: 'wgoctopus_probe_state{probe="p1",hop="h1",instance="wg0",runner="r1",state="DOWN"}'
+        values: '1x20'
+      - series: 'wgoctopus_probe_state{probe="p1",hop="h1",instance="wg0",runner="r1",state="UNKNOWN"}'
+        values: '0x20'
+      - series: 'wgoctopus_probe_state{probe="p2",hop="h1",instance="wg1",runner="r1",state="DOWN"}'
+        values: '0x20'
+      - series: 'wgoctopus_probe_state{probe="p2",hop="h1",instance="wg1",runner="r1",state="UNKNOWN"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: WgoctopusProbeDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              probe: p1
+              hop: h1
+              instance: wg0
+              runner: r1
+              state: DOWN
+            exp_annotations:
+              summary: "Probe p1 is down"
+              description: "Synthetic probe p1 (wg0 via hop h1, runner r1) has no fresh handshake."
+
+  - name: scrape failure alerts for an enabled node
+    interval: 1m
+    input_series:
+      - series: 'wgoctopus_node_scrape_success{node="n1"}'
+        values: '0x20'
+      - series: 'wgoctopus_node_enabled{node="n1",kind="awg"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: WgoctopusNodeMetricsScrapeFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              node: n1
+            exp_annotations:
+              summary: "Node metrics scrape failing for n1"
+              description: "Agent /metrics scrapes for n1 have failed for 15 minutes. Peer and interface panels will be stale."
+
+  - name: first executed failover event alerts without a prior counter sample
+    interval: 1m
+    input_series:
+      # The series starts only when the first event is persisted (t=9m), with
+      # the event timestamp (540s). A counter-based increase() would miss it.
+      - series: 'wgoctopus_failover_last_event_timestamp_seconds{kind="failover.executed"}'
+        values: '_x8 540x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: WgoctopusFailoverExecuted
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              kind: failover.executed
+            exp_annotations:
+              summary: "A failover was executed"
+              description: "The latest failover.executed event was 60s ago. Confirm the new placement and that the old node recovers."
+
+  - name: first failed/no-candidate event alerts
+    interval: 1m
+    input_series:
+      - series: 'wgoctopus_failover_last_event_timestamp_seconds{kind="failover.no_candidate"}'
+        values: '_x4 550x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: WgoctopusFailoverFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              kind: failover.no_candidate
+            exp_annotations:
+              summary: "Failover did not complete (failover.no_candidate)"
+              description: "The latest failover.no_candidate event was 50s ago. Check instance placement, hop health and candidate nodes."
+
+  - name: historical failover events do not alert
+    interval: 1m
+    input_series:
+      # Both series exist but their events are at epoch 0, far outside the 10m
+      # recency window at the 30m evaluation.
+      - series: 'wgoctopus_failover_last_event_timestamp_seconds{kind="failover.executed"}'
+        values: '0x30'
+      - series: 'wgoctopus_failover_last_event_timestamp_seconds{kind="failover.no_candidate"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: WgoctopusFailoverExecuted
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: WgoctopusFailoverFailed
+        exp_alerts: []
+
+  - name: stale backup timestamp fires after the two thresholds
+    # 1m samples: the 5m lookback would expire a 1h-spaced series and reset
+    # the `for` state between evaluations.
+    interval: 1m
+    input_series:
+      - series: 'wgoctopus_backup_last_success_timestamp_seconds{target="orchestrator-db"}'
+        values: '0x1561'
+    alert_rule_test:
+      - eval_time: 26h
+        alertname: WgoctopusBackupSnapshotStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              target: orchestrator-db
+            exp_annotations:
+              summary: "The last verified orchestrator database backup is older than 24h"
+              description: "The textfile timestamp says the last successful backup was 93600s ago. Check the backup job, then restore-test a recent snapshot per docs/backup-restore.md."
+
+  - name: missing backup timestamp is detected for the opted-in target
+    interval: 1m
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: WgoctopusBackupSnapshotMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              target: orchestrator-db
+            exp_annotations:
+              summary: "No verified orchestrator database backup timestamp in 6h"
+              description: "The opted-in backup target has published no success timestamp for 6h. The backup job, the textfile collector or the node_exporter may be down."

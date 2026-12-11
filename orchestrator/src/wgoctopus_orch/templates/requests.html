@@ -21,7 +21,14 @@
     <td data-label="">
       {% if can_decide and r.status == "pending" %}
       <form hx-post="/ui/requests/{{ r.id }}/approve" hx-target="#request-result" hx-confirm="{{ t('requests.approve_confirm', id=r.id) }}">
-        {% if r.type == "access" %}{% call form_field(t("requests.device_limit"), "default_limit-" ~ r.id) %}<input class="form-control" id="default_limit-{{ r.id }}" type="number" name="default_limit" value="3" min="-1" title="{{ t("requests.device_limit") }}">{% endcall %}{% endif %}
+        {% if r.type == "access" %}
+        <fieldset class="mb-2"><legend class="form-label">{{ t("requests.instances") }}</legend>
+          {% for i in available_instances %}
+          <label class="form-check"><input class="form-check-input" type="checkbox" name="instance_ids" value="{{ i.id }}"> <span class="form-check-label">{{ i.name }}</span></label>
+          {% else %}<p class="text-secondary mb-0">{{ t("requests.no_instances") }}</p>{% endfor %}
+        </fieldset>
+        {% call form_field(t("requests.device_limit"), "default_limit-" ~ r.id) %}<input class="form-control" id="default_limit-{{ r.id }}" type="number" name="default_limit" value="3" min="-1" title="{{ t("requests.device_limit") }}">{% endcall %}
+        {% endif %}
         {% call form_actions() %}<button type="submit" class="btn btn-primary btn-sm">{{ t("requests.approve") }}</button>
         <button type="button" class="btn btn-outline-danger btn-sm" hx-post="/ui/requests/{{ r.id }}/decline" hx-target="#request-result" hx-confirm="{{ t('requests.decline_confirm', id=r.id) }}">{{ t("requests.decline") }}</button>{% endcall %}
       </form>

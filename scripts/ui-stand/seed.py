@@ -24,6 +24,11 @@ with sessions.begin() as s:
             webauth.create_account(s, name, PASSWORD, role)
     main = s.scalar(select(Instance).where(Instance.name == "awg-main"))
     small = s.scalar(select(Instance).where(Instance.name == "awg-small"))
+    main_id = main.id
+    service_users.ensure_user(s, "alice")
+    service_users.ensure_user(s, "bob")
+    service_users.grant_instance_access(s, "alice", main.id, -1)
+    service_users.grant_instance_access(s, "bob", small.id, -1)
     for index in range(60):  # more than one page of peers
         service.add_peer(s, main.id, f"phone-{index:02d}", owner="alice" if index % 3 == 0 else None, crypto=crypto)
     for index in range(3):
@@ -42,7 +47,7 @@ with sessions() as s:
     known = service_users.create_request(s, "access", 1002, "second", "Second", None).id
     declined = service_users.create_request(s, "access", 1004, "nope", None, None).id
 with sessions() as s:
-    service_users.approve_request(s, known, 5, "root")
+    service_users.approve_request(s, known, 5, "root", instance_ids=[main_id])
     service_users.decline_request(s, declined, 5, "root")
     service_users.create_request(s, "limit", 1002, "second", "Second", None, 7)
 print("seeded")

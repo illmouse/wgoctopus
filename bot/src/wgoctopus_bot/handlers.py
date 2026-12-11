@@ -151,8 +151,12 @@ async def render(result: Any, update: Update, context: ContextTypes.DEFAULT_TYPE
         elif message:
             await message.reply_document(InputFile(BytesIO(result.content), filename=result.filename), caption=result.caption)
     elif isinstance(result, Notify):
+        screen = result.screen
+        markup = None
+        if hasattr(screen, "buttons") and screen.buttons:
+            markup = InlineKeyboardMarkup([[InlineKeyboardButton(button.label, callback_data=button.data) for button in row] for row in screen.buttons])
         try:
-            await context.bot.send_message(result.tg_id, result.screen.text if hasattr(result.screen, "text") else result.screen, parse_mode="HTML")
+            await context.bot.send_message(result.tg_id, screen.text if hasattr(screen, "text") else screen, parse_mode="HTML", reply_markup=markup)
         except TelegramError:
             logger.info("Telegram notification failed")
     elif isinstance(result, EditAdminCopies):
@@ -228,6 +232,9 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     actor = await resolve_actor(update, api)
     if actor and update.effective_message:
         command = update.effective_message.text.split()[0].split("@", 1)[0].lstrip("/")
+        if command == "requests" and update.effective_message.chat.type != "private":
+            await update.effective_message.reply_text(t(actor.lang, "private_admin_required"))
+            return
         await render(await cmd_admin(command, context.args, actor, api, config), update, context)
 
 
@@ -241,12 +248,16 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def powers(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     api, _ = _services(context)
     user = update.effective_user
-    if user is None:
+    message = update.effective_message
+    if user is None or message is None or message.chat.type != "private":
         return
     telegram_user = type("TelegramUser", (), {"id": user.id, "username": user.username, "first_name": user.first_name, "last_name": user.last_name, "lang": user.language_code})()
     results = await cmd_givemepowers(telegram_user, api, lambda tg_id, screen: send_admin(context, tg_id, screen))
     for result in results:
         await render(result, update, context)
+
+
+_REQUEST_ACTIONS = ("req:", "reqs:", "menu:requests", "reqtoggle:", "reqreview:", "reqselect:", "reqapprove:")
 
 
 async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -261,6 +272,12 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except TelegramError:
             await query.answer()
     elif actor:
+        message = getattr(query, "message", None)
+        if query.data and query.data.startswith(_REQUEST_ACTIONS) and (
+            message is None or message.chat.type != "private"
+        ):
+            await query.answer(t(actor.lang, "private_admin_required"), show_alert=True)
+            return
         result = await handle_callback(query.data or "", actor, api, config)
         await render(result, update, context)
         if not isinstance(result, Toast):
@@ -291,7 +308,11 @@ async def text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     })
     if message.text in labels:
         context.user_data.pop("input", None)
-        await render(await handle_callback(labels[message.text], actor, api, config), update, context)
+        target = labels[message.text]
+        if target == "menu:requests" and message.chat.type != "private":
+            await message.reply_text(t(actor.lang, "private_admin_required"))
+            return
+        await render(await handle_callback(target, actor, api, config), update, context)
         return
     pending = context.user_data.pop("input", None)
     if pending:

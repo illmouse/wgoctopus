@@ -146,6 +146,7 @@ class DecisionIn(Strict):
 
 class ApproveIn(DecisionIn):
     default_limit: int = Field(default=3, ge=-1)
+    instance_ids: list[int] | None = None
 
 class RefsIn(Strict):
     refs: list[tuple[int, int]]
@@ -2102,8 +2103,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         total = s.scalar(select(func.count()).select_from(query.subquery()))
         return [request_json(r) for r in s.scalars(query.order_by(UserRequest.id.desc()).limit(limit).offset(offset))], total
 
-    def approve_op(s, ident, default_limit):
-        return user_call(users.approve_request, s, ident, None, None, default_limit)
+    def approve_op(s, ident, default_limit, instance_ids=None):
+        return user_call(users.approve_request, s, ident, None, None, default_limit, instance_ids)
 
     def decline_op(s, ident):
         return user_call(users.decline_request, s, ident, None, None)
@@ -2379,7 +2380,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @app.post("/v1/requests/{ident}/approve", dependencies=[Depends(auth)])
     def approve_request(ident: int, body: ApproveIn, s: Session = Depends(db)):
-        r=user_call(users.approve_request,s,ident,body.admin_tg_id,body.admin_username,body.default_limit)
+        r=user_call(users.approve_request,s,ident,body.admin_tg_id,body.admin_username,body.default_limit,body.instance_ids)
         return request_json(r)
 
     @app.post("/v1/requests/{ident}/decline", dependencies=[Depends(auth)])

@@ -1,0 +1,34 @@
+# Opt-in backup freshness rules.
+#
+# Load this file only on deployments that publish a *verified* backup timestamp
+# through node_exporter's textfile collector (see README.md). The metric is
+# written after `wgoctopus-orch backup` succeeded (it runs PRAGMA
+# integrity_check) AND the snapshot reached its durable off-host store. File
+# mtime is deliberately not used: a touched/copied file does not prove a
+# successful snapshot.
+#
+# The `target` label scopes both rules to the opted-in backup target. Change it
+# in both rules and in the textfile writer if you use another name.
+groups:
+  - name: wgoctopus-backup
+    rules:
+      - alert: WgoctopusBackupSnapshotStale
+        expr: |
+          time() - wgoctopus_backup_last_success_timestamp_seconds{target="orchestrator-db"} > 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The last verified orchestrator database backup is older than 24h"
+          description: "The textfile timestamp says the last successful backup was {{ $value }}s ago. Check the backup job, then restore-test a recent snapshot per docs/backup-restore.md."
+
+      - alert: WgoctopusBackupSnapshotMissing
+        # absent_over_time also covers a stopped exporter or a deleted textfile,
+        # not just a skipped backup run. It fires only for the opted-in target.
+        expr: |
+          absent_over_time(wgoctopus_backup_last_success_timestamp_seconds{target="orchestrator-db"}[6h])
+        labels:
+          severity: warning
+        annotations:
+          summary: "No verified orchestrator database backup timestamp in 6h"
+          description: "The opted-in backup target has published no success timestamp for 6h. The backup job, the textfile collector or the node_exporter may be down."

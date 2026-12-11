@@ -113,6 +113,88 @@ def instance_picker_screen(lang: str, instances: list[dict[str, Any]], name: str
     return Screen(t(lang, "choose_instance"), rows)
 
 
+def powers_screen(lang: str, user: dict[str, Any], devices: list[dict[str, Any]],
+                  requests: list[dict[str, Any]], instances: list[dict[str, Any]]) -> Screen:
+    """Show a registered user's devices, per-instance quota and request history."""
+    lines = [t(lang, "powers_granted")]
+    if devices:
+        lines.extend(f"• {device.get('name', '')}" for device in devices)
+    else:
+        lines.append(t(lang, "no_devices"))
+    if instances:
+        used = {}
+        for device in devices:
+            instance_id = device.get("instance_id")
+            used[instance_id] = used.get(instance_id, 0) + 1
+        for instance in instances:
+            instance_id = int(instance["id"])
+            limit = instance.get("effective_device_limit", user.get("config_limit"))
+            lines.append(t(lang, "instance_quota", instance=escape(str(instance.get("name", "")), quote=False),
+                           used=used.get(instance_id, 0), limit=_display_limit(limit)))
+    else:
+        lines.append(t(lang, "your_device_limit", used=len(devices), limit=_display_limit(user.get("config_limit"))))
+    if requests:
+        lines.extend(["", t(lang, "your_requests")])
+        for request in requests:
+            status = request.get("status", "pending")
+            icon = REQUEST_ICONS.get(status, "⏳")
+            shown_limit = _display_limit(request.get("requested_limit"))
+            limit_text = f" → {shown_limit}" if request.get("type") == "limit" else ""
+            raw_admin = request.get("admin_username")
+            admin = f" · @{escape(str(raw_admin), quote=False)}" if raw_admin else ""
+            lines.append(t(
+                lang, "request_row", id=request["id"], icon=icon,
+                status=t(lang, "request_status_" + status),
+                kind=t(lang, "request_" + request.get("type", "access")),
+                username=escape(_request_identity(request), quote=False),
+                limit=limit_text, date=format_dt(request.get("requested_at")), admin=admin,
+            ))
+    rows = [
+        [_button(t(lang, "devices"), "menu:devices")],
+        [_button(t(lang, "open_menu"), "menu")],
+        [_button(t(lang, "close"), "close")],
+    ]
+    return Screen("\n".join(lines), rows)
+
+
+def request_instances_screen(lang: str, request: dict[str, Any], instances: list[dict[str, Any]],
+                             selected: list[int], revision: str) -> Screen:
+    """Select the instances an approved registration should receive."""
+    ident = request["id"]
+    lines = [t(lang, "request_instances_title", id=ident,
+               user=escape(_request_identity(request), quote=False))]
+    rows = []
+    for instance in instances:
+        instance_id = int(instance["id"])
+        mark = "✅" if instance_id in selected else "☐"
+        rows.append([_button(f"{mark} {instance['name']}", f"reqtoggle:{ident}:{instance_id}")])
+    if not instances or not selected:
+        lines.append(t(lang, "select_one_instance"))
+    else:
+        rows.append([_button(t(lang, "review_selection"), f"reqreview:{ident}:{revision}")])
+    rows.append([_button(t(lang, "back"), "reqs:pending:0"), _button(t(lang, "close"), "close")])
+    return Screen("\n".join(lines), rows)
+
+
+def request_confirm_screen(lang: str, request: dict[str, Any], names: list[str], revision: str) -> Screen:
+    """Final confirmation before a registration approval is applied."""
+    ident = request["id"]
+    text = t(lang, "approve_registration_q", id=ident,
+             user=escape(_request_identity(request), quote=False),
+             instances=escape(", ".join(names), quote=False))
+    rows = [
+        [_button(t(lang, "confirm_approval"), f"reqapprove:{ident}:{revision}")],
+        [_button(t(lang, "back"), f"reqselect:{ident}:{revision}"), _button(t(lang, "close"), "close")],
+    ]
+    return Screen(text, rows)
+
+
+def registration_done_screen(lang: str, limit: Any) -> Screen:
+    """Notify a requester that registration was approved."""
+    text = t(lang, "registered", limit=_display_limit(limit)) + "\n" + t(lang, "start_hint")
+    return Screen(text, [[_button(t(lang, "open_menu"), "menu")]])
+
+
 REQUEST_ICONS = {"pending": "⏳", "approved": "✅", "declined": "❌"}
 
 

@@ -39,10 +39,10 @@ Legend: ✅ Done | ⏳ In Progress | 🔲 Not Started | ⚠️ Needs Work
 | Node health tracking | ✅ | Stage A: `node_observed.state` |
 | Peer stats snapshots | ✅ | Stage D: retention, counter-reset handling |
 | Node revision history | ✅ | Stage E: diff, restore, pin |
-| Backup/restore tooling | 🔲 | P0 blocker for production |
+| Backup/restore tooling | ⚠️ | Tooling/docs in `docs/backup-restore.md`; restore drill pending |
 | Backup design for settings | 🔲 | Open question in 8a.5 |
 
-**Summary:** Data model complete. Backup/restore is the main P0 gap.
+**Summary:** Data model complete. Backup/restore tooling exists; the restore drill is the main P0 gap.
 
 ### 2.2 Reconciler & Transport
 
@@ -262,12 +262,12 @@ Legend: ✅ Done | ⏳ In Progress | 🔲 Not Started | ⚠️ Needs Work
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| SQLite online backup | 🔲 | P0 blocker: command/CLI |
-| Master key backup | 🔲 | P0 blocker: documented procedure |
-| Restore procedure | 🔲 | P0 blocker: docs + drill |
+| SQLite online backup | ✅ | `wgoctopus-orch backup` (online API, WAL, integrity check, no overwrite) |
+| Master key backup | ✅ | `export-key` + separate-storage guidance |
+| Restore procedure | ⚠️ | Documented in `docs/backup-restore.md`; drill pending |
 | Settings backup design | 🔲 | 8a.5 open: settings about backup in settings |
 
-**Summary:** **P0 blocker for production.** Not started.
+**Summary:** Tooling and procedure are in place; execute the restore drill before production.
 
 ### 11.2 Monitoring
 
@@ -331,7 +331,7 @@ Legend: ✅ Done | ⏳ In Progress | 🔲 Not Started | ⚠️ Needs Work
 | Dev setup | ✅ | `docs/dev.md` |
 | Deployment guide | ⚠️ | `deploy/README.md` (intentionally minimal) |
 | Rollout runbook | ✅ | rollout-runbook.md |
-| Backup/restore procedure | 🔲 | P0 blocker |
+| Backup/restore procedure | ⚠️ | `docs/backup-restore.md`; restore drill pending |
 | API reference | ✅ | OpenAPI auto-generated |
 
 **Summary:** Internal docs excellent. Ops runbooks are gaps.
@@ -348,7 +348,7 @@ The test stand is disposable (no DB backup needed before rollouts for now). Veri
 - [ ] (d) Failover verification
 - [ ] (e) Peer management via UI and bot
 - [ ] (f) Bot notifications on problems and failover confirmation
-- [ ] Backup/restore (last)
+- [ ] Backup/restore drill (tooling/docs done; run before production)
 
 Browser checks pending: `/setup`, `/ui/devices`, `/ui/ssh-keys`, `/ui/settings`, `/ui/api-tokens`.
 
@@ -364,7 +364,7 @@ After the track: alternative control and notification channel (self-hosted, not 
 2. ✅ **Settings API/UI** (8a.5) — done; browser check pending
 3. 🔲 **Import cutover to real DB** (P1 item 5)
 4. ✅ **Rollout runbook** (P1 item 8) — rollout-runbook.md
-5. 🔲 **Backup/restore tooling & docs** (P0 item 4) — moved last, still required before production
+5. ⚠️ **Backup/restore tooling & docs** (P0 item 4) — implemented in `docs/backup-restore.md`; restore drill moved to the verification track
 
 ### Should-Have (High Priority)
 
@@ -387,7 +387,7 @@ After the track: alternative control and notification channel (self-hosted, not 
 | Area | Completeness | Blockers |
 |------|--------------|----------|
 | Agent | 100% | None |
-| Core Orchestrator | 95% | Backup/restore |
+| Core Orchestrator | 95% | Backup/restore drill |
 | REST API | 95% | Settings API |
 | Web UI | 90% | Settings page, ru i18n |
 | Hop Orchestration | 100% | None |
@@ -396,7 +396,7 @@ After the track: alternative control and notification channel (self-hosted, not 
 | Telegram Bot | 100% | None |
 | Node Provisioning | 90% | Restricted SSH keys (security) |
 | Configuration Mgmt | 85% | Settings API/UI |
-| Operations | 30% | Backup/restore, monitoring, runbook |
+| Operations | 35% | Restore drill, monitoring, runbook |
 | Testing | 95% | CI automation |
 | Documentation | 85% | Ops runbooks |
 

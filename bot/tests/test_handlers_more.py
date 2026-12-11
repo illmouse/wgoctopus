@@ -112,6 +112,23 @@ async def test_text_routes_new_and_legacy_reply_labels(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_powers_and_request_actions_require_private_chat():
+    upd, msg, _ = update(private=False)
+    await powers(upd, ctx())
+    msg.reply_text.assert_not_awaited()
+
+    upd, msg, query = update(callback_data="req:a:1", private=False)
+    query.message = msg
+    await callback(upd, ctx())
+    query.answer.assert_awaited_once()
+    assert query.answer.await_args.kwargs.get("show_alert") is True
+
+    upd, msg, _ = update(private=False, text_value=t("en", "requests_menu", count=""))
+    await text(upd, ctx())
+    assert msg.reply_text.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_callback_power_admin_and_document_delivery():
     upd, _, query = update(callback_data="menu")
     await callback(upd, ctx())

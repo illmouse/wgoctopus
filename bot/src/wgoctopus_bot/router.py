@@ -1,6 +1,8 @@
 """Pure command and callback routing."""
 
 import re
+import secrets
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -16,8 +18,12 @@ from .screens import (
     devices_screen,
     instance_picker_screen,
     main_menu,
+    powers_screen,
+    registration_done_screen,
     request_admin_screen,
+    request_confirm_screen,
     request_done_text,
+    request_instances_screen,
     requests_screen,
     user_card,
     user_delete_confirm,
@@ -92,7 +98,64 @@ class Config:
     """Router settings required by orchestrator operations."""
 
     bot_instance: str
-    default_limit: int = 3
+    default_config_limit: int = 3
+
+
+def _default_limit(config: Any) -> int:
+    """Read the inherited user quota from either router or bot settings."""
+    return int(getattr(config, "default_config_limit", getattr(config, "default_limit", 3)))
+
+
+# Admin/request-scoped registration drafts keep callback_data short and prevent crossover.
+@dataclass(frozen=True)
+class Draft:
+    """A reviewed instance selection bound to one admin and request."""
+
+    revision: str
+    selected: list[int]
+
+
+_DRAFT_TTL = 900.0
+_MAX_DRAFTS = 512
+_drafts: dict[tuple[int, int], tuple[float, str, list[int]]] = {}
+
+
+def _new_revision() -> str:
+    return secrets.token_urlsafe(9)
+
+
+def _draft_key(actor: Actor, request_id: int) -> tuple[int, int]:
+    return actor.tg_id, request_id
+
+
+def _prune_drafts(now: float) -> None:
+    for key, (expires, _, _) in list(_drafts.items()):
+        if expires <= now:
+            _drafts.pop(key, None)
+    while len(_drafts) > _MAX_DRAFTS:
+        _drafts.pop(next(iter(_drafts)))
+
+
+def _get_draft(actor: Actor, request_id: int) -> Draft | None:
+    now = time.monotonic()
+    _prune_drafts(now)
+    entry = _drafts.get(_draft_key(actor, request_id))
+    return Draft(entry[1], list(entry[2])) if entry else None
+
+
+def _set_draft(actor: Actor, request_id: int, selected: list[int]) -> Draft:
+    now = time.monotonic()
+    _prune_drafts(now)
+    selected = list(dict.fromkeys(selected))
+    revision = _new_revision()
+    _drafts[_draft_key(actor, request_id)] = (now + _DRAFT_TTL, revision, selected)
+    while len(_drafts) > _MAX_DRAFTS:
+        _drafts.pop(next(iter(_drafts)))
+    return Draft(revision, list(selected))
+
+
+def _drop_draft(actor: Actor, request_id: int) -> None:
+    _drafts.pop(_draft_key(actor, request_id), None)
 
 
 def _authorize(actor: Actor, device: dict[str, Any]) -> None:
@@ -167,9 +230,13 @@ async def begin_create(actor: Actor, api: Any, config: Config | Any, name: str |
     return AskInput("create_name", {"instance_id": instance_id}, t(actor.lang, "ask_name"))
 
 
-async def _admins(api: Any) -> list[dict[str, Any]]:
+async def _admin_users(api: Any) -> list[dict[str, Any]]:
     users = await api.list_users(role="admin", status="enabled")
-    return [user for user in users if user.get("tg_id") and user.get("status") == "enabled"]
+    return [user for user in users if user.get("status") == "enabled"]
+
+
+async def _admins(api: Any) -> list[dict[str, Any]]:
+    return [user for user in await _admin_users(api) if user.get("tg_id")]
 
 
 async def _notify_admins(
@@ -286,12 +353,20 @@ async def handle_callback(
             if actor.role == "admin":
                 return Toast(t(actor.lang, "admin_use_limit_cmd"))
             return AskInput("limit_req", {}, t(actor.lang, "ask_limit"))
+        if data.startswith("reqtoggle:"):
+            return await _toggle_request_instance(data, actor, api)
+        if data.startswith("reqreview:"):
+            return await _review_request_selection(data, actor, api)
+        if data.startswith("reqselect:"):
+            return await _select_request_instances(data, actor, api)
+        if data.startswith("reqapprove:"):
+            return await _approve_request_selection(data, actor, api, config)
         if data.startswith("req:"):
             return await _decide_request(data, actor, api, config)
     except PermissionError:
         return Toast(t(actor.lang, "forbidden"), alert=True)
     except ApiError as exc:
-        if data.startswith("req:") and exc.status == 409:
+        if data.startswith(("req:", "reqapprove:")) and exc.status == 409:
             return Toast(t(actor.lang, "already_processed"))
         if data.startswith("cfg:") and exc.status == 403:
             return Toast(t(actor.lang, "forbidden"), alert=True)
@@ -303,40 +378,194 @@ async def handle_callback(
     return Toast("")
 
 
-async def _decide_request(data: str, actor: Actor, api: Any, config: Any) -> Result:
+def _selection_callback(data: str, prefix: str) -> tuple[int, str] | None:
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != prefix or not parts[1].isdigit() or not parts[2]:
+        return None
+    return int(parts[1]), parts[2]
+
+
+async def _selection_screen(actor: Actor, api: Any, request: dict[str, Any], draft: Draft) -> Result:
+    instances = await api.instances()
+    return ShowScreen(request_instances_screen(actor.lang, request, instances, draft.selected, draft.revision), True)
+
+
+async def _start_selection(actor: Actor, api: Any, request: dict[str, Any]) -> Result:
+    if request.get("status") != "pending" or request.get("type") != "access":
+        _drop_draft(actor, int(request["id"]))
+        return Toast(t(actor.lang, "already_processed"))
+    draft = _set_draft(actor, int(request["id"]), [])
+    return await _selection_screen(actor, api, request, draft)
+
+
+async def _selection_draft(actor: Actor, api: Any, ident: int, revision: str) -> tuple[Draft | None, Toast | None]:
+    draft = _get_draft(actor, ident)
+    if draft is None:
+        try:
+            request = await api.get_request(ident)
+        except ApiError:
+            return None, Toast(t(actor.lang, "selection_expired"), alert=True)
+        if request.get("status") != "pending":
+            return None, Toast(t(actor.lang, "already_processed"), alert=True)
+        return None, Toast(t(actor.lang, "selection_expired"), alert=True)
+    if draft.revision != revision:
+        return None, Toast(t(actor.lang, "selection_changed"), alert=True)
+    return draft, None
+
+
+async def _select_request_instances(data: str, actor: Actor, api: Any) -> Result:
     if actor.role != "admin":
         return Toast(t(actor.lang, "forbidden"), alert=True)
-    _, action, raw_id = data.split(":", 2)
-    ident = int(raw_id)
+    parsed = _selection_callback(data, "reqselect")
+    if not parsed:
+        return Toast(t(actor.lang, "not_found"))
+    ident, revision = parsed
+    draft, error = await _selection_draft(actor, api, ident, revision)
+    if error:
+        return error
     request = await api.get_request(ident)
-    if action == "a":
-        user = await api.approve_request(
+    if request.get("status") != "pending" or request.get("type") != "access":
+        _drop_draft(actor, ident)
+        return Toast(t(actor.lang, "already_processed"), alert=True)
+    return await _selection_screen(actor, api, request, draft)
+
+
+async def _toggle_request_instance(data: str, actor: Actor, api: Any) -> Result:
+    if actor.role != "admin":
+        return Toast(t(actor.lang, "forbidden"), alert=True)
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != "reqtoggle" or not parts[1].isdigit() or not parts[2].isdigit():
+        return Toast(t(actor.lang, "not_found"))
+    ident, instance_id = int(parts[1]), int(parts[2])
+    draft = _get_draft(actor, ident)
+    if draft is None:
+        return Toast(t(actor.lang, "selection_expired"), alert=True)
+    instances = await api.instances()
+    if not any(int(instance["id"]) == instance_id for instance in instances):
+        _drop_draft(actor, ident)
+        return Toast(t(actor.lang, "not_found"), alert=True)
+    selected = draft.selected
+    if instance_id in selected:
+        selected.remove(instance_id)
+    else:
+        selected.append(instance_id)
+    request = await api.get_request(ident)
+    if request.get("status") != "pending" or request.get("type") != "access":
+        _drop_draft(actor, ident)
+        return Toast(t(actor.lang, "already_processed"), alert=True)
+    return await _selection_screen(actor, api, request, _set_draft(actor, ident, selected))
+
+
+async def _review_request_selection(data: str, actor: Actor, api: Any) -> Result:
+    if actor.role != "admin":
+        return Toast(t(actor.lang, "forbidden"), alert=True)
+    parsed = _selection_callback(data, "reqreview")
+    if not parsed:
+        return Toast(t(actor.lang, "not_found"))
+    ident, revision = parsed
+    draft, error = await _selection_draft(actor, api, ident, revision)
+    if error:
+        return error
+    if not draft.selected:
+        return Toast(t(actor.lang, "no_instance_selected"), alert=True)
+    request = await api.get_request(ident)
+    if request.get("status") != "pending" or request.get("type") != "access":
+        _drop_draft(actor, ident)
+        return Toast(t(actor.lang, "already_processed"), alert=True)
+    instances = await api.instances()
+    by_id = {int(instance["id"]): str(instance["name"]) for instance in instances}
+    if any(instance_id not in by_id for instance_id in draft.selected):
+        _drop_draft(actor, ident)
+        return Toast(t(actor.lang, "not_found"), alert=True)
+    names = [by_id[instance_id] for instance_id in draft.selected]
+    return ShowScreen(request_confirm_screen(actor.lang, request, names, draft.revision), True)
+
+
+async def _approve_request_selection(data: str, actor: Actor, api: Any, config: Any) -> Result:
+    if actor.role != "admin":
+        return Toast(t(actor.lang, "forbidden"), alert=True)
+    parsed = _selection_callback(data, "reqapprove")
+    if not parsed:
+        return Toast(t(actor.lang, "not_found"))
+    ident, revision = parsed
+    draft, error = await _selection_draft(actor, api, ident, revision)
+    if error:
+        return error
+    if not draft.selected:
+        return Toast(t(actor.lang, "no_instance_selected"), alert=True)
+    request = await api.get_request(ident)
+    if request.get("type") != "access":
+        _drop_draft(actor, ident)
+        return Toast(t(actor.lang, "already_processed"), alert=True)
+    try:
+        await api.approve_request(
             ident,
             admin_tg_id=actor.tg_id,
             admin_username=actor.username,
-            default_limit=config.default_limit,
+            default_limit=_default_limit(config),
+            instance_ids=draft.selected,
         )
-        status = "approved"
-        requester_text = t(lang_from_code((user or {}).get("language")), "registered", limit=(user or {}).get("config_limit", request.get("requested_limit", config.default_limit)))
+    except ApiError:
+        _drop_draft(actor, ident)
+        raise
+    _drop_draft(actor, ident)
+    user = await _approved_user(api, request)
+    lang = lang_from_code(user.get("language") or request.get("language"))
+    limit = user.get("config_limit", _default_limit(config))
+    return _decision_bundle(actor, request, "approved", registration_done_screen(lang, limit))
+
+
+async def _approved_user(api: Any, request: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the persisted user after approval; the approve endpoint returns the request."""
+    username = request.get("username") or f"user{request.get('tg_id')}"
+    try:
+        return await api.get_user(username)
+    except ApiError:
+        return {}
+
+
+def _decision_bundle(actor: Actor, request: dict[str, Any], status: str, requester: Screen | str) -> ResultBundle:
+    done = dict(request)
+    done["status"] = status
+    done["admin_username"] = actor.username
+    refs = request.get("notification_refs", [])
+    return ResultBundle([
+        EditAdminCopies(refs, request_done_text(actor.lang, done)),
+        Notify(int(request.get("tg_id", 0)), requester),
+    ])
+
+
+async def _decide_request(data: str, actor: Actor, api: Any, config: Any) -> Result:
+    if actor.role != "admin":
+        return Toast(t(actor.lang, "forbidden"), alert=True)
+    parts = data.split(":")
+    if len(parts) != 3 or not parts[2].isdigit():
+        return Toast(t(actor.lang, "not_found"))
+    _, action, raw_id = parts
+    ident = int(raw_id)
+    request = await api.get_request(ident)
+    if action == "a":
+        if request.get("type") == "access":
+            return await _start_selection(actor, api, request)
+        await api.approve_request(
+            ident,
+            admin_tg_id=actor.tg_id,
+            admin_username=actor.username,
+            default_limit=_default_limit(config),
+        )
+        user = await _approved_user(api, request)
+        lang = lang_from_code(user.get("language") or request.get("language"))
+        limit = user.get("config_limit", request.get("requested_limit", _default_limit(config)))
+        requester_text = t(lang, "registered", limit=limit)
+        return _decision_bundle(actor, request, "approved", requester_text)
     elif action == "d":
         await api.decline_request(
             ident,
             admin_tg_id=actor.tg_id,
             admin_username=actor.username,
         )
-        status = "declined"
-        requester_text = t(lang_from_code(request.get("language")), "declined")
-    else:
-        return Toast("")
-    done = dict(request)
-    done["status"] = status
-    done["admin_username"] = actor.username
-    refs = request.get("notification_refs", [])
-    results: list[Result] = [
-            EditAdminCopies(refs, request_done_text(actor.lang, done)),
-            Notify(int(request.get("tg_id", 0)), requester_text),
-        ]
-    return ResultBundle(results)
+        return _decision_bundle(actor, request, "declined", t(lang_from_code(request.get("language")), "declined"))
+    return Toast("")
 
 
 async def _request_view(actor: Actor, api: Any, tab: str, page: int) -> ShowScreen:
@@ -459,8 +688,34 @@ async def cmd_givemepowers(
     api: Any,
     send: SendCallback,
 ) -> list[Result]:
-    """Create an access request and notify registered administrators."""
+    """Show a registered user their access, or file one access request without duplicates."""
     lang = lang_from_code(getattr(tg_user, "lang", None))
+    username = (getattr(tg_user, "username", None) or "").lower() or None
+    try:
+        user = await api.resolve(tg_user.id, username, lang)
+    except ApiError as exc:
+        if exc.status == 404:
+            user = None
+        elif exc.status == 403:
+            return [Toast(t(lang, "account_disabled"))]
+        else:
+            return [Toast(t(lang, "api_error"))]
+    if user is not None:
+        if user.get("status") == "disabled":
+            return [Toast(t(lang, "account_disabled"))]
+        try:
+            devices = await api.devices(user["username"])
+            history = await api.list_requests(username=user["username"], limit=5)
+            instances = await api.user_instances(user["username"])
+        except ApiError:
+            return [Toast(t(lang, "api_error"))]
+        return [ShowScreen(powers_screen(lang, user, devices, history, instances), False)]
+    try:
+        admins = await _admin_users(api)
+    except ApiError:
+        return [Toast(t(lang, "api_error"))]
+    if not admins:
+        return [Toast(t(lang, "no_admin"))]
     try:
         request = await api.create_request(
             type="access",
@@ -474,12 +729,9 @@ async def cmd_givemepowers(
             return [Toast(t(lang, "request_pending"))]
         return [Toast(t(lang, "api_error"))]
     try:
-        admins = await _admins(api)
-    except ApiError:
-        return [Toast(t(lang, "api_error"))]
-    if not admins:
-        return [Toast(t(lang, "no_admin"))]
-    await _notify_admins(api, request, send)
+        await _notify_admins(api, request, send)
+    except (ApiError, httpx.HTTPError, OSError):
+        pass
     return [Toast(t(lang, "request_sent"))]
 
 

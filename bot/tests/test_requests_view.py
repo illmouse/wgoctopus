@@ -29,10 +29,11 @@ async def test_requests_tabs_pages_and_render():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action,status", [("a", "approved"), ("d", "declined")])
-async def test_request_decisions_from_view(action, status):
+@pytest.mark.parametrize("action,status,kind", [("a", "approved", "limit"), ("d", "declined", "access")])
+async def test_request_decisions_from_view(action, status, kind):
     api = FakeApi()
-    api.requests[1] = {"id": 1, "status": "pending", "type": "access", "username": "alice", "tg_id": 1, "notification_refs": []}
+    api.requests[1] = {"id": 1, "status": "pending", "type": kind, "username": "alice", "tg_id": 1,
+                       "notification_refs": [], "requested_limit": 5, "previous_limit": 2}
     result = await handle_callback(f"req:{action}:1", Actor("root", 2, "admin"), api, Config("", 3))
     assert isinstance(result, ResultBundle) and len(result.results) == 2
     assert api.requests[1]["status"] == status

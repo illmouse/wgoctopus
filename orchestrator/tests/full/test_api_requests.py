@@ -1,5 +1,10 @@
+from wgoctopus_orch import service
+
+
 def test_access_request_lifecycle(api):
-    client, _, _, _ = api
+    client, sessions, _, crypto = api
+    with sessions.begin() as s:
+        instance = service.create_instance(s, "req-net", 51860, "192.0.2.60/24", crypto=crypto)
     body = {"type": "access", "tg_id": 11, "username": "newbie", "first_name": "New", "last_name": "Person"}
     req = client.post("/v1/requests", json=body)
     assert req.status_code == 201
@@ -9,9 +14,13 @@ def test_access_request_lifecycle(api):
     assert client.get(f"/v1/requests/{ident}").json()["id"] == ident
     assert client.get("/v1/requests/999").status_code == 404
     assert client.put(f"/v1/requests/{ident}/refs", json={"refs": [[1, 2]]}).json()["notification_refs"] == [[1, 2]]
-    approved = client.post(f"/v1/requests/{ident}/approve", json={"admin_tg_id": 1, "admin_username": "root", "default_limit": 7})
-    assert approved.status_code == 200
+    assert client.post(f"/v1/requests/{ident}/approve", json={"admin_tg_id": 1, "admin_username": "root", "default_limit": 7}).status_code == 422
+    assert client.post(f"/v1/requests/{ident}/approve", json={"admin_tg_id": 1, "admin_username": "root", "default_limit": 7, "instance_ids": [999]}).status_code == 404
+    approved = client.post(f"/v1/requests/{ident}/approve", json={"admin_tg_id": 1, "admin_username": "root", "default_limit": 7, "instance_ids": [instance.id]})
+    assert approved.status_code == 200 and approved.json()["status"] == "approved"
     assert client.get("/v1/users/newbie").json()["config_limit"] == 7
+    granted = client.get("/v1/users/newbie/instances").json()
+    assert [(item["id"], item.get("device_limit")) for item in granted] == [(instance.id, None)]
     assert client.post(f"/v1/requests/{ident}/approve", json={"admin_tg_id": 1, "admin_username": "root"}).status_code == 409
 
 

@@ -1,0 +1,96 @@
+# Portable Prometheus alerting rules for wgoctopus.
+#
+# Only labels exported by the orchestrator are selected; no `job` label is
+# assumed. Scrape with honor_labels: true so the app's `instance` label is not
+# renamed to `exported_instance` by Prometheus (see README.md). The optional
+# `orchestrator` scrape label scopes node joins across multiple targets.
+groups:
+  - name: wgoctopus-nodes
+    rules:
+      - alert: WgoctopusNodeUnreachable
+        # UNREACHABLE is set by the reconciler after a failed push (any transport:
+        # push SSH, pull tunnel). Disabled nodes are skipped before the push and
+        # therefore never enter this state; the enabled guard also tolerates a
+        # disabled node whose last state was UNREACHABLE.
+        # `orchestrator` is an optional, non-conflicting scrape label. Matching on
+        # it (empty when absent) prevents enabled/state joins from cross-matching
+        # when one Prometheus scrapes several orchestrators.
+        expr: |
+          wgoctopus_node_state{state="UNREACHABLE"} == 1
+          and on(orchestrator, node, kind) wgoctopus_node_enabled == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Node {{ $labels.node }} is unreachable"
+          description: "The latest reconcile of {{ $labels.kind }} node {{ $labels.node }} failed and the state is UNREACHABLE. Check the node and its management transport (SSH/pull)."
+
+      - alert: WgoctopusNodeMetricsScrapeFailing
+        # Scrapes only run after an IN_SYNC reconciliation, so a node that is
+        # unreachable simply stops updating these series; this alert is for a
+        # reachable node whose agent /metrics keeps failing.
+        expr: |
+          wgoctopus_node_scrape_success == 0
+          and on(orchestrator, node) wgoctopus_node_enabled == 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node metrics scrape failing for {{ $labels.node }}"
+          description: "Agent /metrics scrapes for {{ $labels.node }} have failed for 15 minutes. Peer and interface panels will be stale."
+
+  - name: wgoctopus-peers
+    rules:
+      - alert: WgoctopusPeerHandshakeStale
+        # wgoctopus_peer_handshake_age_seconds is emitted only when the peer has a
+        # non-zero last handshake, so never-used peers cannot trigger this. Disabled
+        # peers are removed from the rendered interface on the next reconcile and
+        # disappear from the scrape, so they fall out of the series. A long default
+        # avoids paging on legitimately idle clients; tune per deployment.
+        expr: |
+          wgoctopus_peer_handshake_age_seconds > 86400
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Peer {{ $labels.peer }} on {{ $labels.instance }} has not handshaked for a day"
+          description: "Handshake age is {{ $value }}s ({{ $labels.node }}). This peer has handshaked before and is still enabled. Raise the threshold or silence peers that are expected to be idle."
+
+  - name: wgoctopus-probes
+    rules:
+      - alert: WgoctopusProbeDown
+        # Probe DOWN means the synthetic handshake is older than
+        # probe_stale_seconds (default 180) or the probe peer never handshaked
+        # within probe_grace_seconds (default 60). UNKNOWN is startup/unobserved
+        # and is intentionally not alerted.
+        expr: |
+          wgoctopus_probe_state{state="DOWN"} == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Probe {{ $labels.probe }} is down"
+          description: "Synthetic probe {{ $labels.probe }} ({{ $labels.instance }} via hop {{ $labels.hop }}, runner {{ $labels.runner }}) has no fresh handshake."
+
+  - name: wgoctopus-failover
+    rules:
+      - alert: WgoctopusFailoverExecuted
+        # Narrow last-event gauge from the database. It is emitted as soon as the
+        # first row of this kind exists, so recency sees the first event too;
+        # historical events stay older than the window and do not alert.
+        expr: |
+          time() - wgoctopus_failover_last_event_timestamp_seconds{kind="failover.executed"} < 600
+        labels:
+          severity: info
+        annotations:
+          summary: "A failover was executed"
+          description: "The latest failover.executed event was {{ $value }}s ago. Confirm the new placement and that the old node recovers."
+
+      - alert: WgoctopusFailoverFailed
+        expr: |
+          time() - wgoctopus_failover_last_event_timestamp_seconds{kind=~"failover[.](failed|no_candidate)"} < 600
+        labels:
+          severity: warning
+        annotations:
+          summary: "Failover did not complete ({{ $labels.kind }})"
+          description: "The latest {{ $labels.kind }} event was {{ $value }}s ago. Check instance placement, hop health and candidate nodes."

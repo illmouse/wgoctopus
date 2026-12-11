@@ -19,6 +19,8 @@ class FakeApi:
         self.admins = [self.users["root"], {"username": "ghost", "role": "admin", "status": "enabled"}]
         self.next_id = 1
         self.refs: dict[int, list[list[int]]] = {}
+        self.instance_access: dict[str, list[int]] = {}
+        self.approvals: list[tuple[int, list[int]]] = []
         self.config = b"[Interface]\nPrivateKey = secret\n"
 
     async def confirm_failover(self, proposal_id: int, *, actor: str) -> Any:
@@ -65,8 +67,11 @@ class FakeApi:
 
     async def instance_id(self, name: str) -> int:
         return 9
-    async def user_instances(self, username: str) -> list[dict[str, Any]]:
+    async def instances(self) -> list[dict[str, Any]]:
         return deepcopy(self.instances_data)
+    async def user_instances(self, username: str) -> list[dict[str, Any]]:
+        limit = self.users.get(username, {}).get("config_limit", 3)
+        return [{**deepcopy(instance), "effective_device_limit": limit} for instance in self.instances_data]
 
     async def create_device(self, username: str, instance_id: int, name: str) -> dict[str, Any]:
         user_devices = await self.devices(username)
@@ -91,7 +96,7 @@ class FakeApi:
         raise ApiError(404, "not_found")
 
     async def list_users(self, **params: Any) -> list[dict[str, Any]]:
-        if self.admins and params.get("role") == "admin":
+        if params.get("role") == "admin":
             return deepcopy(self.admins)
         users = list(self.users.values())
         return deepcopy([u for u in users if all(u.get(key) == value for key, value in params.items())])
@@ -131,10 +136,12 @@ class FakeApi:
             raise ApiError(404, "not_found")
         return deepcopy(self.requests[ident])
 
-    async def list_requests(self, status: str | None = None, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+    async def list_requests(self, status: str | None = None, limit: int = 100, offset: int = 0, username: str | None = None) -> list[dict[str, Any]]:
         if limit > 500:
             raise ApiError(422, "limit")
-        items = sorted((r for r in self.requests.values() if status is None or r.get("status") == status), key=lambda r: r["id"])
+        items = sorted((r for r in self.requests.values()
+                        if (status is None or r.get("status") == status)
+                        and (username is None or r.get("username") == username)), key=lambda r: r["id"])
         return deepcopy(items[offset:offset + limit])
 
     async def set_request_refs(self, ident: int, refs: list[list[int]]) -> None:
@@ -145,6 +152,14 @@ class FakeApi:
         request = self.requests[ident]
         if request["status"] != "pending":
             raise ApiError(409, "conflict")
+        instance_ids = [int(value) for value in (data.get("instance_ids") or [])]
+        if request.get("type") == "access":
+            if not instance_ids:
+                raise ApiError(422, "invalid")
+            known = {int(instance["id"]) for instance in self.instances_data}
+            if any(value not in known for value in instance_ids):
+                raise ApiError(404, "instance_not_found")
+            self.approvals.append((ident, instance_ids))
         request.update(status="approved", admin_username=data["admin_username"])
         user = self.users.get(request.get("username"))
         if user is None:
@@ -153,9 +168,12 @@ class FakeApi:
                     "status": "enabled", "language": request.get("language", "en"),
                     "config_limit": request.get("requested_limit", data["default_limit"])}
             self.users[username] = user
+        if request.get("type") == "access":
+            existing = self.instance_access.get(user["username"], [])
+            self.instance_access[user["username"]] = list(dict.fromkeys(existing + instance_ids))
         if request.get("type") == "limit":
             user["config_limit"] = request["requested_limit"]
-        return deepcopy(user)
+        return deepcopy(request)
 
     async def decline_request(self, ident: int, **data: Any) -> None:
         request = self.requests[ident]

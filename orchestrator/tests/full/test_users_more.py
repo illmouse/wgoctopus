@@ -70,7 +70,9 @@ def test_rename_device_validation_conflict_and_missing(session, crypto):
     assert exc.value.code == "not_found" and two.name == "tablet"
 
 
-def test_request_limit_and_decision_branches(session):
+def test_request_limit_and_decision_branches(session, crypto):
+    from wgoctopus_orch import service
+    instance = service.create_instance(session, "req-net", 51840, "192.0.2.40/24", crypto=crypto)
     with pytest.raises(UserError) as exc:
         create_request(session, "limit", 90, "alice", None, None, 4)
     assert exc.value.code == "not_found"
@@ -86,12 +88,12 @@ def test_request_limit_and_decision_branches(session):
     assert exc.value.code == "conflict"
     access = create_request(session, "access", 20, "alice", None, None)
     with pytest.raises(UserError) as exc:
-        approve_request(session, access.id, 1, "root")
+        approve_request(session, access.id, 1, "root", instance_ids=[instance.id])
     assert exc.value.code == "conflict" and access.status == "pending"
     approve_request(session, request.id, 1, "root")
     assert user.config_limit == 5
     fallback = create_request(session, "access", 30, None, None, None)
-    approve_request(session, fallback.id, 1, "root")
+    approve_request(session, fallback.id, 1, "root", instance_ids=[instance.id])
     assert fallback.status == "approved"
     from wgoctopus_orch.service_users import get_user
     assert get_user(session, "user30").tg_id == 30

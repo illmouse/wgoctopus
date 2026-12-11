@@ -32,6 +32,127 @@ committing. The importer does not import nodes, placements, observed state,
 or runtime configuration. It does not place instances on nodes. Place the
 instance explicitly after import and before cutover.
 
+## Import a wg-easy database in the web UI
+
+Administrators can import a `wg-easy.db` file from the **Instances** page
+without using the CLI. The card takes an instance name and a real file picker;
+**Preview** parses and validates the database without writing, while **Import
+instance** requires an instance name and the confirmation checkbox and applies
+the same parser, validation and instance service as `import wgeasy`. The upload is limited to
+8 MiB, saved to a private temporary directory, and opened read-only as an
+untrusted SQLite database; the temporary copy is removed after the request.
+The instance and all peers are written in one transaction: a validation,
+duplicate name/listen-port or database failure leaves no instance, peers or
+events behind. Preview reports peer counts, parser warnings and validation
+codes, never keys, addresses or raw rows; a successful import redirects to the
+new instance and records a best-effort audit event with IDs and counts only.
+Like the CLI, the web UI does not place the
+instance on a node. The web form imports only `wg-easy.db`; legacy bot owner
+mapping (`--bot-db`) remains a CLI-only option.
+
+## Cutover checklist (preparation only)
+
+Status: this is a **rehearsal checklist, not a record of a completed cutover**.
+No import has been applied to the live database, nothing here was executed
+against production, and the live steps are deferred to a separate change
+window. Pair it with the backup/restore procedure in
+[backup-restore.md](backup-restore.md); the restore drill there is still pending.
+The importer never places an instance on a node, so placement and reconciliation
+are explicit live steps.
+
+### Preflight (before any write)
+
+- [ ] Freeze writers for the window: agreed window and owner, bot/traffic paused,
+      and no concurrent provisioning, placement or key rotation.
+- [ ] Verify the source independently: `PRAGMA integrity_check` on a wg-easy
+      SQLite backup, and the expected peer/instance inventory from the source.
+- [ ] Take a fresh database snapshot and key export per
+      [backup-restore.md](backup-restore.md); record the snapshot path, schema
+      version, image tag and key source. Confirm `PRAGMA integrity_check` is `ok`.
+- [ ] Confirm the target name and listen port are free. A duplicate name or port
+      exits `2`, so check before the window rather than discovering it live.
+- [ ] Confirm which master key the target database uses. A real import needs the
+      matching `WGOCTOPUS_MASTER_KEY`/`WGOCTOPUS_MASTER_KEY_FILE`; a dry-run uses
+      a fresh temporary key and proves nothing about the target key.
+- [ ] Run the dry-run with the reviewed flags and archive its full report:
+      mode/kind, instance settings, counts, warnings, verification counts,
+      rendered-state SHA-256, result. Require exit `0` and no unexplained
+      warnings.
+- [ ] For wg-easy, run the same dry-run with `--verify-wg0` and compare enabled
+      source peers with the IPv4 peer count (IPv6 is ignored by design).
+
+```sh
+WGOCTOPUS_MASTER_KEY=<fernet-key> python -m wgoctopus_orch import amnezia \
+  --source /path/to/backup --name imported --dry-run
+WGOCTOPUS_MASTER_KEY=<fernet-key> python -m wgoctopus_orch import wgeasy \
+  --source /path/to/backup --name imported --verify-wg0 /path/to/wg0.conf --dry-run
+```
+
+### Rehearsal (offline copy, never live)
+
+- [ ] Restore the latest snapshot and matching key into a throwaway directory
+      (steps 1-4 in [backup-restore.md](backup-restore.md)); keep the live
+      database untouched.
+- [ ] Run the real import against the restored copy, not the live path. Use the
+      same flags as the planned window and capture stdout:
+
+```sh
+WGOCTOPUS_MASTER_KEY=<fernet-key> python -m wgoctopus_orch import wgeasy \
+  --source /path/to/backup --name imported --bot-db /path/to/bot.db \
+  --db sqlite:////srv/wgoctopus-restore/wgoctopus.db
+```
+
+- [ ] Start the restored copy in isolation with reconciler and alerts disabled
+      (step 5 in [backup-restore.md](backup-restore.md)); check `/healthz`,
+      open the imported instance and verify peer counts, addresses and endpoint.
+- [ ] Compare the rehearsal report with the dry-run: same counts, no new
+      warnings, rendered-state SHA recorded. Record duration, schema version and
+      warnings.
+- [ ] Re-run the rehearsal from a fresh restore at least once to confirm the
+      procedure is repeatable (the import itself is not idempotent by name).
+- [ ] If legacy bot users are also in scope, rehearse
+      `python -m wgoctopus_orch import-users --source /path/to/users.db --dry-run`
+      and then the real run against the restored copy; keep it a separate
+      go/no-go.
+
+### Go/no-go
+
+- [ ] Rehearsal report reviewed and accepted; dry-run and real report counts
+      match the source inventory.
+- [ ] Fresh verified snapshot + separate key export exist, and the rollback
+      snapshot path, matching image and key are confirmed.
+- [ ] Target name/port still free; no conflicting instance was created since
+      preflight.
+- [ ] The exact live command, flags, `--db` URL and master-key source are written
+      down and reviewed; the operator knows that `--dry-run` must be removed for
+      the live run.
+
+### Live apply and reconciliation (only in the window)
+
+- [ ] Apply the rehearsed command to the live database. Capture stdout, then
+      check `result=ok`, exit `0`, counts and warnings.
+- [ ] Verify the imported instance in the API/UI: settings, peers, encrypted
+      material decrypts, and no node placement exists yet.
+- [ ] Place the instance explicitly through the UI/API, reconcile it, and confirm
+      the node reaches `IN_SYNC` with `applied_revision == desired_revision`
+      before touching other nodes.
+- [ ] Verify traffic and the rendered interface; check
+      `wgoctopus_instances`, `wgoctopus_peers`, handshake and scrape metrics.
+- [ ] Record the final report, snapshot path, schema version and image tag, then
+      unfreeze writers/bot.
+
+### Rollback
+
+- [ ] Trigger rollback on any integrity or decryption failure, unexpected
+      duplicate (exit `2`), invalid rendered state, missing peers, or a node that
+      does not reconcile. Stop; do not hand-edit the database.
+- [ ] Stop the orchestrator, restore the pre-window snapshot and the key that was
+      active with it, start the matching image, and confirm `/healthz` plus a
+      known encrypted record (steps 6-7 in [backup-restore.md](backup-restore.md)).
+- [ ] The import has no undo command and does not place instances: a restore is
+      the rollback unit. Events and desired-state changes made after the snapshot
+      are lost; reconcile from the restored state and re-check the bot.
+
 ## Import a server `.conf` through the API
 
 `POST /v1/instances/import` accepts `{"name":"wg0","config":"[Interface]..."}`.

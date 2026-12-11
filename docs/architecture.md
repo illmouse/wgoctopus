@@ -77,7 +77,7 @@ If an agent already holds the desired revision but the orchestrator has no match
 | Agent or AWG daemon exits | That node's interfaces become unavailable. | Agent restarts the daemon; orchestrator detects loss through health checks and failover may switch instances. |
 | Management tunnel unavailable | Node cannot be managed or confirmed live over the management path. | Does not itself prove client traffic is broken; investigate separately. |
 | Hop backend failure | Client traffic through that hop fails. | The probe detects the failure; failover switches the backend and flushes conntrack. |
-| Orchestrator store lost | Central desired state is lost. | Back up the orchestrator store; node backups are unnecessary. |
+| Orchestrator store lost | Central desired state is lost. | Back up the orchestrator store and its master key separately; see [backup-restore.md](backup-restore.md). |
 | Obfuscation S/H parameters changed | Existing client compatibility is broken. | Treat as a dangerous change and require explicit acknowledgement. |
 
 ## Trust and security

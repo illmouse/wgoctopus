@@ -5,6 +5,8 @@ never expose /v1 to cookie sessions; they call the same service functions as the
 """
 import ipaddress
 import json
+import os
+import tempfile
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
@@ -12,11 +14,12 @@ from urllib.parse import parse_qs
 
 import qrcode
 from fastapi import HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from qrcode.image.svg import SvgPathImage
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
 from . import (
@@ -67,6 +70,23 @@ SECURITY_HEADERS = {
     "Cache-Control": "no-store",
 }
 PEER_PAGE = 50
+WGEASY_IMPORT_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _begin_sqlite_outer_transaction(session):
+    """Start SQLite's deferred BEGIN before the importer issues a SAVEPOINT.
+
+    pysqlite emits BEGIN only for DML. If the first statement of an outer
+    transaction is a SAVEPOINT, SQLite treats it as outermost and RELEASE
+    commits it, so a failed import could not be rolled back.
+    """
+    if session.get_bind().dialect.name != "sqlite":
+        return
+    connection = session.connection().connection
+    if connection is not None and not connection.dbapi_connection.in_transaction:
+        session.execute(text("BEGIN"))
+
+
 def failover_error(error):
     known = {
         "not_pending": lambda: t("py.proposal_already_decided"), "expired": lambda: t("py.proposal_expired"),
@@ -1358,6 +1378,140 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         except (ValueError, TypeError, UnicodeDecodeError, IntegrityError):
             return message(request, info, 422, t("py.invalid_server_configuration_or_conflicting"))
 
+    @app.post("/ui/instances/import/wgeasy", include_in_schema=False)
+    async def instance_import_wgeasy(request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        content_type = request.headers.get("content-type", "")
+        if content_type.split(";", 1)[0].strip().lower() != "multipart/form-data":
+            return message(request, info, 400, t("py.wgeasy_import_multipart_required"))
+        if "boundary=" not in content_type.lower():
+            return message(request, info, 400, t("py.wgeasy_import_malformed_multipart"))
+        from starlette.formparsers import MultiPartException, MultiPartParser
+
+        max_body = WGEASY_IMPORT_MAX_BYTES + 64 * 1024
+        try:
+            declared = int(request.headers.get("content-length", "0") or 0)
+        except ValueError:
+            declared = 0
+        if declared > max_body:
+            return message(request, info, 413, t("py.wgeasy_database_exceeds_limit"))
+        received = 0
+
+        async def bounded_stream():
+            nonlocal received
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > max_body:
+                    raise MultiPartException("request body exceeds the upload limit")
+                yield chunk
+
+        try:
+            form = await MultiPartParser(request.headers, bounded_stream(), max_files=1, max_fields=8).parse()
+        except MultiPartException:
+            if received > max_body:
+                return message(request, info, 413, t("py.wgeasy_database_exceeds_limit"))
+            return message(request, info, 400, t("py.wgeasy_import_malformed_multipart"))
+        except (ValueError, TypeError):
+            return message(request, info, 400, t("py.wgeasy_import_malformed_multipart"))
+        try:
+            return await _import_wgeasy_form(request, info, form)
+        finally:
+            await form.close()
+
+    async def _import_wgeasy_form(request, info, form):
+        if not webauth.check_csrf(info, request.headers.get("x-csrf-token") or str(form.get("_csrf", ""))):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        name = str(form.get("name", "")).strip()
+        action = str(form.get("action", "preview"))
+        if action not in ("preview", "apply"):
+            return message(request, info, 422, t("py.wgeasy_import_failed"))
+        if action == "apply" and str(form.get("confirm", "")).lower() not in ("on", "true", "1", "yes"):
+            return message(request, info, 409, t("py.wgeasy_import_confirmation"))
+        if action == "apply" and not name:
+            return message(request, info, 422, t("py.wgeasy_import_name_required"))
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            return message(request, info, 422, t("py.not_a_wgeasy_database"))
+        from .importer import (
+            ImportFailure,
+            _count_warnings,
+            apply_parsed,
+            parse_wgeasy_db,
+            validate_parsed,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="wgoctopus-wgeasy-") as temporary:
+            db_path = Path(temporary) / "wg-easy.db"
+            written = 0
+            try:
+                descriptor = os.open(db_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, "wb") as target:
+                    while True:
+                        chunk = await upload.read(64 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > WGEASY_IMPORT_MAX_BYTES:
+                            return message(request, info, 413, t("py.wgeasy_database_exceeds_limit"))
+                        target.write(chunk)
+            except OSError:
+                return message(request, info, 500, t("py.wgeasy_import_failed"))
+            with db_path.open("rb") as source:
+                if source.read(16) != b"SQLite format 3\x00":
+                    return message(request, info, 422, t("py.not_a_wgeasy_database"))
+
+            def parse_and_validate():
+                parsed = parse_wgeasy_db(db_path)
+                return parsed, validate_parsed(parsed)
+
+            try:
+                parsed, problems = await run_in_threadpool(parse_and_validate)
+            except ImportFailure as exc:
+                return message(request, info, 422, t("py.wgeasy_import_invalid", code=exc.code))
+            except Exception:  # noqa: BLE001 - untrusted SQLite must not leak parser details
+                return message(request, info, 422, t("py.wgeasy_import_invalid", code="BAD_STRUCTURE"))
+            if problems:
+                codes = ", ".join(sorted({problem.code for problem in problems}))
+                return message(request, info, 422, t("py.wgeasy_import_invalid", code=codes))
+            warnings = ", ".join(f"{warning.code} ({warning.count})"
+                                 for warning in _count_warnings(parsed.warnings)) or t("instances.wgeasy_no_warnings")
+            enabled = sum(peer.enabled for peer in parsed.peers)
+            if action == "preview":
+                return message(request, info, 200, t(
+                    "instances.wgeasy_preview_ok", peers=len(parsed.peers), enabled=enabled, warnings=warnings))
+
+            def commit_import():
+                # A local session in the worker thread; request sessions never cross threads.
+                with sessions.begin() as session:
+                    _begin_sqlite_outer_transaction(session)
+                    conflict = session.scalar(select(Instance.id).where(
+                        (Instance.name == name) | (Instance.listen_port == parsed.listen_port)))
+                    if conflict is not None:
+                        return None
+                    return apply_parsed(session, parsed, name, crypto).id
+
+            try:
+                ident = await run_in_threadpool(commit_import)
+            except IntegrityError:
+                return message(request, info, 409, t("py.wgeasy_import_conflict"))
+            except (ValueError, TypeError):
+                return message(request, info, 422, t("py.check_the_instance_name_address"))
+            except Exception:  # noqa: BLE001 - the transaction rolled back; keep errors value-free
+                return message(request, info, 500, t("py.wgeasy_import_failed"))
+            if ident is None:
+                return message(request, info, 409, t("py.wgeasy_import_conflict"))
+            try:
+                audit("web.wgeasy_import", info, {
+                    "instance_id": ident,
+                    "peers": len(parsed.peers),
+                    "peers_enabled": enabled,
+                })
+            except Exception:  # noqa: BLE001, S110 - audit is best-effort after the import committed
+                pass
+            return RedirectResponse(f"/ui/instances/{ident}", status_code=303, headers=SECURITY_HEADERS)
+
     def update_obfuscation(instance_id, request, info, payload, *, regenerate=False):
         if payload.get("confirm_break_clients") not in (True, "on", "true", "1"):
             return message(request, info, 409, t("py.confirmation_is_required_clients_will"))
@@ -2238,8 +2392,10 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         status, offset = (status if status in REQUEST_STATES else "all"), max(offset, 0)
         with sessions() as s:
             rows, total = requests(s, None if status == "all" else status, LIST_PAGE, offset)
-        return render("requests.html", request, info, requests=rows, total=total, status=status, states=REQUEST_STATES, offset=offset,
-                      page_size=LIST_PAGE, can_decide=webauth.has_role(info.role, "admin"))
+            available_instances = instances(s)
+        return render("requests.html", request, info, requests=rows, total=total, status=status, states=REQUEST_STATES,
+                      offset=offset, page_size=LIST_PAGE, can_decide=webauth.has_role(info.role, "admin"),
+                      available_instances=available_instances)
 
     @app.post("/ui/requests/{request_id}/approve", include_in_schema=False)
     async def request_approve(request_id: int, request: Request):
@@ -2253,9 +2409,14 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             limit = -2
         if limit < -1:
             return render("_error.html", request, info, text=t("py.device_limit_must_be_a"))
-        _, error = run(ops.approve, request_id, limit)
+        try:
+            instance_ids = list(dict.fromkeys(int(value) for value in form.get("instance_ids", [])))
+        except ValueError:
+            return render("_error.html", request, info, text=t("requests.invalid_instances"))
+        _, error = run(ops.approve, request_id, limit, instance_ids)
         if not error:
-            audit("web.request_approve", info, {"request_id": request_id, "default_limit": limit})
+            audit("web.request_approve", info, {"request_id": request_id, "default_limit": limit,
+                                                "instance_ids": instance_ids})
         return refreshed(request, info, error)
 
     @app.post("/ui/requests/{request_id}/decline", include_in_schema=False)

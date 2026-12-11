@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import ipaddress
 import json
@@ -90,6 +92,17 @@ def _verified_private(private: str, public: str) -> None:
         matches = False
     if not matches:
         raise _failure("KEY_MISMATCH")
+
+
+def _valid_wg_key(value: Any) -> bool:
+    """Return True for a canonical 32-byte WireGuard base64 key."""
+    if not isinstance(value, str) or len(value) != 44:
+        return False
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (TypeError, ValueError, binascii.Error):
+        return False
+    return len(raw) == 32 and base64.b64encode(raw).decode("ascii") == value
 
 
 def _unique_peers(peers: list[ParsedPeer]) -> None:
@@ -262,7 +275,7 @@ def parse_server_conf(text: str) -> ParsedInstance:
 def _int_or_none(value: Any) -> int | None:
     try:
         return int(value) if value is not None and str(value).strip() else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -300,13 +313,20 @@ def _count_warnings(warnings: list[Warning]) -> list[Warning]:
 
 
 def parse_wgeasy(source_dir: str | Path, bot_db: str | Path | None = None) -> ParsedInstance:
-    """Parse a wg-easy SQLite backup opened strictly read-only."""
-    path = Path(source_dir) / "wg-easy.db"
+    """Parse a wg-easy backup directory opened strictly read-only."""
+    return parse_wgeasy_db(Path(source_dir) / "wg-easy.db", bot_db)
+
+
+def parse_wgeasy_db(path: str | Path, bot_db: str | Path | None = None) -> ParsedInstance:
+    """Parse a wg-easy SQLite database file opened strictly read-only."""
+    path = Path(path)
     if not path.is_file():
         raise _failure("MISSING_FILE")
     warnings: list[Warning] = []
     try:
-        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=5.0)
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA trusted_schema = OFF")
         interface = _first(conn, "interfaces_table")
         if not {"name", "port", "private_key", "public_key", "ipv4_cidr"} <= interface.keys():
             raise _failure("BAD_STRUCTURE")
@@ -382,7 +402,7 @@ def parse_wgeasy(source_dir: str | Path, bot_db: str | Path | None = None) -> Pa
                               awg_version=_detect_awg_version(obf))
     except ImportFailure:
         raise
-    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, StopIteration):
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, StopIteration, OverflowError):
         raise _failure("BAD_STRUCTURE") from None
     finally:
         if "conn" in locals():
@@ -446,13 +466,20 @@ def validate_parsed(parsed: ParsedInstance) -> list[Problem]:
             result.append(Problem("PEER_IP_OUT_OF_SUBNET", f"{field_name}.allowed_ip"))
         if peer.allowed_ip in seen_ips:
             result.append(Problem("DUPLICATE_PEER_IP", f"{field_name}.allowed_ip"))
-        if peer.public_key in seen_keys:
+        if isinstance(peer.public_key, str) and peer.public_key in seen_keys:
             result.append(Problem("DUPLICATE_PEER_KEY", f"{field_name}.public_key"))
         seen_ips.add(peer.allowed_ip)
-        seen_keys.add(peer.public_key)
+        if isinstance(peer.public_key, str):
+            seen_keys.add(peer.public_key)
+        if not _valid_wg_key(peer.public_key):
+            result.append(Problem("PEER_PUBLIC_KEY_INVALID", f"{field_name}.public_key"))
+        if peer.preshared_key and not _valid_wg_key(peer.preshared_key):
+            result.append(Problem("PEER_PRESHARED_KEY_INVALID", f"{field_name}.preshared_key"))
         if not peer.private_key:
             parsed.warnings.append(Warning("PEER_NO_PRIVATE_KEY", 1))
         else:
+            if not _valid_wg_key(peer.private_key):
+                result.append(Problem("PEER_PRIVATE_KEY_INVALID", f"{field_name}.private_key"))
             try:
                 mismatch = derive_public(peer.private_key) != peer.public_key
             except (ValueError, TypeError):
@@ -509,7 +536,8 @@ def _wg0_peers(path: str | Path) -> set[tuple[str, str]]:
     return result
 
 
-def _apply(session, parsed: ParsedInstance, name: str, crypto: Crypto) -> Instance:
+def apply_parsed(session, parsed: ParsedInstance, name: str, crypto: Crypto) -> Instance:
+    """Create one instance and its peers from a validated parsed source."""
     instance = service.create_instance(
         session, name, parsed.listen_port, parsed.address, private_key=parsed.private_key,
         obfuscation=service.complete_import_obfuscation(
@@ -526,6 +554,9 @@ def _apply(session, parsed: ParsedInstance, name: str, crypto: Crypto) -> Instan
                             allowed_ip=peer.allowed_ip, enabled=peer.enabled,
                             owner=peer.owner, crypto=crypto)
     return instance
+
+
+_apply = apply_parsed  # backward-compatible internal alias
 
 
 def _database_url(value: str | None) -> str:
@@ -565,7 +596,7 @@ def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = Fals
                 factory = make_session_factory(engine)
                 stage_crypto = Crypto(Fernet.generate_key())
                 with factory() as session:
-                    instance = _apply(session, parsed, name, stage_crypto)
+                    instance = apply_parsed(session, parsed, name, stage_crypto)
                     node = Node(name="staging", ssh_host="192.0.2.1", ssh_user="staging",
                                 mgmt_mode="push", agent_token_enc=stage_crypto.encrypt("staging"))
                     session.add(node)
@@ -595,7 +626,7 @@ def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = Fals
                                 failure, result = "MASTER_KEY_MISSING", "FAILED"
                             if not failure:
                                 try:
-                                    instance = _apply(session, parsed, name, real_crypto)
+                                    instance = apply_parsed(session, parsed, name, real_crypto)
                                 except Exception as exc:  # noqa: BLE001 - every apply failure needs cleanup
                                     session.rollback()
                                     failure, result = f"APPLY_FAILED:{type(exc).__name__}", "FAILED"

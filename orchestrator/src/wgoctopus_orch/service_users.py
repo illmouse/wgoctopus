@@ -1,7 +1,7 @@
 import re
 import secrets
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from . import service
 from .models import (
@@ -242,6 +242,20 @@ def grant_instance_access(session, username, instance_id, device_limit=None):
         return access
 
 
+def ensure_instance_access(session, username, instance_id):
+    """Ensure a grant exists without changing an existing per-instance quota."""
+    user = get_user(session, username)
+    if not user:
+        raise UserError("not_found", "user not found")
+    existing = session.scalar(select(UserInstanceAccess).where(
+        UserInstanceAccess.user_id == user.id,
+        UserInstanceAccess.instance_id == instance_id,
+    ))
+    if existing is not None:
+        return existing
+    return grant_instance_access(session, username, instance_id, None)
+
+
 def revoke_instance_access(session, username, instance_id):
     user = get_user(session, username)
     if not user:
@@ -312,32 +326,79 @@ def set_request_refs(session, id, refs):
         return row
 
 
-def _decide(session, id, status, admin_tg_id, admin_username, default_limit=3):
+def _selected_instance_ids(session, instance_ids):
+    """Validate an explicit instance selection for an access approval."""
+    if not instance_ids:
+        raise UserError("invalid", "select at least one instance")
+    try:
+        ids = [int(value) for value in instance_ids]
+    except (TypeError, ValueError):
+        raise UserError("invalid", "invalid instance selection") from None
+    if any(value < 1 for value in ids):
+        raise UserError("invalid", "invalid instance selection")
+    ids = list(dict.fromkeys(ids))
+    found = set(session.scalars(select(Instance.id).where(Instance.id.in_(ids))).all())
+    if len(found) != len(ids):
+        raise UserError("instance_not_found", "instance not found")
+    return ids
+
+
+def _request_username(row):
+    """Resolve a legacy or current request username once, before lookups and grants."""
+    if row.username:
+        try:
+            return normalize_username(row.username)
+        except UserError:
+            pass
+    return f"user{row.tg_id}"
+
+
+def _decide(session, id, status, admin_tg_id, admin_username, default_limit=3, instance_ids=None):
+    if default_limit < -1:
+        raise UserError("invalid", "invalid default limit")
     with service._transaction(session):
         row = session.get(UserRequest, id)
         if not row: raise UserError("not_found", "request not found")
         if row.status != "pending": raise UserError("conflict", "request already processed")
+        selected = _selected_instance_ids(session, instance_ids) if status == "approved" and row.type == "access" else []
+        # Claim the pending row first so a concurrent decision cannot create a second user or grant set.
+        claimed = session.execute(
+            update(UserRequest)
+            .where(UserRequest.id == id, UserRequest.status == "pending")
+            .values(
+                status=status,
+                admin_id=admin_tg_id,
+                admin_username=normalize_username(admin_username) if admin_username else None,
+                decided_at=now_utc(),
+            )
+        )
+        if claimed.rowcount != 1:
+            raise UserError("conflict", "request already processed")
         if status == "approved":
             if row.type == "access":
-                username = row.username or f"user{row.tg_id}"
+                username = _request_username(row)
                 existing = session.scalar(select(BotUser).where(BotUser.username == username))
                 if existing and existing.tg_id not in (None, row.tg_id): raise UserError("conflict", "username belongs to another user")
                 created = not existing
                 if not existing: existing = BotUser(username=username, tg_id=row.tg_id, config_limit=default_limit)
                 else: existing.tg_id = row.tg_id
                 session.add(existing)
+                session.flush()
                 if created: service._event(session, "user.created", existing.username)
+                for instance_id in selected:
+                    # Grant only missing access; an existing per-instance quota stays untouched.
+                    ensure_instance_access(session, existing.username, instance_id)
             else:
                 user = session.scalar(select(BotUser).where(BotUser.tg_id == row.tg_id))
                 if not user: raise UserError("not_found", "user not found")
                 user.config_limit = row.requested_limit
-        row.status, row.admin_id, row.admin_username, row.decided_at = status, admin_tg_id, normalize_username(admin_username) if admin_username else None, now_utc()
         service._event(session, "request." + status, str(row.id))
+        session.refresh(row)
         return row
 
 
-def approve_request(session, id, admin_tg_id, admin_username, default_limit=3):
-    return _decide(session, id, "approved", admin_tg_id, admin_username, default_limit)
+def approve_request(session, id, admin_tg_id, admin_username, default_limit=3, instance_ids=None):
+    return _decide(session, id, "approved", admin_tg_id, admin_username, default_limit, instance_ids)
 
 
 def decline_request(session, id, admin_tg_id, admin_username):

@@ -3,6 +3,21 @@
 {% block title %}Instances - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(t("instances.new_instance") if new_only else t("instances.instances"), t("instances.configure_new") if new_only else t("instances.fleet_services")) %}{% if can_create and not new_only %}<a class="btn btn-primary" href="/ui/instances/new">{{ t("instances.add") }}</a>{% endif %}{% endcall %}
+{% if can_create and not new_only %}
+<section class="card mb-3">
+  <div class="card-header"><h2 class="card-title">{{ t("instances.import_wgeasy") }}</h2></div>
+  <div class="card-body">
+    <p class="text-secondary">{{ t("instances.import_wgeasy_hint") }}</p>
+    <form method="post" action="/ui/instances/import/wgeasy" enctype="multipart/form-data" class="row g-3">
+      <input type="hidden" name="_csrf" value="{{ info.csrf }}">
+      <div class="col-12 col-md-6">{% call form_field("Name", "iw-name", t("instances.name_required_to_import")) %}<input class="form-control" id="iw-name" name="name" maxlength="15">{% endcall %}</div>
+      <div class="col-12 col-md-6">{% call form_field(t("instances.wgeasy_db_file"), "iw-file") %}<input class="form-control" id="iw-file" name="file" type="file" accept=".db,application/vnd.sqlite3,application/x-sqlite3" required>{% endcall %}</div>
+      <div class="col-12"><label class="form-check"><input class="form-check-input" type="checkbox" name="confirm" value="on"><span class="form-check-label">{{ t("instances.confirm_wgeasy_import") }}</span></label></div>
+      <div class="col-12">{% call form_actions() %}<button class="btn" type="submit" name="action" value="preview">{{ t("instances.preview") }}</button><button class="btn btn-primary" type="submit" name="action" value="apply">{{ t("instances.import_instance") }}</button>{% endcall %}</div>
+    </form>
+  </div>
+</section>
+{% endif %}
 {% if can_create and new_only %}
 {% if form_error %}<p class="text-danger" role="alert">{{ form_error }}</p>{% endif %}
 <div class="btn-list mb-3" role="tablist" aria-label="{{ t('instances.instance_creation') }}">

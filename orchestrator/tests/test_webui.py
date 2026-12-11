@@ -1064,20 +1064,23 @@ def test_operator_confirms_and_rejects_failover(ui):
     assert [(e.kind, e.subject, e.data) for e in events] == [("web.failover_confirm", "ops", {"proposal_id": proposal}), ("web.failover_reject", "ops", {"proposal_id": proposal})]
 
 
-def make_requests(sessions):
-    with sessions() as s:
+def make_requests(sessions, crypto):
+    with sessions.begin() as s:
+        one = service.create_instance(s, "one-net", 51870, "192.0.2.70/24", crypto=crypto)
+        two = service.create_instance(s, "two-net", 51871, "192.0.2.71/24", crypto=crypto)
         access = service_users.create_request(s, "access", 1001, "@Newbie", "New", "Bie").id
         other = service_users.create_request(s, "access", 1002, "second", None, None).id
-    with sessions() as s:
-        service_users.approve_request(s, other, 5, "root")
+        one_id, two_id = one.id, two.id
+    with sessions.begin() as s:
+        service_users.approve_request(s, other, 5, "root", instance_ids=[two_id])
         service_users.create_request(s, "limit", 1002, "second", None, None, 7)
         limit = service_users.list_requests(s, "pending", "limit")[0].id
-    return access, limit
+    return access, limit, one_id
 
 
-def test_requests_page_filters_and_roles(ui, monkeypatch):
+def test_requests_page_filters_and_roles(ui, monkeypatch, crypto):
     client, sessions = ui
-    _access, limit = make_requests(sessions)
+    _access, limit, _ = make_requests(sessions, crypto)
     assert client.get("/ui/requests").status_code == 303
     login(client, "view")
     page = client.get("/ui/requests")
@@ -1092,6 +1095,7 @@ def test_requests_page_filters_and_roles(ui, monkeypatch):
     login(client)
     admin_page = client.get("/ui/requests")
     assert f"/ui/requests/{limit}/approve" in admin_page.text and 'name="default_limit"' in admin_page.text
+    assert 'name="instance_ids" value="' in admin_page.text and "one-net" in admin_page.text and "two-net" in admin_page.text
     monkeypatch.setattr(webui, "LIST_PAGE", 1)
     assert "Older" in client.get("/ui/requests").text and "Newer" not in client.get("/ui/requests").text
     second = client.get("/ui/requests?offset=1")
@@ -1105,24 +1109,29 @@ def test_empty_requests(ui):
     assert "No requests" in client.get("/ui/requests").text
 
 
-def test_admin_decides_requests(ui):
+def test_admin_decides_requests(ui, crypto):
     client, sessions = ui
-    access, limit = make_requests(sessions)
+    access, limit, instance_id = make_requests(sessions, crypto)
     login(client, "ops")
     headers = csrf_of(client)
-    assert client.post(f"/ui/requests/{access}/approve", content="default_limit=2", headers=headers).status_code == 403
+    assert client.post(f"/ui/requests/{access}/approve", content=f"default_limit=2&instance_ids={instance_id}", headers=headers).status_code == 403
     assert client.post(f"/ui/requests/{access}/decline", headers=headers).status_code == 403
     client.cookies.clear()
     login(client)
-    assert client.post(f"/ui/requests/{access}/approve", content="default_limit=2").status_code == 403  # no CSRF
+    assert client.post(f"/ui/requests/{access}/approve", content=f"default_limit=2&instance_ids={instance_id}").status_code == 403  # no CSRF
     headers = csrf_of(client)
     assert "number" in client.post(f"/ui/requests/{access}/approve", content="default_limit=abc", headers=headers).text
     assert "number" in client.post(f"/ui/requests/{access}/approve", content="default_limit=-5", headers=headers).text
-    ok = client.post(f"/ui/requests/{access}/approve", content="default_limit=2", headers=headers)
+    assert "select at least one instance" in client.post(f"/ui/requests/{access}/approve", content="default_limit=2", headers=headers).text
+    assert "Select a valid set of instances." in client.post(
+        f"/ui/requests/{access}/approve", content="default_limit=2&instance_ids=abc", headers=headers).text
+    ok = client.post(f"/ui/requests/{access}/approve", content=f"default_limit=2&instance_ids={instance_id}", headers=headers)
     assert ok.status_code == 204 and ok.headers["hx-refresh"] == "true"
     with sessions() as s:
         user = service_users.get_user(s, "newbie")
         assert user.config_limit == 2 and user.tg_id == 1001
+        access_rows = service_users.list_instance_access(s, "newbie")
+        assert [(row.instance_id, row.device_limit) for row, _ in access_rows] == [(instance_id, None)]
         row = s.get(UserRequest, access)
         assert row.status == "approved" and row.admin_id is None
     assert "already processed" in client.post(f"/ui/requests/{access}/approve", headers=headers).text
@@ -1137,8 +1146,8 @@ def test_admin_decides_requests(ui):
         assert s.get(UserRequest, declined).status == "declined"
         events = s.scalars(select(Event).where(Event.kind.like("web.request_%")).order_by(Event.id)).all()
     assert [(e.kind, e.subject, e.data) for e in events] == [
-        ("web.request_approve", "admin", {"request_id": access, "default_limit": 2}),
-        ("web.request_approve", "admin", {"request_id": limit, "default_limit": 3}),
+        ("web.request_approve", "admin", {"request_id": access, "default_limit": 2, "instance_ids": [instance_id]}),
+        ("web.request_approve", "admin", {"request_id": limit, "default_limit": 3, "instance_ids": []}),
         ("web.request_decline", "admin", {"request_id": declined})]
 
 

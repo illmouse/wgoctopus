@@ -58,6 +58,33 @@ def _key_command(name, argv):
         return 1
 
 
+def _backup_command(argv):
+    import argparse
+    from pathlib import Path
+
+    from .backup import BackupError, create_backup
+    from .config import database_url
+    parser = argparse.ArgumentParser(prog="wgoctopus-orch backup")
+    parser.add_argument(
+        "--db",
+        default=database_url(),
+        help="SQLite database URL (opened read/write, never created)",
+    )
+    parser.add_argument("--out", required=True, help="destination file; never the live database")
+    parser.add_argument("--force", action="store_true", help="overwrite an existing destination")
+    args = parser.parse_args(argv)
+    try:
+        result = create_backup(args.db, Path(args.out), force=args.force)
+    except (BackupError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    schema = f", schema {result['schema_version']}" if result["schema_version"] else ""
+    print(f"backup written to {result['path']} ({result['bytes']} bytes, integrity ok{schema})")
+    print("the snapshot holds encrypted secrets but not the master key; "
+          "keep the key (export-key) apart from database backups", file=sys.stderr)
+    return 0
+
+
 def _recovery_command(name, argv):
     import argparse
     import getpass
@@ -319,6 +346,8 @@ def main():
             return 1
     if len(sys.argv) > 1 and sys.argv[1] in ("rotate-master-key", "export-key"):
         return _key_command(sys.argv[1], sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "backup":
+        return _backup_command(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] in ("reset-admin", "reset-token"):
         return _recovery_command(sys.argv[1], sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "rotate-ssh-key":

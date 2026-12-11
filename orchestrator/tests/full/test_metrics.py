@@ -91,3 +91,17 @@ def test_metrics_database_series_and_reconcile_counters(api):
     assert 'wgoctopus_instance_active_node{instance="metrics-wg",node="standby"} 1' in client.get("/metrics").text
     client.delete(f"/v1/hops/{hop['id']}/links/{instance['id']}").raise_for_status()
     assert "wgoctopus_hop_route{hop=\"hop\"" not in client.get("/metrics").text
+
+
+def test_metrics_failover_last_event_timestamp_first_event(api):
+    client, sessions, _, _ = api
+    when = datetime(2026, 1, 1, tzinfo=UTC)
+    with sessions() as db:
+        db.add(Event(kind="failover.executed", subject="1", data={}, ts=when))
+        db.commit()
+    text = client.get("/metrics").text
+    # The first event of a kind must be visible, not only later counter deltas.
+    assert f'wgoctopus_failover_last_event_timestamp_seconds{{kind="failover.executed"}} {when.timestamp()}' in text
+    # Only the three failover outcome kinds are exported by this gauge.
+    assert 'wgoctopus_failover_last_event_timestamp_seconds{kind="failover.failed"}' not in text
+    assert 'wgoctopus_failover_last_event_timestamp_seconds{kind="metric.test"}' not in text

@@ -5,8 +5,9 @@ roll back. Applies to a single self-hosted deployment (one orchestrator, `worker
 Deployment manifests are intentionally out of scope — each operator deploys their own;
 see `deploy/README.md`.
 
-Status: this is the interim procedure. Backup/restore tooling (roadmap item 4) is not
-built yet, so §3 is a manual procedure until item 4 lands.
+Status: this is the interim procedure. Backup/restore tooling and the procedure are in
+[backup-restore.md](backup-restore.md); the restore drill is still pending and must be
+run before production reliance.
 
 ## 1. Components and images
 
@@ -40,20 +41,27 @@ records it on the node (`node.agent_version` / `node.agent_image_id`).
 with agents at N-1 (and ideally N-2). This is what makes the order above safe: the
 control plane learns the new features first, then the data plane is migrated gradually.
 
-## 3. Backup (interim manual procedure)
+## 3. Backup and restore
 
-Backup tooling is roadmap item 4 (deferred). Until then, before any upgrade:
+Full procedure: [backup-restore.md](backup-restore.md). Before any upgrade:
 
-1. **Export the master key:**
-   `wgoctopus-orch export-key --db "$WGOCTOPUS_DATABASE_URL" --out master.key.bak`
-   (writes mode `0600`; `--force` to overwrite). Keep it **separate** from the DB backup.
-2. **Snapshot the SQLite DB** (default `sqlite:///./wgoctopus.db`, from
-   `WGOCTOPUS_DATABASE_URL`): `sqlite3 wgoctopus.db ".backup 'wgoctopus-<date>.db'"`.
-3. **Verify the backup restores** to a scratch location before proceeding.
+1. **Snapshot the live SQLite DB** with the online backup command (safe while the
+   orchestrator runs; includes committed WAL data, verifies integrity, never overwrites
+   without `--force`):
+   `wgoctopus-orch backup --db "$WGOCTOPUS_DATABASE_URL" --out "/secure/backups/wgoctopus-$(date -u +%Y%m%dT%H%M%SZ).db"`
+2. **Export the master key separately:**
+   `wgoctopus-orch export-key --db "$WGOCTOPUS_DATABASE_URL" --out "/secure/keys/master.key.bak"`
+   (writes mode `0600`; `--force` to overwrite). Do not store it in the same archive,
+   volume, or credentials as the DB snapshot.
+3. **Verify the pair** on an isolated destination: `PRAGMA integrity_check` is `ok`,
+   the schema version matches the image (or migrates forward), and the app starts with
+   the restored key and passes `/healthz`. A wrong key must be refused.
 
 Because migrations are forward-only, the DB snapshot **plus its matching orchestrator
 image** is the rollback unit (§6). A DB without its master key (or vice versa) is
-useless — keep both, stored separately.
+useless — keep both, stored separately. The restore drill in `backup-restore.md` is
+still pending and must be run before production reliance.
+
 
 ## 4. Agent rollout via Stage G
 

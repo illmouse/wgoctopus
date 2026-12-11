@@ -158,6 +158,23 @@ def render_metrics(session: Session, reconciler=None, version="0.1.0", now=None,
     family("wgoctopus_events_total", "counter", "Persisted event count by kind.")
     for kind, count in session.execute(select(Event.kind, func.count(Event.id)).group_by(Event.kind).order_by(Event.kind)):
         sample("wgoctopus_events_total", {"kind": kind}, count)
+    # Narrow recency signal for failover outcomes. A counter sample exists only
+    # after a kind has appeared, so increase() cannot see the first event; this
+    # gauge is emitted as soon as the first row exists and carries its time.
+    failover_outcome_kinds = ("failover.executed", "failover.failed", "failover.no_candidate")
+    family("wgoctopus_failover_last_event_timestamp_seconds", "gauge",
+           "Timestamp of the latest failover outcome event by kind; absent if none was recorded.")
+    for kind, latest in session.execute(
+            select(Event.kind, func.max(Event.ts))
+            .where(Event.kind.in_(failover_outcome_kinds))
+            .group_by(Event.kind).order_by(Event.kind)):
+        if latest is None:
+            continue
+        if isinstance(latest, str):
+            latest = datetime.fromisoformat(latest)
+        if latest.tzinfo is None:
+            latest = latest.replace(tzinfo=UTC)
+        sample("wgoctopus_failover_last_event_timestamp_seconds", {"kind": kind}, latest.timestamp())
     if callable(status_fn):
         family("wgoctopus_reconcile_outcomes_total", "counter", "Reconcile outcomes since process start; resets on restart.")
         for outcome, count in sorted(reconciler.counters().items()) if hasattr(reconciler, "counters") else ():

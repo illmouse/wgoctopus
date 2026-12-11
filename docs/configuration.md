@@ -94,7 +94,7 @@ Implementation decisions (8a.2 steps 1-3):
 | Master key next to the database | **Decided and implemented (8a.1): envelope encryption** (see "Master key: accepted decisions" at the end). Original note: needed a separate analysis (threat model, alternatives such as ENV-only, OS keyring, external KMS, passphrase-derived key). Until decided, the canary check and the "never auto-generate over existing encrypted data" rule stay as design constraints. |
 | First-run takeover | **Implemented (8a.3 stage 3).** Setup mode (see "Zero-env start: setup mode" below) with a one-time token. |
 | Self-lockout through the UI | **Open.** CLI recovery (`reset-admin`, `reset-token`) is implemented (8a.3 stage 4); To be examined separately (which keys are lockout-prone, confirmation or auto-revert, CLI recovery). |
-| Backups hold everything (DB plus key) | **Deferred.** To be worked out separately; the P0 backup/restore task waits for the master key decision. |
+| Backups hold everything (DB plus key) | **Addressed.** The database snapshot and the master-key export are separate artefacts and must be stored separately; see [backup-restore.md](backup-restore.md). |
 | Removed ENV reveals an old DB value | **Open.** Needs more thought: the shadowed-value display is a proposal, not a decision. |
 
 ## Zero-env start: setup mode and recovery (8a.3 stages 3-4)
@@ -203,14 +203,14 @@ SSH private keys (root on every node), Telegram and OIDC secrets, and per-node s
 2. **Pluggable KEK provider, resolved in this order:** `MASTER_KEY` / `MASTER_KEY_FILE` (B or C) > existing key file in the data dir > generate file (A) only when the DB holds no encrypted data. F and D can be added later as providers.
 3. **Zero-env default is A, with an honest warning.** While the key comes from the data-dir file, the UI shows a persistent banner: "master key is stored next to the database; for production supply it from a separate mount".
 4. **Canary and refuse-to-start stay:** a missing or wrong key with existing encrypted data stops startup; it never generates a new key.
-5. **Recovery tooling:** CLI `rotate-master-key`, and an export of the key for backup that is kept apart from DB backups (feeds the deferred backup task).
+5. **Recovery tooling:** CLI `rotate-master-key`, and an export of the key for backup that is kept apart from DB backups (see [backup-restore.md](backup-restore.md)).
 6. **Migration:** existing installs use the current key directly. First start after the change wraps a new DEK with it, or treats the old key as the DEK. Pick one and test it with real-data copies.
 
 ### Pitfalls
 
 - A key in the image, in git, or in the bootstrap file defeats everything; bootstrap may only reference it through `{env:}` / `{file:}`.
 - File mode and ownership: the container user must own it, mode 0600; refuse to start if it is world-readable.
-- Backups: a DB-plus-key backup in one archive gives up T1 and T2. The backup design must keep them apart.
+- Backups: a DB-plus-key backup in one archive gives up T1 and T2. The procedure in [backup-restore.md](backup-restore.md) keeps them apart.
 - Fernet keys carry no version; the wrapped-DEK format needs a version field to allow later algorithm changes.
 
 ### Decision needed
@@ -238,10 +238,11 @@ Implementation notes:
 - **Legacy installs: KEK equals DEK.** After the automatic migration the supplied key is both the DEK and the KEK, so nothing is re-encrypted and the env var keeps working unchanged. Run `rotate-master-key` to separate them; until then the wrapping adds no protection.
 - **`wgoctopus-orch rotate-master-key [--db URL] (--new-key-file PATH | --generate)`.** Re-wraps the DEK in one transaction; the DEK and canary are untouched. With a file key the new key is written to `master.key.new` first, the database is committed, then `master.key.new` replaces `master.key`. If the process dies in between, the next start tries `master.key.new` when `master.key` fails and promotes it. Prints the new fingerprint, never the key. A KEK supplied through the environment must be updated by the operator (or the variable removed to use `master.key`).
 - **`wgoctopus-orch export-key [--db URL] (--out FILE [--force] | --stdout)`.** Writes the effective KEK to a `0600` file (refuses to overwrite without `--force`) or to stdout. Keep the export apart from database backups.
+- **`wgoctopus-orch backup [--db URL] --out FILE [--force]`.** Copies an existing SQLite database through the online backup API (committed WAL included, no migrations, source never created), verifies `PRAGMA integrity_check`, writes a single-file snapshot with mode `0600`, and refuses to overwrite without `--force`. It also refuses the live database and its `-wal`/`-shm`/`-journal` sidecars, a symlink destination, and any destination that already has SQLite sidecars (stale WAL pairing is never allowed, even with `--force`). It never reads or embeds the master key. See [backup-restore.md](backup-restore.md).
 - **`wgoctopus-orch rotate-keys [--db URL] [--confirm]`.** Danger zone, manual only (nothing schedules it): rotate the master key (re-wrap the DEK under a new KEK), then the data key itself (a fresh DEK, every encrypted column decrypted with the old one and re-encrypted with the new one in one transaction), then the per-node management SSH keys. Without `--confirm` it prints the report of what still needs manual rotation and changes nothing. With `--confirm` it performs the three rotations in order and prints the final manual-rotation summary; keep a tested backup and expect per-node SSH failures to be reported, not retried. The summary flags secrets the command does not rotate: database secrets re-encrypted under the new DEK but still valid at their source (`instances.private_key_enc`, agent tokens, SSH passwords, stored `ssh_keys`/`peers` key material) must be rotated there, historical `node_revision_history` states are advisory (truncate after a real compromise), and external secrets (`telegram_token`, `web_admin_password`, `oidc_client_secret`, `ssh_key_file`, `ssh_key_passphrase_file`) must be changed in the environment. An env-sourced KEK still wins over the newly written `master.key`: update `WGOCTOPUS_MASTER_KEY(_FILE)` (or unset it) before the next start.
 - **Warning.** While the key comes from `master.key` the start logs: "master key is stored next to the database; supply it from a separate mount for production". The UI banner is a later stage.
 
-Still open: the backup design (deferred) and the backup design (deferred), and the hardening of SSH access. The restricted `authorized_keys` (`restrict,port-forwarding,permitopen="127.0.0.1:<agent_port>"`) and per-node keys are done (roadmap 6a); short-lived SSH certificates remain (optional, later), which reduces the damage of a leak more than any key storage.
+Still open: the restore drill (the documented procedure and tooling are in [backup-restore.md](backup-restore.md)) and the hardening of SSH access. The restricted `authorized_keys` (`restrict,port-forwarding,permitopen="127.0.0.1:<agent_port>"`) and per-node keys are done (roadmap 6a); short-lived SSH certificates remain (optional, later), which reduces the damage of a leak more than any key storage.
 
 ## Removed settings
 
