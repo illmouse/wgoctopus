@@ -73,6 +73,7 @@ S = {
     'devices.search_label': 'Search devices',
     'devices.search_placeholder': 'Device, instance or owner',
     'devices.enabled': 'Enabled',
+    'devices.disabled': 'Disabled',
     'devices.assign_owner': 'Assign owner',
     'devices.actions': 'Actions',
     'devices.online': 'Online',
@@ -125,6 +126,9 @@ S = {
     'requests.decline': 'Decline',
     'requests.empty': 'No requests',
     'requests.empty_hint': 'New requests will appear here.',
+    'requests.focused': 'Showing request #{id}. It stays visible after a decision so you can review the outcome.',
+    'requests.focused_missing': 'Request #{id} was not found in this view.',
+    'requests.clear_focus': 'Back to the request list',
     'requests.newer': '← Newer',
     'requests.older': 'Older →',
 }

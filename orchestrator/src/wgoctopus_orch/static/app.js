@@ -14,6 +14,7 @@ const toast = (message) => {
 // Times: UTC stays the canonical <time datetime> value; the browser formats the
 // visible text in the browser default zone or an explicit IANA zone.
 const TZ_KEY = "wgoctopus.timezone";
+const THEME_KEY = "wgoctopus-theme";
 let timeZoneOverride = null;
 const timeZonePreference = () => {
   if (timeZoneOverride) return timeZoneOverride;
@@ -109,12 +110,44 @@ const syncTableScrollers = (root = document) => {
     element.tabIndex = element.scrollWidth > element.clientWidth + 1 ? 0 : -1;
   });
 };
+const effectiveTheme = (preference) => preference === "light" || preference === "dark"
+  ? preference
+  : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+const initThemeControls = () => {
+  const select = document.querySelector("[data-theme-select]");
+  if (!select) return;
+  let preference = "system";
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === "light" || saved === "dark") preference = saved;
+  } catch (_) { /* storage unavailable: system default for this page */ }
+  select.value = preference;
+  root.setAttribute("data-bs-theme", effectiveTheme(preference));
+  if (!select.dataset.bound) {
+    select.addEventListener("change", () => {
+      const value = select.value === "light" || select.value === "dark" ? select.value : "system";
+      try {
+        if (value === "system") localStorage.removeItem(THEME_KEY);
+        else localStorage.setItem(THEME_KEY, value);
+      } catch (_) { /* keep the choice for this page only */ }
+      root.setAttribute("data-bs-theme", effectiveTheme(value));
+      const label = select.options[select.selectedIndex]?.textContent || value;
+      const message = (select.dataset.themeChanged || "Theme changed to __THEME__.").replace("__THEME__", label);
+      const status = document.querySelector("[data-theme-status]");
+      if (status) status.textContent = message;
+      toast(message);
+    });
+    select.dataset.bound = "1";
+  }
+};
 initTimeZoneControls();
+initThemeControls();
 syncTableScrollers();
 addEventListener("load", () => syncTableScrollers());
 addEventListener("resize", () => syncTableScrollers());
 addEventListener("storage", (event) => {
   if (event.key === TZ_KEY) initTimeZoneControls();
+  if (event.key === THEME_KEY) initThemeControls();
 });
 const bulkUpdate = (form) => {
   const boxes = [...form.querySelectorAll("input[data-row-select]")];
@@ -156,18 +189,330 @@ document.addEventListener("change", (event) => {
   }
   bulkUpdate(form);
 });
-document.addEventListener("input", (event) => {
-  if (!event.target.matches("[data-table-search]")) return;
-  const query = event.target.value.trim().toLocaleLowerCase();
-  document.querySelectorAll(event.target.dataset.tableSearch).forEach((row) => {
-    row.hidden = !row.textContent.toLocaleLowerCase().includes(query);
-    if (row.hidden) {
+/* shared help: one fixed bubble serves every .info-tip, so cards and table scrollers cannot clip it */
+const tooltipBubble = (() => {
+  let bubble = document.getElementById("app-tooltip");
+  if (!bubble) {
+    bubble = document.createElement("div");
+    bubble.id = "app-tooltip";
+    bubble.className = "help-tip-bubble";
+    bubble.setAttribute("role", "tooltip");
+    bubble.hidden = true;
+    document.body.append(bubble);
+  }
+  return bubble;
+})();
+let tooltipTimer = null;
+let tooltipTrigger = null;
+const hideTip = () => {
+  clearTimeout(tooltipTimer);
+  tooltipBubble.hidden = true;
+  tooltipTrigger = null;
+};
+const placeTip = (trigger) => {
+  tooltipBubble.textContent = trigger.dataset.tip || "";
+  tooltipBubble.hidden = false;
+  const rect = trigger.getBoundingClientRect();
+  const box = tooltipBubble.getBoundingClientRect();
+  let top = rect.bottom + 8;
+  if (top + box.height > innerHeight - 8) top = Math.max(8, rect.top - box.height - 8);
+  let left = rect.left;
+  left = Math.max(8, Math.min(left, innerWidth - box.width - 8));
+  tooltipBubble.style.top = `${top}px`;
+  tooltipBubble.style.left = `${left}px`;
+  tooltipTrigger = trigger;
+};
+const showTip = (trigger) => {
+  if (!trigger?.dataset.tip) return;
+  clearTimeout(tooltipTimer);
+  placeTip(trigger);
+};
+const scheduleHide = (trigger) => {
+  clearTimeout(tooltipTimer);
+  tooltipTimer = setTimeout(() => {
+    if (tooltipTrigger === trigger && document.activeElement !== trigger) hideTip();
+  }, 140);
+};
+tooltipBubble.addEventListener("pointerenter", () => clearTimeout(tooltipTimer));
+tooltipBubble.addEventListener("pointerleave", () => { if (document.activeElement !== tooltipTrigger) hideTip(); });
+document.addEventListener("pointerover", (event) => {
+  const trigger = event.target.closest(".info-tip");
+  if (trigger) showTip(trigger);
+});
+document.addEventListener("pointerout", (event) => {
+  const trigger = event.target.closest(".info-tip");
+  if (trigger && !trigger.contains(event.relatedTarget)) scheduleHide(trigger);
+});
+document.addEventListener("focusin", (event) => {
+  const trigger = event.target.closest(".info-tip");
+  if (trigger) showTip(trigger);
+});
+document.addEventListener("focusout", (event) => {
+  const trigger = event.target.closest(".info-tip");
+  if (trigger && !trigger.contains(event.relatedTarget) && event.relatedTarget !== tooltipBubble) hideTip();
+});
+document.addEventListener("click", (event) => {
+  const trigger = event.target.closest(".info-tip");
+  if (trigger) {
+    event.preventDefault();
+    showTip(trigger);
+    return;
+  }
+  if (!event.target.closest(".help-tip-bubble")) hideTip();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !tooltipBubble.hidden) hideTip();
+});
+addEventListener("scroll", () => hideTip(), true);
+addEventListener("resize", () => hideTip());
+
+/* tables: shared toolbar + local sort/filter for complete unpaginated lists.
+   Server-paged tables keep their GET form and links; sorting/filtering happens in the query. */
+const tableParam = (prefix, name) => (prefix ? `${prefix}.${name}` : name);
+const tableValue = (cell, type) => {
+  if (!cell) return "";
+  let raw = cell.dataset.sortValue;
+  if (raw === undefined) {
+    if (type === "date") {
+      const time = cell.querySelector("time[datetime]");
+      raw = time ? time.getAttribute("datetime") : cell.textContent;
+    } else {
+      raw = cell.textContent;
+    }
+  }
+  if (type === "number") {
+    const number = parseFloat(String(raw).replace(/[^0-9.+-]/g, ""));
+    return Number.isNaN(number) ? 0 : number;
+  }
+  if (type === "date") {
+    const stamp = Date.parse(raw);
+    return Number.isNaN(stamp) ? 0 : stamp;
+  }
+  if (type === "enum" && /^[-+]?\d+(\.\d+)?$/.test(String(raw).trim())) return Number(raw);
+  return String(raw).trim();
+};
+const compareTableValues = (left, right, type) => {
+  if (typeof left === "number" && typeof right === "number") return left - right;
+  return String(left).localeCompare(String(right), undefined, { numeric: true, sensitivity: "base" });
+};
+const tableRows = (table) => [...table.tBodies[0].rows].filter((row) => !row.matches("[data-table-empty]"));
+const tableFilterSelects = (form) => [...form.querySelectorAll("select")].filter((select) => !select.matches("[data-table-sort-select], [data-table-dir-select]"));
+const tableIsLocal = (form) => form.dataset.tableMode !== "server";
+
+const sortLocalTable = (form, table, key, direction) => {
+  const headers = [...table.querySelectorAll("th[data-sort-column]")];
+  const header = headers.find((item) => item.dataset.sortColumn === key);
+  const button = header?.querySelector("[data-sort-key]");
+  if (!header || !button) return;
+  const index = Number(button.dataset.sortIndex);
+  const type = button.dataset.sortType || "text";
+  const rows = tableRows(table);
+  const pinned = rows.filter((row) => row.matches("[data-table-static]"));
+  const sortable = rows.filter((row) => !row.matches("[data-table-static]"));
+  const original = new Map(sortable.map((row, position) => [row, position]));
+  sortable.sort((left, right) => {
+    const result = compareTableValues(
+      tableValue(left.cells[index], type),
+      tableValue(right.cells[index], type),
+      type,
+    );
+    if (result !== 0) return direction === "desc" ? -result : result;
+    return original.get(left) - original.get(right);
+  });
+  table.tBodies[0].append(...pinned, ...sortable);
+  headers.forEach((item) => {
+    if (item === header) item.setAttribute("aria-sort", direction === "desc" ? "descending" : "ascending");
+    else item.removeAttribute("aria-sort");
+  });
+  table.dataset.sortKey = key;
+  table.dataset.sortDir = direction;
+};
+
+const announceLocalSort = (form, table, key, direction) => {
+  const region = form.querySelector("[data-table-announce]");
+  if (!table || !region || !form.dataset.tableSortedTemplate) return;
+  const button = table.querySelector(`th[data-sort-column="${CSS.escape(key)}"] .table-sort`);
+  const label = button ? button.textContent.trim() : key;
+  const directionLabel = direction === "desc" ? form.dataset.tableDescending : form.dataset.tableAscending;
+  region.textContent = form.dataset.tableSortedTemplate
+    .replace("__COLUMN__", label)
+    .replace("__DIRECTION__", directionLabel);
+};
+
+const applyLocalTable = (form) => {
+  const target = document.querySelector(form.dataset.tableTarget);
+  const table = target?.matches("table") ? target : target?.closest("table");
+  if (!table) return;
+  const search = form.querySelector('input[type="search"]');
+  const query = (search?.value || "").trim().toLocaleLowerCase();
+  const filters = tableFilterSelects(form).filter((select) => select.value !== "");
+  const sortSelect = form.querySelector("[data-table-sort-select]");
+  const dirSelect = form.querySelector("[data-table-dir-select]");
+  const key = sortSelect?.value || table.dataset.sortKey || "";
+  const direction = dirSelect?.value === "desc" ? "desc" : "asc";
+  let visible = 0;
+  tableRows(table).forEach((row) => {
+    let matches = !query || row.textContent.toLocaleLowerCase().includes(query);
+    if (matches) {
+      matches = filters.every((select) => (row.dataset[select.name.replace(/^.*\./, "")] ?? "") === select.value);
+    }
+    row.hidden = !matches;
+    if (matches) visible += 1;
+    else {
       const box = row.querySelector("input[data-row-select]");
       if (box) box.checked = false;
     }
   });
+  if (key) sortLocalTable(form, table, key, direction);
+  const count = form.querySelector("[data-table-status]");
+  if (count && form.dataset.tableCountTemplate) {
+    count.textContent = form.dataset.tableCountTemplate.replace("__COUNT__", visible);
+  }
+  const empty = form.nextElementSibling?.matches("[data-table-none]") ? form.nextElementSibling : form.parentElement?.querySelector("[data-table-none]");
+  if (empty) empty.hidden = !(visible === 0 && tableRows(table).length > 0 && (query || filters.length));
   document.querySelectorAll("[data-peer-bulk]").forEach(bulkUpdate);
+};
+
+const syncLocalTableUrl = (form) => {
+  const url = new URL(location.href);
+  const prefix = form.dataset.tablePrefix || "";
+  const search = form.querySelector('input[type="search"]');
+  const set = (name, value) => {
+    const param = tableParam(prefix, name);
+    if (value) url.searchParams.set(param, value);
+    else url.searchParams.delete(param);
+  };
+  set("q", (search?.value || "").trim());
+  tableFilterSelects(form).forEach((select) => set(select.name.replace(/^.*\./, ""), select.value));
+  const sortSelect = form.querySelector("[data-table-sort-select]");
+  const dirSelect = form.querySelector("[data-table-dir-select]");
+  set("sort", sortSelect?.value || "");
+  set("dir", dirSelect?.value === "desc" ? "desc" : "");
+  history.replaceState(null, "", url);
+};
+
+const readLocalTableUrl = (form) => {
+  const params = new URLSearchParams(location.search);
+  const prefix = form.dataset.tablePrefix || "";
+  const search = form.querySelector('input[type="search"]');
+  if (search) search.value = params.get(tableParam(prefix, "q")) || "";
+  tableFilterSelects(form).forEach((select) => {
+    const name = select.name.replace(/^.*\./, "");
+    const value = params.get(tableParam(prefix, name));
+    if (value !== null) select.value = value;
+  });
+  const sortSelect = form.querySelector("[data-table-sort-select]");
+  const dirSelect = form.querySelector("[data-table-dir-select]");
+  if (sortSelect) {
+    const value = params.get(tableParam(prefix, "sort"));
+    if (value && [...sortSelect.options].some((option) => option.value === value)) sortSelect.value = value;
+  }
+  if (dirSelect) {
+    const value = params.get(tableParam(prefix, "dir"));
+    if (value === "desc" || value === "asc") dirSelect.value = value;
+  }
+};
+
+const clearLocalTable = (form) => {
+  const search = form.querySelector('input[type="search"]');
+  if (search) search.value = "";
+  tableFilterSelects(form).forEach((select) => { select.value = ""; });
+  const sortSelect = form.querySelector("[data-table-sort-select]");
+  const dirSelect = form.querySelector("[data-table-dir-select]");
+  if (sortSelect?.options.length) sortSelect.selectedIndex = 0;
+  if (dirSelect) dirSelect.value = "asc";
+  applyLocalTable(form, true);
+  syncLocalTableUrl(form);
+};
+
+const initTables = (root = document) => {
+  root.querySelectorAll("[data-table-toolbar]").forEach((form) => {
+    const target = document.querySelector(form.dataset.tableTarget);
+    const table = target?.matches("table") ? target : target?.closest("table");
+    table?.querySelectorAll("[data-sort-link]").forEach((link) => {
+      if (link.dataset.tableFocusBound) return;
+      link.addEventListener("click", () => {
+        try { sessionStorage.setItem("wgoctopus.tableFocus", link.dataset.sortKey || ""); } catch (_) { /* storage blocked */ }
+      });
+      link.dataset.tableFocusBound = "1";
+    });
+    if (!tableIsLocal(form)) {
+      if (!form.dataset.tableServerBound) {
+        form.querySelector("[data-table-sort-select]")?.addEventListener("change", () => form.requestSubmit());
+        form.querySelector("[data-table-dir-select]")?.addEventListener("change", () => form.requestSubmit());
+        form.dataset.tableServerBound = "1";
+      }
+      return;
+    }
+    if (!form.dataset.tableBound) {
+      readLocalTableUrl(form);
+      form.addEventListener("submit", (event) => { event.preventDefault(); applyLocalTable(form); syncLocalTableUrl(form); });
+      form.querySelector('input[type="search"]')?.addEventListener("input", () => { applyLocalTable(form); syncLocalTableUrl(form); });
+      tableFilterSelects(form).forEach((select) => select.addEventListener("change", () => { applyLocalTable(form); syncLocalTableUrl(form); }));
+      form.querySelector("[data-table-sort-select]")?.addEventListener("change", () => {
+        applyLocalTable(form); announceLocalSort(form, document.querySelector(form.dataset.tableTarget)?.closest("table") || document.querySelector(form.dataset.tableTarget), form.querySelector("[data-table-sort-select]").value, form.querySelector("[data-table-dir-select]")?.value || "asc"); syncLocalTableUrl(form);
+      });
+      form.querySelector("[data-table-dir-select]")?.addEventListener("change", () => {
+        const current = form.querySelector("[data-table-sort-select]")?.value || "";
+        applyLocalTable(form); announceLocalSort(form, document.querySelector(form.dataset.tableTarget)?.closest("table") || document.querySelector(form.dataset.tableTarget), current, form.querySelector("[data-table-dir-select]").value); syncLocalTableUrl(form);
+      });
+      form.querySelectorAll("[data-table-clear]").forEach((button) => button.addEventListener("click", (event) => { event.preventDefault(); clearLocalTable(form); }));
+      form.dataset.tableBound = "1";
+    }
+    if (table && !table.dataset.tableSortBound) {
+      table.addEventListener("click", (event) => {
+        const button = event.target.closest(".table-sort[data-sort-key]");
+        if (!button) return;
+        const sortSelect = form.querySelector("[data-table-sort-select]");
+        const dirSelect = form.querySelector("[data-table-dir-select]");
+        const same = sortSelect?.value === button.dataset.sortKey;
+        if (sortSelect) sortSelect.value = button.dataset.sortKey;
+        if (dirSelect) dirSelect.value = same && dirSelect.value === "asc" ? "desc" : "asc";
+        applyLocalTable(form);
+        announceLocalSort(form, table, button.dataset.sortKey, dirSelect?.value || "asc");
+        syncLocalTableUrl(form);
+      });
+      table.dataset.tableSortBound = "1";
+    }
+    applyLocalTable(form);
+  });
+};
+const restoreTableFocus = () => {
+  try {
+    const key = sessionStorage.getItem("wgoctopus.tableFocus");
+    if (!key) return;
+    sessionStorage.removeItem("wgoctopus.tableFocus");
+    const link = document.querySelector(`a[data-sort-link][data-sort-key="${CSS.escape(key)}"]`);
+    if (link) {
+      link.focus({ preventScroll: true });
+      link.scrollIntoView({ block: "nearest" });
+    }
+  } catch (_) { /* storage blocked */ }
+};
+let swappedTableFocus = null;
+document.addEventListener("htmx:beforeSwap", () => {
+  const button = document.activeElement?.closest?.(".table-sort[data-sort-key]");
+  if (!button) { swappedTableFocus = null; return; }
+  const table = button.closest("table");
+  const form = [...document.querySelectorAll("[data-table-toolbar]")].find((item) => {
+    const target = document.querySelector(item.dataset.tableTarget);
+    return (target?.matches("table") ? target : target?.closest("table")) === table;
+  });
+  swappedTableFocus = { target: form?.dataset.tableTarget, key: button.dataset.sortKey };
 });
+document.addEventListener("htmx:afterSettle", () => {
+  if (!swappedTableFocus) return;
+  const target = document.querySelector(swappedTableFocus.target || "");
+  const table = target?.matches("table") ? target : target?.closest("table");
+  const button = table?.querySelector(`.table-sort[data-sort-key="${CSS.escape(swappedTableFocus.key)}"]`);
+  swappedTableFocus = null;
+  if (button) button.focus({ preventScroll: true });
+});
+initTables();
+addEventListener("load", () => { initTables(); restoreTableFocus(); });
+document.addEventListener("htmx:afterSwap", () => initTables());
+document.addEventListener("htmx:afterSettle", () => { initTables(); syncTableScrollers(); });
+document.addEventListener("htmx:load", () => { initTables(); syncTableScrollers(); });
 function selectTab(name, updateUrl = true) {
   const tab = [...document.querySelectorAll("[data-ui-tab]")].find((item) => item.dataset.uiTab === name);
   if (!tab) return;
@@ -184,7 +529,7 @@ document.addEventListener("click", async (event) => {
   if (themeToggle) {
     const next = root.getAttribute("data-bs-theme") === "dark" ? "light" : "dark";
     root.setAttribute("data-bs-theme", next);
-    localStorage.setItem("wgoctopus-theme", next);
+    try { localStorage.setItem(THEME_KEY, next); } catch (_) { /* storage blocked: keep for this page */ }
     return;
   }
   const tab = event.target.closest("[data-ui-tab]");
@@ -422,6 +767,15 @@ document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   const open = document.querySelector("details.row-menu[open]");
   if (open) { open.open = false; open.querySelector("summary").focus(); }
+  document.querySelectorAll("details.user-menu[open]").forEach((menu) => {
+    menu.open = false;
+    menu.querySelector("summary")?.focus();
+  });
+});
+// sidebar account menu: one open at a time, close on outside click
+document.addEventListener("click", (event) => {
+  const inside = event.target.closest("details.user-menu");
+  document.querySelectorAll("details.user-menu[open]").forEach((menu) => { if (menu !== inside) menu.open = false; });
 });
 addEventListener("scroll", () => closeMenus(), true);
 addEventListener("resize", () => closeMenus());

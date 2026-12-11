@@ -1,19 +1,34 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, form_field, form_actions, empty_state, badge, timestamp %}
+{% from "_components.html" import page_header, data_table, form_field, form_actions, empty_state, badge, timestamp, table_toolbar with context %}
 {% block title %}{{ t("requests.page_title") }}{% endblock %}
 {% block body %}
 {% call page_header(t("requests.header", total=total), t("requests.subtitle")) %}{{ badge(status|title, 'warn') }}{% endcall %}
-<div class="btn-list mb-3">
-  <a class="btn btn-sm{% if status == 'all' %} btn-primary{% endif %}" href="/ui/requests?status=all">{{ t("requests.all") }}</a>
-  {% for st in states %}<a class="btn btn-sm{% if st == status %} btn-primary{% endif %}" href="/ui/requests?status={{ st }}">{{ st }}</a>{% endfor %}
-</div>
 <div id="request-result"></div>
-{% call form_field(t("requests.search"), "search") %}<input class="form-control" id="search" type="search" placeholder="{{ t("requests.search_placeholder") }}" data-table-search="#requests-table tbody tr" aria-label="{{ t("requests.search") }}">{% endcall %}
+{% if focused_request_id %}
+<p class="alert alert-info" role="status">
+  {% if focused_missing %}{{ t("requests.focused_missing", id=focused_request_id) }}{% else %}{{ t("requests.focused", id=focused_request_id) }}{% endif %}
+  <a class="btn btn-sm ms-2" href="/ui/requests?status={{ status }}">{{ t("requests.clear_focus") }}</a>
+</p>
+{% endif %}
+{% set status_options = [{"value": "all", "label": t("table.all")}] %}
+{% for st in states %}{% set _ = status_options.append({"value": st, "label": st}) %}{% endfor %}
+{% set request_filters = [{"label": t("requests.status"), "name": "status", "value": status, "options": status_options}] %}
+{% set request_sorts = [{"key": "id", "label": "#"}, {"key": "type", "label": t("requests.type")}, {"key": "requester", "label": t("requests.requester")}, {"key": "status", "label": t("requests.status")}, {"key": "requested", "label": t("requests.requested")}, {"key": "decided", "label": t("requests.decided")}] %}
+{{ table_toolbar("requests-rows", t("requests.search"), t("requests.search_placeholder"), q=q, filters=request_filters, sort_columns=request_sorts, sort=sort, dir=dir, mode="server", clear_url=request.url.remove_query_params(['q', 'sort', 'dir', 'offset', 'request_id'])) }}
 <div id="requests-table">
-{% call data_table(["#", t("requests.type"), t("requests.requester"), t("requests.request"), t("requests.status"), t("requests.requested"), t("requests.decided"), t("common.actions")], label=t("requests.header", total=total)) %}
+{% call data_table([
+  {"label": "#", "sort": "id", "type": "number"},
+  {"label": t("requests.type"), "sort": "type", "type": "text"},
+  {"label": t("requests.requester"), "sort": "requester", "type": "text"},
+  t("requests.request"),
+  {"label": t("requests.status"), "sort": "status", "type": "enum"},
+  {"label": t("requests.requested"), "sort": "requested", "type": "date"},
+  {"label": t("requests.decided"), "sort": "decided", "type": "date"},
+  t("common.actions")
+], body_id="requests-rows", label=t("requests.header", total=total), sort=sort, dir=dir, mode="server") %}
   {% for r in requests %}
-  <tr>
-    <td data-label="#">{{ r.id }}</td><td data-label="{{ t("requests.type") }}">{{ r.type }}</td>
+  <tr id="request-{{ r.id }}" tabindex="-1">
+    <td data-label="#">#{{ r.id }}</td><td data-label="{{ t("requests.type") }}">{{ r.type }}</td>
     <td data-label="{{ t("requests.requester") }}">{{ r.username or "-" }} <span class="text-secondary">(tg {{ r.tg_id }}{% if r.first_name or r.last_name %}, {{ r.first_name or "" }} {{ r.last_name or "" }}{% endif %})</span></td>
     <td data-label="{{ t("requests.request") }}">{% if r.type == "limit" %}{{ t("requests.limit_change", previous=r.previous_limit, requested=r.requested_limit) }}{% else %}{{ t("requests.access") }}{% endif %}</td>
     <td data-label="{{ t("requests.status") }}">{{ badge(r.status, state_class.get(r.status, 'warn') if r.status != 'pending' else 'warn') }}</td>
@@ -35,11 +50,15 @@
       {% endif %}
     </td>
   </tr>
-  {% else %}<tr><td data-label="#" colspan="8">{{ empty_state(t("requests.empty")) }}<p>{{ t("requests.empty_hint") }}</p></td></tr>{% endfor %}
+  {% else %}<tr data-table-empty><td colspan="8">
+    {% if focused_missing %}{{ empty_state(t("requests.focused_missing", id=focused_request_id)) }}
+    {% elif q %}{{ empty_state(t("table.no_matches")) }}
+    {% else %}{{ empty_state(t("requests.empty"), t("requests.empty_hint")) }}{% endif %}
+  </td></tr>{% endfor %}
 {% endcall %}
 </div>
 <p class="d-flex gap-2 mt-3">
-  {% if offset > 0 %}<a class="btn btn-sm" href="/ui/requests?status={{ status }}&amp;offset={{ [offset - page_size, 0]|max }}">{{ t("requests.newer") }}</a>{% endif %}
-  {% if offset + page_size < total %}<a class="btn btn-sm" href="/ui/requests?status={{ status }}&amp;offset={{ offset + page_size }}">{{ t("requests.older") }}</a>{% endif %}
+  {% if offset > 0 %}<a class="btn btn-sm" href="{{ request.url.remove_query_params(['offset', 'request_id']).include_query_params(offset=[offset - page_size, 0]|max) }}">{{ t("requests.newer") }}</a>{% endif %}
+  {% if offset + page_size < total %}<a class="btn btn-sm" href="{{ request.url.remove_query_params(['offset', 'request_id']).include_query_params(offset=offset + page_size) }}">{{ t("requests.older") }}</a>{% endif %}
 </p>
 {% endblock %}

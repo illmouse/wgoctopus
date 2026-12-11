@@ -21,7 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from qrcode.image.svg import SvgPathImage
-from sqlalchemy import func, select, text, tuple_
+from sqlalchemy import String, cast, func, or_, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
 
 from . import (
@@ -48,10 +48,12 @@ from .i18n.en.fleet import (
 from .models import (
     AgentImage,
     Event,
+    EventSummary,
     FailoverProposal,
     HopLink,
     Instance,
     Node,
+    NodeObserved,
     Peer,
     Placement,
     Probe,
@@ -104,23 +106,22 @@ def nav_items(role):
         return [("/ui/", t("py.nav_dashboard")), ("/ui/instances", t("py.nav_instances")),
                 ("/ui/devices", t("py.nav_devices"))]
     items = [("/ui/", t("py.nav_dashboard")), ("/ui/nodes", t("py.nav_nodes")), ("/ui/instances", t("py.nav_instances")),
-             ("/ui/failover", t("py.nav_failover")), ("/ui/requests", t("py.nav_requests")),
-             ("/ui/bootstrap", t("py.nav_bootstrap"))]
+             ("/ui/failover", t("py.nav_failover")), ("/ui/requests", t("py.nav_requests"))]
     if webauth.has_role(role, "operator"):
         items += [("/ui/users", t("py.nav_users")), ("/ui/devices", t("py.nav_devices"))]
     if role == "admin":
         items.append(("/ui/agent-images", t("agent_images.title")))
-        items.append(("/ui/api-tokens", t("py.nav_api_tokens")))
-        items.append(("/ui/events", t("py.nav_events")))
-        items.append(("/ui/ssh-keys", t("py.nav_ssh_keys")))
-        items.append(("/ui/settings", t("py.nav_settings")))
+    # Settings is the single entry point for configuration and administration tools.
+    items.append(("/ui/settings", t("py.nav_settings")))
     return items
 
 
 LIST_PAGE = 50
+QUEUE_PREVIEW = 3
 EVENT_PAGE = 100
 EVENT_PERIOD_DAYS = {"1d": 1, "7d": 7, "30d": 30}
 EVENT_PERIODS = ("1d", "7d", "30d", "all")
+EVENT_SORTS = ("ts", "kind", "subject")
 FAILOVER_STATES = ("pending", "executed", "rejected", "expired", "cancelled", "failed")
 REQUEST_STATES = ("pending", "approved", "declined")
 STATE_CLASS = {"IN_SYNC": "ok", "SYNCING": "warn", "BLOCKED_PINNED": "warn",
@@ -304,9 +305,15 @@ def event_view(session, event):
             "subject": resolved, "subject_url": url}
 
 
-def event_cursor(event):
-    """Opaque keyset cursor: full timestamp precision plus the id tie-breaker."""
-    raw = json.dumps([as_utc(event.ts).isoformat(), event.id], separators=(",", ":"))
+def event_cursor(event, sort="ts"):
+    """Opaque keyset cursor.
+
+    Time order keeps the legacy (iso timestamp, id) payload. Other orders store
+    (sort, id); the next request looks the row up to recover its sort key, so an
+    unbounded kind/subject string can never make the Next URL unparseable.
+    """
+    payload = [as_utc(event.ts).isoformat(), event.id] if sort == "ts" else [sort, event.id]
+    raw = json.dumps(payload, separators=(",", ":"))
     return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
 
 
@@ -316,14 +323,25 @@ def parse_event_cursor(value):
     try:
         padded = value + "=" * (-len(value) % 4)
         payload = json.loads(base64.urlsafe_b64decode(padded))
-        if not isinstance(payload, list) or len(payload) != 2:
+        if not isinstance(payload, list) or len(payload) not in (2, 3):
             return None
-        raw_ts, ident = payload
-        if not isinstance(raw_ts, str) or not isinstance(ident, int) or isinstance(ident, bool):
+        if len(payload) == 3:  # short-lived cursor shape from before the id-only text cursor
+            sort, raw_value, ident = payload
+        elif isinstance(payload[0], str) and payload[0] in ("kind", "subject"):
+            sort, raw_value, ident = payload[0], None, payload[1]
+        else:  # legacy time cursor: [iso timestamp, id]
+            sort, raw_value, ident = "ts", payload[0], payload[1]
+        if not isinstance(sort, str) or sort not in EVENT_SORTS:
             return None
-        if not 1 <= ident <= 2**63 - 1:
+        if not isinstance(ident, int) or isinstance(ident, bool) or not 1 <= ident <= 2**63 - 1:
             return None
-        return as_utc(datetime.fromisoformat(raw_ts)), ident
+        if sort == "ts":
+            if not isinstance(raw_value, str):
+                return None
+            key = as_utc(datetime.fromisoformat(raw_value))
+        else:
+            key = None
+        return sort, key, ident
     except (ValueError, TypeError, OverflowError, binascii.Error, json.JSONDecodeError):
         return None
 
@@ -332,7 +350,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
           failovers, failover_info, requests, bootstrap_info, save_failover_settings=None, crypto=None, kick=None,
           revoke_account=None, refresh_peer_stats=None, peer_stats=None, node_revisions=None,
           node_revision_diff=None, restore_node_revision=None, unpin_node=None, edit_node=None, enabled=lambda: True, password_locked=lambda username: False,
-          env_token=lambda: None, allow_no_auth=False, live=None):
+          env_token=lambda: None, allow_no_auth=False, live=None, readiness=None):
     """Register UI routes.
 
     `lookup(cookie)` returns a session info or None; `status(session)` is the fleet summary;
@@ -361,7 +379,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
 
     def render(template, request, info=None, status_code=200, **ctx):
         nav = nav_items(info.role if info else "")
-        body = env.get_template(template).render(info=info, nav=nav, path=request.url.path, state_class=STATE_CLASS, languages=NATIVE_NAMES, **ctx)
+        body = env.get_template(template).render(info=info, nav=nav, path=request.url.path, request=request, state_class=STATE_CLASS, languages=NATIVE_NAMES, **ctx)
         return HTMLResponse(body, status_code=status_code, headers=SECURITY_HEADERS)
 
     def message(request, info, status_code, text):
@@ -760,43 +778,166 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         return render("login.html", request, oidc=app.state.oidc_get() is not None)
 
     # dashboard
-    def dashboard_data(info):
+    def last_successful_sync(session, node_ids=None):
+        """Latest recorded successful configuration apply (node.in_sync event).
+
+        This is deliberately not ``NodeObserved.last_seen_at``: last contact is
+        not a successful sync. ``EventSummary`` keeps the folded maximum after
+        retention prunes the event; per-node scoping cannot use it, so it is
+        omitted there and the fragment shows no timestamp instead of guessing.
+        """
+        query = select(func.max(Event.ts)).where(Event.kind == "node.in_sync")
+        if node_ids is not None:
+            subjects = [str(ident) for ident in node_ids]
+            if not subjects:
+                return None
+            query = query.where(Event.subject.in_(subjects))
+        stamps = []
+        latest = session.scalar(query)
+        if latest is not None:
+            stamps.append(as_utc(latest))
+        if node_ids is None:
+            folded = session.scalar(select(EventSummary.max_ts).where(EventSummary.kind == "node.in_sync"))
+            if folded is not None:
+                stamps.append(as_utc(folded))
+        return max(stamps) if stamps else None
+
+    def process_readiness():
+        """The probe /readyz uses: database access plus an encryption round-trip.
+
+        ``app.state.readiness_probe`` overrides the injected probe so tests can
+        exercise the not-ready path, which must match ``/readyz``.
+        """
+        probe = getattr(app.state, "readiness_probe", None) or readiness
+        if probe is None:
+            return None
+        try:
+            return bool(probe())
+        except Exception:  # noqa: BLE001 - any probe failure means not ready
+            return False
+
+    def actionable_queue(session, role):
+        """Bounded rows for decisions this role can take: failovers, then requests.
+
+        Counts come from SQL and only the preview rows' names are fetched, so a
+        full queue costs two small queries per section on each poll.
+        """
+        queue = {"failovers": [], "failovers_total": 0, "failovers_more": False,
+                 "requests": [], "requests_total": 0, "requests_more": False}
+        if webauth.has_role(role, "operator"):
+            unexpired = (FailoverProposal.state == "pending",
+                         FailoverProposal.expires_at > datetime.now(UTC))
+            queue["failovers_total"] = session.scalar(
+                select(func.count()).select_from(FailoverProposal).where(*unexpired)) or 0
+            preview = list(session.scalars(
+                select(FailoverProposal).where(*unexpired)
+                .order_by(FailoverProposal.expires_at.asc(), FailoverProposal.id.asc())
+                .limit(QUEUE_PREVIEW)))
+            if preview:
+                node_ids = ({p.hop_id for p in preview} | {p.from_node_id for p in preview}
+                            | {p.to_node_id for p in preview})
+                instance_ids = {p.instance_id for p in preview}
+                node_names = dict(session.execute(
+                    select(Node.id, Node.name).where(Node.id.in_(node_ids))).all())
+                instance_names = dict(session.execute(
+                    select(Instance.id, Instance.name).where(Instance.id.in_(instance_ids))).all())
+                queue["failovers"] = [{
+                    "id": p.id,
+                    "instance": instance_names.get(p.instance_id, str(p.instance_id)),
+                    "hop": node_names.get(p.hop_id, str(p.hop_id)),
+                    "from_node": node_names.get(p.from_node_id, str(p.from_node_id)),
+                    "to_node": node_names.get(p.to_node_id, str(p.to_node_id)),
+                    "expires_at": as_utc(p.expires_at),
+                } for p in preview]
+            queue["failovers_more"] = queue["failovers_total"] > len(preview)
+        if webauth.has_role(role, "admin"):
+            # Deciding access or limit requests creates or changes users, so only admins queue them.
+            queue["requests_total"] = session.scalar(
+                select(func.count()).select_from(UserRequest)
+                .where(UserRequest.status == "pending")) or 0
+            preview = list(session.scalars(
+                select(UserRequest).where(UserRequest.status == "pending")
+                .order_by(UserRequest.id.desc()).limit(QUEUE_PREVIEW)))
+            queue["requests"] = [{
+                "id": r.id,
+                "type": r.type,
+                "username": r.username or f"tg {r.tg_id}",
+                "requested_limit": r.requested_limit,
+                "previous_limit": r.previous_limit,
+            } for r in preview]
+            queue["requests_more"] = queue["requests_total"] > len(preview)
+        return queue
+
+    def dashboard_data(info, *, tables=True):
+        role = info.role
+        process_ready = process_readiness()
         with sessions() as s:
-            if info.role == "user":
-                user = service_users.get_user(s, info.username)
-                instance_ids = [instance.id for instance, _ in service_users.accessible_instances(s, info.username)]
-                summary = {
-                    "instances": len(instance_ids),
-                    "peers": s.scalar(select(func.count(Peer.id)).where(
-                        Peer.user_id == user.id, Peer.instance_id.in_(instance_ids)
-                    )),
-                    "nodes_unhealthy": 0,
-                    "nodes_by_state": {},
-                    "pending_requests": 0,
-                    "pending_proposals": 0,
-                }
-                return {"summary": summary, "events": []}
-            events = [event_view(s, e) for e in s.scalars(
-                select(Event).order_by(Event.id.desc()).limit(10)
-            )]
-            summary = status(s)
-            summary["pending_requests"] = len(s.scalars(select(UserRequest.id).where(UserRequest.status == "pending")).all())
-            summary["pending_proposals"] = failovers(s, "pending", 100, 0)[1]
-            node_states = summary.get("nodes_by_state", {})
-            summary["node_state_labels"] = {
-                state: {
-                    "label": t(NODE_CONFIG_LABEL_KEYS[state], reason=t(
-                        NODE_CONFIG_REASON_KEYS.get(state, "node.config.reason.unknown")
-                    )) if NODE_CONFIG_LABEL_KEYS[state] == "node.config.blocked"
-                    else t(NODE_CONFIG_LABEL_KEYS[state]),
-                    "help": t(NODE_CONFIG_HELP_KEYS[state], reason=t(
-                        NODE_CONFIG_REASON_KEYS.get(state, "node.config.reason.unknown")
-                    )) if NODE_CONFIG_LABEL_KEYS[state] == "node.config.blocked"
-                    else t(NODE_CONFIG_HELP_KEYS[state]),
-                }
-                for state in node_states if state in NODE_CONFIG_LABEL_KEYS
+            instance_items = []
+            node_rows = []
+            node_names = {}
+            node_states = {}
+            if role == "user":
+                instance_ids = [i.id for i, _ in service_users.accessible_instances(s, info.username)]
+                instance_items = [item for item in instances(s) if item["id"] in instance_ids]
+                active_ids = {item["active_node_id"] for item in instance_items
+                              if item["active_node_id"]}
+                if tables:
+                    user = service_users.get_user(s, info.username)
+                    if user is not None:
+                        for item in instance_items:
+                            item["peer_count"] = s.scalar(select(func.count(Peer.id)).where(
+                                Peer.user_id == user.id, Peer.instance_id == item["id"]
+                            ))
+                    if active_ids:
+                        node_states = dict(s.execute(
+                            select(NodeObserved.node_id, NodeObserved.state)
+                            .where(NodeObserved.node_id.in_(active_ids))
+                        ).all())
+                        reconciler = getattr(app.state, "reconciler", None)
+                        if reconciler and hasattr(reconciler, "status"):
+                            node_states.update({
+                                node_id: state.state.value
+                                for node_id, state in reconciler.status().items() if node_id in active_ids
+                            })
+                last_sync = last_successful_sync(s, active_ids)
+            else:
+                if tables:
+                    node_rows = nodes(s)
+                    for item in node_rows:
+                        item["status_labels"] = node_status_labels(item)
+                    node_names = {n["id"]: n["name"] for n in node_rows}
+                    node_states = {
+                        n["id"]: (n.get("reconciler") or {}).get("state")
+                        or (n.get("observed") or {}).get("state") or "UNKNOWN"
+                        for n in node_rows
+                    }
+                    instance_items = instances(s)
+                last_sync = last_successful_sync(s)
+            queue = actionable_queue(s, role)
+            if tables:
+                for item in instance_items:
+                    active = item.get("active_node_id")
+                    if not active:
+                        key = "unassigned"
+                        label = t("dashboard.instance_unassigned")
+                        help_text = t("dashboard.instance_unassigned_help")
+                    elif node_states.get(active) == "IN_SYNC":
+                        key = "ready"
+                        label = t("dashboard.instance_ready")
+                        help_text = t("dashboard.instance_ready_help")
+                    else:
+                        key = "degraded"
+                        label = t("dashboard.instance_degraded")
+                        help_text = t("dashboard.instance_degraded_help")
+                    item["dashboard_status"] = {"key": key, "label": label, "help": help_text}
+            return {
+                "process_ready": process_ready,
+                "last_sync": last_sync,
+                "queue": queue,
+                "instances": instance_items,
+                "nodes": node_rows,
+                "node_names": node_names,
             }
-            return {"summary": summary, "events": events}
 
     @app.get("/ui/", include_in_schema=False)
     def dashboard(request: Request):
@@ -806,35 +947,60 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
     @app.get("/ui/fragments/status", include_in_schema=False)
     def status_fragment(request: Request):
         info, denied = check(request, "user", page=False)
-        return denied or render("_status.html", request, info, **dashboard_data(info))
+        return denied or render("_status.html", request, info, **dashboard_data(info, tables=False))
 
     # events: admin-only audit history, keyset paginated on (ts, id)
     def events_data(request):
         period = request.query_params.get("period", "all")
         if period not in EVENT_PERIODS:
             period = "all"
+        q = (request.query_params.get("q") or "").strip()[:100]
+        sort = request.query_params.get("sort") or "ts"
+        if sort not in EVENT_SORTS:
+            sort = "ts"
+        direction = "asc" if request.query_params.get("dir") == "asc" else "desc"
+        descending = direction == "desc"
         cursor = parse_event_cursor(request.query_params.get("cursor"))
+        if cursor is not None and cursor[0] != sort:  # a cursor belongs to one sort order
+            cursor = None
         retention_days = live.events_retention_days if live is not None else 7
         with sessions() as s:
             query = select(Event)
             days = EVENT_PERIOD_DAYS.get(period)
             if days is not None:
                 query = query.where(Event.ts >= datetime.now(UTC) - timedelta(days=days))
+            if q:
+                like = f"%{q}%"
+                query = query.where(or_(
+                    cast(Event.id, String).ilike(like), Event.kind.ilike(like), Event.subject.ilike(like)
+                ))
             if cursor is not None:
-                ts, ident = cursor
-                query = query.where(tuple_(Event.ts, Event.id) < (ts, ident))
-            rows = list(s.scalars(
-                query.order_by(Event.ts.desc(), Event.id.desc()).limit(EVENT_PAGE + 1)
-            ))
+                _, key, ident = cursor
+                if sort != "ts":
+                    anchor = s.get(Event, ident)
+                    if anchor is None:  # retention removed the cursor row: restart safely
+                        cursor = None
+                    else:
+                        key = getattr(anchor, sort)
+                if cursor is not None:
+                    comparison = tuple_(Event.ts, Event.id) if sort == "ts" else tuple_(getattr(Event, sort), Event.id)
+                    query = query.where(comparison < (key, ident) if descending else comparison > (key, ident))
+            column = Event.ts if sort == "ts" else getattr(Event, sort)
+            order = (column.desc(), Event.id.desc()) if descending else (column.asc(), Event.id.asc())
+            rows = list(s.scalars(query.order_by(*order).limit(EVENT_PAGE + 1)))
             has_more = len(rows) > EVENT_PAGE
             rows = rows[:EVENT_PAGE]
             events = [event_view(s, event) for event in rows]
         next_url = None
         if has_more and rows:
-            next_url = "/ui/events?" + urlencode({"period": period, "cursor": event_cursor(rows[-1])})
+            params = {"period": period, "sort": sort, "dir": direction,
+                      "cursor": event_cursor(rows[-1], sort)}
+            if q:
+                params["q"] = q
+            next_url = "/ui/events?" + urlencode(params)
         return {"events": events, "period": period, "periods": EVENT_PERIODS,
                 "retention_days": retention_days, "next_url": next_url,
-                "has_cursor": cursor is not None}
+                "has_cursor": cursor is not None, "q": q, "sort": sort, "dir": direction}
 
     @app.get("/ui/events", include_in_schema=False)
     def events_page(request: Request):
@@ -1723,11 +1889,17 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return message(request, info, 422, str(exc))
 
     @app.get("/ui/instances/{instance_id}", include_in_schema=False)
-    def instance_page(instance_id: int, request: Request, offset: int = 0):
+    def instance_page(instance_id: int, request: Request, offset: int = 0, q: str = "", status: str = "",
+                      online: str = "", sort: str = "name", dir: str = "asc"):
         info, denied = check(request, "user")
         if denied:
             return denied
         offset = max(offset, 0)
+        q = (q or "").strip()[:100]
+        status = status if status in {"enabled", "disabled"} else ""
+        online = online if online in {"online", "offline", "stale"} else ""
+        sort = sort if sort in {"name", "owner", "address", "status", "online", "handshake", "rx", "tx", "created"} else "name"
+        direction = "desc" if dir == "desc" else "asc"
         with sessions() as s:
             if info.role == "user":
                 user = service_users.get_user(s, info.username)
@@ -1742,6 +1914,8 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             peers, total = peers_page(
                 s, instance_id, PEER_PAGE, offset,
                 info.username if info.role == "user" else None,
+                q=q or None, status=status or None, online=online or None,
+                sort=sort, direction=direction,
             )
             if info.role == "user":
                 instance["peer_count"] = total
@@ -1759,6 +1933,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             deleted = 0
         notice = t("peer.bulk_deleted", count=deleted) if deleted > 0 else None
         return render("instance.html", request, info, instance=instance, peers=peers, total=total, offset=offset, page_size=PEER_PAGE,
+                      q=q, status=status, online=online, sort=sort, dir=direction,
                       node_names=node_names, can_operate=webauth.has_role(info.role, "operator"),
                       can_create=webauth.has_role(info.role, "admin"), available_nodes=all_nodes,
                       access_users=access_users, access_candidates=access_candidates, notice=notice,
@@ -2050,25 +2225,69 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return ssh_keys_error(request, info, exc)
         return RedirectResponse("/ui/ssh-keys", status_code=303, headers=SECURITY_HEADERS)
 
-    def settings_view(request, info, status_code=200, error=None, notice=None, field_errors=None, entered=None):
+    def settings_group_order():
+        return list(dict.fromkeys(entry["group"] for entry in settings_api.list_items(live)))
+
+    def settings_default_section():
+        # Administration is the shared landing page for every role that may open Settings.
+        return "administration"
+
+    def settings_sections(info):
+        sections = [{"slug": "administration", "label": t("settings.section.administration")}]
+        if webauth.has_role(info.role, "admin"):
+            sections += [{"slug": group, "label": t("settings.group." + group)} for group in settings_group_order()]
+        return sections
+
+    def settings_view(request, info, status_code=200, error=None, notice=None, field_errors=None, entered=None,
+                      section=None):
+        items = settings_api.list_items(live)
+        sections = settings_sections(info)
+        allowed = {item["slug"] for item in sections}
+        section = section or settings_default_section()
+        section = section if section in allowed else settings_default_section()
         groups = {}
-        for entry in settings_api.list_items(live):
-            groups.setdefault(entry["group"], []).append(entry)
-        with sessions() as s:
-            ssh_key_choices = [(k["id"], k["name"]) for k in ssh_keys.list_keys(s)]
+        if section != "administration":
+            groups[section] = [entry for entry in items if entry["group"] == section]
+            with sessions() as s:
+                ssh_key_choices = [(k["id"], k["name"]) for k in ssh_keys.list_keys(s)]
+        else:
+            ssh_key_choices = []
+        admin_links = []
+        if section == "administration":
+            boot = bootstrap_info()
+            configured = bool(boot.get("configured"))
+            admin_links.append({
+                "href": "/ui/bootstrap", "title": t("settings.admin.bootstrap"),
+                "description": t("settings.admin.bootstrap_hint"),
+                "badge": t("settings.admin.configured") if configured else t("settings.admin.not_configured"),
+                "badge_kind": "ok" if configured else "muted",
+            })
+            if webauth.has_role(info.role, "admin"):
+                admin_links += [
+                    {"href": "/ui/api-tokens", "title": t("settings.admin.api_tokens"),
+                     "description": t("settings.admin.api_tokens_hint")},
+                    {"href": "/ui/events", "title": t("settings.admin.events"),
+                     "description": t("settings.admin.events_hint")},
+                    {"href": "/ui/ssh-keys", "title": t("settings.admin.ssh_keys"),
+                     "description": t("settings.admin.ssh_keys_hint")},
+                ]
         return render("settings.html", request, info, status_code=status_code, groups=groups, error=error,
-                      notice=notice, field_errors=field_errors or {}, entered=entered or {}, ssh_key_choices=ssh_key_choices)
+                      notice=notice, field_errors=field_errors or {}, entered=entered or {},
+                      ssh_key_choices=ssh_key_choices, section=section, sections=sections,
+                      admin_links=admin_links)
 
     def setting_error_text(exc):
         return {"locked_by_env": t("settings.locked_by_env"), "would_lock_out": t("settings.would_lock_out"),
                 "not_editable": t("settings.not_editable"), "unknown_key": t("settings.unknown_key")}.get(
                     exc.code, t("settings.invalid"))
 
-    async def save_settings(request, group):
+    async def save_settings(request, group, section=None):
         """Save changed fields of one group (group=None: every group) all-or-nothing."""
         info, denied = check(request, "admin", page=False)
         if denied:
             return denied
+        if group is not None and group not in settings_group_order():
+            return message(request, info, 404, t("settings.unknown_section"))
         form = await form_data(request)
         if not valid_csrf(request, info, form):
             return Response(status_code=403, headers=SECURITY_HEADERS)
@@ -2109,25 +2328,51 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             except settings_api.SettingError as exc:
                 errors[key] = setting_error_text(exc)
                 status = exc.status
+        section = section or group or settings_default_section()
+        if errors and group is None:
+            try:
+                section = settings_api.get_item(live, next(iter(errors)))["group"]
+            except settings_api.SettingError:
+                pass
         if errors:
-            return settings_view(request, info, status, field_errors=errors, entered={
+            return settings_view(request, info, status, field_errors=errors, section=section, entered={
                 k[2:]: v for k, v in posted.items() if k.startswith("v.")})
-        return RedirectResponse("/ui/settings?saved=1", status_code=303, headers=SECURITY_HEADERS)
+        query = urlencode({"section": section, "saved": "1"})
+        return RedirectResponse(f"/ui/settings?{query}", status_code=303, headers=SECURITY_HEADERS)
 
     @app.post("/ui/settings-group/{group}", include_in_schema=False)
     async def settings_group_save(group: str, request: Request):
-        return await save_settings(request, group)
+        return await save_settings(request, group, section=group)
 
     @app.post("/ui/settings-all", include_in_schema=False)
     async def settings_all_save(request: Request):
         return await save_settings(request, None)
 
+    def requested_section(request):
+        return request.query_params.get("section") or request.query_params.get("tab")
+
     @app.get("/ui/settings", include_in_schema=False)
     def settings_page(request: Request):
-        info, denied = check(request, "admin")
+        info, denied = check(request, "viewer")
         if denied:
             return denied
-        return settings_view(request, info, notice=request.query_params.get("saved") and t("settings.saved"))
+        return settings_view(request, info, notice=request.query_params.get("saved") and t("settings.saved"),
+                             section=requested_section(request))
+
+    @app.get("/ui/settings/{section}", include_in_schema=False)
+    def settings_section_page(section: str, request: Request):
+        info, denied = check(request, "viewer")
+        if denied:
+            return denied
+        return settings_view(request, info, notice=request.query_params.get("saved") and t("settings.saved"),
+                             section=section)
+
+    @app.get("/ui/profile", include_in_schema=False)
+    def profile_page(request: Request):
+        info, denied = check(request, "user")
+        if denied:
+            return denied
+        return render("profile.html", request, info)
 
     @app.post("/ui/settings/{key}", include_in_schema=False)
     async def settings_save(key: str, request: Request):
@@ -2139,6 +2384,10 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return Response(status_code=403, headers=SECURITY_HEADERS)
         has_access = lambda: allow_no_auth or api_tokens.has_tokens(env_token(), sessions)
         try:
+            section = settings_api.get_item(live, key)["group"]
+        except settings_api.SettingError:
+            section = settings_default_section()
+        try:
             if form.get("action") == "revert":
                 settings_api.revert(live, key, info.username)
             else:
@@ -2147,8 +2396,9 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 value = ",".join(values) if key == "alert_kinds" else str(form.get("value", ""))
                 settings_api.write(live, key, value, info.username, has_access)
         except settings_api.SettingError as exc:
-            return settings_view(request, info, exc.status, error=f"{key}: {setting_error_text(exc)}")
-        return RedirectResponse("/ui/settings?saved=1", status_code=303, headers=SECURITY_HEADERS)
+            return settings_view(request, info, exc.status, error=f"{key}: {setting_error_text(exc)}", section=section)
+        query = urlencode({"section": section, "saved": "1"})
+        return RedirectResponse(f"/ui/settings?{query}", status_code=303, headers=SECURITY_HEADERS)
 
     @app.get("/ui/agent-images", include_in_schema=False)
     def agent_images_page(request: Request):
@@ -2327,13 +2577,17 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return failovers(s, "pending", 100, 0)[0]
 
     @app.get("/ui/failover", include_in_schema=False)
-    def failover_page(request: Request, state: str = "", offset: int = 0):
+    def failover_page(request: Request, state: str = "", offset: int = 0, q: str = "", sort: str = "id", dir: str = "desc"):
         info, denied = check(request)
         if denied:
             return denied
         state, offset = (state if state in FAILOVER_STATES else ""), max(offset, 0)
+        q = (q or "").strip()[:100]
+        sort = sort if sort in {"id", "instance", "from_to", "state", "created", "decided", "by", "error"} else "id"
+        direction = "desc" if dir == "desc" else "asc"
         with sessions() as s:
-            history, total = failovers(s, state or None, LIST_PAGE, offset)
+            history, total = failovers(s, state or None, LIST_PAGE, offset, q=q or None,
+                                       sort=sort, direction=direction)
             node_names = {n.id: n.name for n in s.scalars(select(Node)).all()}
             instance_names = {i.id: i.name for i in s.scalars(select(Instance)).all()}
             probes = s.scalars(select(Probe).order_by(Probe.id)).all()
@@ -2344,6 +2598,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                             else {})
         return render("failover.html", request, info, settings=failover_info(), proposals=pending_proposals(), history=history, total=total,
                       state=state, states=FAILOVER_STATES, offset=offset, page_size=LIST_PAGE,
+                      q=q, sort=sort, dir=direction,
                       can_operate=webauth.has_role(info.role, "operator"),
                       can_admin=webauth.has_role(info.role, "admin"), nodes=node_rows, instances=instance_rows,
                       probes=[{"id": p.id, "hop": node_names.get(p.hop_id, p.hop_id),
@@ -2506,17 +2761,27 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
 
     # access and limit requests (approving creates or changes users, so deciding is admin-only)
     @app.get("/ui/requests", include_in_schema=False)
-    def requests_page(request: Request, status: str = "pending", offset: int = 0):
+    def requests_page(request: Request, status: str = "pending", offset: int = 0, q: str = "",
+                      sort: str = "id", dir: str = "desc", request_id: int | None = None):
         info, denied = check(request)
         if denied:
             return denied
         status, offset = (status if status in REQUEST_STATES else "all"), max(offset, 0)
+        q = (q or "").strip()[:100]
+        sort = sort if sort in {"id", "type", "requester", "status", "requested", "decided"} else "id"
+        direction = "desc" if dir == "desc" else "asc"
+        if request_id is not None and not (0 < request_id < 2**63):
+            request_id = None
+        if request_id is not None:
+            offset = 0
         with sessions() as s:
-            rows, total = requests(s, None if status == "all" else status, LIST_PAGE, offset)
+            rows, total = requests(s, None if status == "all" else status, LIST_PAGE, offset, q=q or None,
+                                   sort=sort, direction=direction, request_id=request_id)
             available_instances = instances(s)
         return render("requests.html", request, info, requests=rows, total=total, status=status, states=REQUEST_STATES,
                       offset=offset, page_size=LIST_PAGE, can_decide=webauth.has_role(info.role, "admin"),
-                      available_instances=available_instances)
+                      available_instances=available_instances, q=q, sort=sort, dir=direction,
+                      focused_request_id=request_id, focused_missing=bool(request_id and not rows))
 
     @app.post("/ui/requests/{request_id}/approve", include_in_schema=False)
     async def request_approve(request_id: int, request: Request):

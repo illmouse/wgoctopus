@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, modal, data_table, form_actions, form_field, badge, timestamp %}
+{% from "_components.html" import page_header, modal, data_table, form_actions, form_field, badge, timestamp, help_tip %}
 {% block title %}{{ node.name }} - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(node.name) %}
@@ -39,8 +39,8 @@
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.management") }}</div><div class="datagrid-content">{{ node.mgmt_mode }}{% if node.mgmt_mode != "pull" %} ({{ node.ssh_user }}@{{ node.ssh_host }}:{{ node.ssh_port }}){% endif %}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.agent_port") }}</div><div class="datagrid-content">{{ node.agent_port }}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.egress_interface") }}</div><div class="datagrid-content">{{ node.egress_interface or "-" }}</div></div>
-    <div class="datagrid-item"><div class="datagrid-title">{{ t("nodes.connection") }}</div><div class="datagrid-content"><span title="{{ node.status_labels.connection_help }}">{{ badge(node.status_labels.connection) }}</span></div></div>
-    <div class="datagrid-item"><div class="datagrid-title">{{ t("nodes.configuration") }}</div><div class="datagrid-content"><span title="{{ node.status_labels.config_help }}">{{ badge(node.status_labels.config) }}</span>{% if node.pinned %} {{ badge(t("node.pinned"), "warn") }}{% endif %}{% if node.status_labels.config_key == 'node.config.blocked' and can_provision %}<form method="post" action="/ui/nodes/{{ node.id }}/apply-dangerous" class="d-inline" data-confirm-form="{{ t('node.accept_dangerous_confirm') }}"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-sm">{{ t("node.accept_dangerous") }}</button></form>{% endif %}</div></div>
+    <div class="datagrid-item"><div class="datagrid-title">{{ t("nodes.connection") }}</div><div class="datagrid-content">{{ badge(node.status_labels.connection) }} {{ help_tip(node.status_labels.connection_help, label=t('nodes.connection')) }}</div></div>
+    <div class="datagrid-item"><div class="datagrid-title">{{ t("nodes.configuration") }}</div><div class="datagrid-content">{{ badge(node.status_labels.config) }} {{ help_tip(node.status_labels.config_help, label=t('nodes.configuration')) }}{% if node.pinned %} {{ badge(t("node.pinned"), "warn") }}{% endif %}{% if node.status_labels.config_key == 'node.config.blocked' and can_provision %}<form method="post" action="/ui/nodes/{{ node.id }}/apply-dangerous" class="d-inline" data-confirm-form="{{ t('node.accept_dangerous_confirm') }}"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-sm">{{ t("node.accept_dangerous") }}</button></form>{% endif %}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.revision") }}</div><div class="datagrid-content">{{ node.observed.applied_revision if node.observed else "-" }} / {{ node.desired_revision if node.desired_revision is not none else "-" }}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_seen") }}</div><div class="datagrid-content">{% if node.observed and node.observed.last_seen_at %}{{ timestamp(node.observed.last_seen_at) }}{% else %}—{% endif %}</div></div>
     {% if node.observed and node.observed.last_error %}<div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_error") }}</div><div class="datagrid-content text-danger">{{ node.observed.last_error }}</div></div>{% endif %}
@@ -52,7 +52,7 @@
 <tr>
   <td data-label="{{ t('node.address') }}"><code>{{ a.address }}{% if a.prefix_len is not none %}/{{ a.prefix_len }}{% endif %}</code></td>
   <td data-label="{{ t('node.address_interface') }}">{{ a.interface or "—" }}</td>
-  <td data-label="{{ t('node.address_mode') }}"><span title="{{ t('node.address_mode_help') }}">{{ badge(a.mode, {'static': 'ok', 'dynamic': 'warn'}.get(a.mode, 'muted')) }}</span></td>
+  <td data-label="{{ t('node.address_mode') }}">{{ badge(a.mode, {'static': 'ok', 'dynamic': 'warn'}.get(a.mode, 'muted')) }} {{ help_tip(t('node.address_mode_help'), label=t('node.address_mode')) }}</td>
   <td data-label="{{ t('node.address_state') }}">{{ badge(a.state, {'present': 'ok', 'added': 'info', 'missing': 'bad'}.get(a.state, 'muted')) }}</td>
   <td data-label="{{ t('node.address_gateway') }}">{{ a.gateway or "—" }}</td>
   <td data-label="{{ t('node.address_source') }}">{{ a.source }}</td>
@@ -64,7 +64,7 @@
 {% endcall %}
 {% if node.addresses and node.addresses|selectattr("mode", "equalto", "dynamic")|list %}<p class="text-warning">{{ t("node.address_dynamic_warning") }}</p>{% endif %}
 {% if can_provision and node.addresses %}
-<form method="post" action="/ui/nodes/{{ node.id }}/addresses/scan" class="mb-3"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn" title="{{ t('node.address_scan_help') }}">{{ t("node.address_scan") }}</button></form>
+<form method="post" action="/ui/nodes/{{ node.id }}/addresses/scan" class="mb-3"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn">{{ t("node.address_scan") }}</button> {{ help_tip(t("node.address_scan_help")) }}</form>
 {% endif %}
 {% if scan %}
 <div class="card mb-3"><div class="card-body">
@@ -82,8 +82,8 @@
   <div class="col-12 col-md"><label class="form-label" for="addr-address">{{ t("node.address") }}</label><input class="form-control" id="addr-address" name="address" required placeholder="203.0.113.5"></div>
   <div class="col-6 col-md-1"><label class="form-label" for="addr-prefix">{{ t("node.address_prefix") }}</label><input class="form-control" id="addr-prefix" name="prefix_len" type="number" min="0" max="128"></div>
   <div class="col-6 col-md"><label class="form-label" for="addr-interface">{{ t("node.address_interface") }}</label><input class="form-control" id="addr-interface" name="interface" maxlength="15"></div>
-  <div class="col-6 col-md"><label class="form-label" for="addr-mode" title="{{ t('node.address_mode_help') }}">{{ t("node.address_mode") }}</label><select class="form-select" id="addr-mode" name="mode"><option value="static">static</option><option value="dynamic">dynamic</option></select></div>
-  <div class="col-6 col-md"><label class="form-label" for="addr-gateway" title="{{ t('node.address_gateway_help') }}">{{ t("node.address_gateway") }}</label><input class="form-control" id="addr-gateway" name="gateway"></div>
+  <div class="col-6 col-md"><label class="form-label" for="addr-mode">{{ t("node.address_mode") }} {{ help_tip(t('node.address_mode_help'), label=t('node.address_mode')) }}</label><select class="form-select" id="addr-mode" name="mode"><option value="static">static</option><option value="dynamic">dynamic</option></select></div>
+  <div class="col-6 col-md"><label class="form-label" for="addr-gateway">{{ t("node.address_gateway") }} {{ help_tip(t('node.address_gateway_help'), label=t('node.address_gateway')) }}</label><input class="form-control" id="addr-gateway" name="gateway"></div>
   <div class="col-12 col-md-auto"><button class="btn btn-primary" type="submit" title="{{ t('node.address_add') }}">{{ t("node.address_add") }}</button></div>
 </form>
 {% if node.addresses %}

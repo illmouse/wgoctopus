@@ -1,9 +1,69 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header %}
+{% from "_components.html" import page_header, data_table, badge, empty_state, timestamp, table_toolbar, help_tip with context %}
 {% block title %}{{ t("dashboard.page_title") }}{% endblock %}
 {% block body %}
 {% call page_header(t("dashboard.header"), t("dashboard.subtitle")) %}{% if info.role != 'user' %}<a class="btn" href="/ui/nodes">{{ t("dashboard.view_nodes") }}</a>{% endif %}<a class="btn btn-primary" href="/ui/instances">{{ t("dashboard.manage_instances") }}</a>{% endcall %}
-<div id="status" hx-get="/ui/fragments/status" hx-trigger="every 10s" hx-swap="innerHTML">
+<div id="status" hx-get="/ui/fragments/status" hx-trigger="every 10s [!document.activeElement || !document.activeElement.closest('#status')]" hx-swap="innerHTML">
 {% include "_status.html" %}
 </div>
+<section aria-labelledby="dashboard-instances-title">
+  <h2 class="page-subtitle" id="dashboard-instances-title">{{ t("dashboard.instances") }}</h2>
+  {% set instance_columns = [
+    {"label": t("instances.instance"), "sort": "name", "type": "text"},
+    {"label": t("instances.state"), "sort": "state", "type": "enum"},
+    {"label": t("instances.active_node"), "sort": "node", "type": "text"},
+    {"label": t("instances.peers"), "align": "end", "sort": "peers", "type": "number"}
+  ] if info.role != 'user' else [
+    {"label": t("instances.instance"), "sort": "name", "type": "text"},
+    {"label": t("instances.state"), "sort": "state", "type": "enum"},
+    {"label": t("instances.peers"), "align": "end", "sort": "peers", "type": "number"}
+  ] %}
+  {% set instance_filters = [{"label": t("instances.state"), "name": "state", "value": "", "options": [
+    {"value": "", "label": t("table.all")},
+    {"value": "active", "label": t("instances.active")},
+    {"value": "unassigned", "label": t("instances.unassigned")}
+  ]}] %}
+  {% set instance_sorts = [{"key": "name", "label": t("instances.instance")}, {"key": "state", "label": t("instances.state")}, {"key": "node", "label": t("instances.active_node")}, {"key": "peers", "label": t("instances.peers")}] %}
+  {{ table_toolbar("dashboard-instance-rows", t("instances.search_instances"), t("instances.search_placeholder"), filters=instance_filters, sort_columns=instance_sorts if info.role != 'user' else [instance_sorts[0], instance_sorts[1], instance_sorts[2]], sort="name", dir="asc", prefix="instances") }}
+  {% call data_table(instance_columns, body_id="dashboard-instance-rows", label=t("dashboard.instances"), sort="name", dir="asc") %}
+    {% for item in instances %}
+    {% set status = item.dashboard_status %}
+    <tr data-state="{{ 'active' if item.active_node_id else 'unassigned' }}">
+      <td data-label="{{ t('instances.instance') }}" data-sort-value="{{ item.name }}"><a href="/ui/instances/{{ item.id }}"><strong>{{ item.name }}</strong></a><small class="text-secondary"> · {{ t("instances.port", port=item.listen_port) }}</small></td>
+      <td data-label="{{ t('instances.state') }}" data-sort-value="{{ {'ready': 0, 'degraded': 1}.get(status.key, 2) }}">{{ badge(status.label, 'ok' if status.key == 'ready' else 'warn' if status.key == 'degraded' else 'muted') }} {{ help_tip(status.help, label=t('instances.state')) }}</td>
+      {% if info.role != 'user' %}<td data-label="{{ t('instances.active_node') }}">{{ node_names.get(item.active_node_id) or "—" }}</td>{% endif %}
+      <td class="text-end tnum" data-label="{{ t('instances.peers') }}" data-sort-value="{{ item.peer_count }}">{{ item.peer_count }}</td>
+    </tr>
+    {% else %}<tr data-table-empty><td colspan="{{ 4 if info.role != 'user' else 3 }}">{{ empty_state(t("instances.no_instances")) }}</td></tr>{% endfor %}
+  {% endcall %}
+</section>
+{% if info.role != 'user' %}
+<section aria-labelledby="dashboard-nodes-title">
+  <h2 class="page-subtitle" id="dashboard-nodes-title">{{ t("nodes.title") }}</h2>
+  {% set node_columns = [
+    {"label": t("nodes.name"), "sort": "name", "type": "text"},
+    {"label": t("nodes.connection"), "sort": "connection", "type": "enum"},
+    {"label": t("nodes.configuration"), "sort": "configuration", "type": "enum"},
+    {"label": t("nodes.last_seen"), "sort": "last_seen", "type": "date"}
+  ] %}
+  {% set node_filters = [{"label": t("nodes.connection"), "name": "connection", "value": "", "options": [
+    {"value": "", "label": t("table.all")},
+    {"value": "online", "label": t("node.connection.online")},
+    {"value": "auth_failed", "label": t("node.connection.auth_failed")},
+    {"value": "offline", "label": t("node.connection.offline")}
+  ]}] %}
+  {% set node_sorts = [{"key": "name", "label": t("nodes.name")}, {"key": "connection", "label": t("nodes.connection")}, {"key": "configuration", "label": t("nodes.configuration")}, {"key": "last_seen", "label": t("nodes.last_seen")}] %}
+  {{ table_toolbar("dashboard-node-rows", t("nodes.search"), t("nodes.search_placeholder"), filters=node_filters, sort_columns=node_sorts, sort="name", dir="asc", prefix="nodes") }}
+  {% call data_table(node_columns, body_id="dashboard-node-rows", label=t("nodes.title"), sort="name", dir="asc") %}
+    {% for n in nodes %}
+    <tr data-connection="{{ n.status_labels.connection_key }}">
+      <td data-label="{{ t('nodes.name') }}"><a href="/ui/nodes/{{ n.id }}">{{ n.name }}</a></td>
+      <td data-label="{{ t('nodes.connection') }}" data-sort-value="{{ {'online': 0, 'auth_failed': 1}.get(n.status_labels.connection_key, 2) }}">{{ badge(n.status_labels.connection, 'ok' if n.status_labels.connection_key == 'online' else 'warn' if n.status_labels.connection_key == 'auth_failed' else 'muted') }} {{ help_tip(n.status_labels.connection_help, label=t('nodes.connection')) }}</td>
+      <td data-label="{{ t('nodes.configuration') }}" data-sort-value="{{ {'node.config.applied': 0, 'node.config.applying': 1, 'node.config.blocked': 2}.get(n.status_labels.config_key, 3) }}">{{ badge(n.status_labels.config, 'ok' if n.status_labels.config_key == 'node.config.applied' else 'warn' if n.status_labels.config_key in ['node.config.blocked', 'node.config.applying'] else 'muted') }} {{ help_tip(n.status_labels.config_help, label=t('nodes.configuration')) }}{% if n.pinned %} {{ badge(t("node.pinned"), "warn") }}{% endif %}</td>
+      <td data-label="{{ t('nodes.last_seen') }}">{% if n.observed and n.observed.last_seen_at %}{{ timestamp(n.observed.last_seen_at) }}{% else %}—{% endif %}</td>
+    </tr>
+    {% else %}<tr data-table-empty><td colspan="4">{{ empty_state(t("nodes.empty_title")) }}</td></tr>{% endfor %}
+  {% endcall %}
+</section>
+{% endif %}
 {% endblock %}

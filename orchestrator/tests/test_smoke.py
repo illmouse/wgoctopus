@@ -23,7 +23,15 @@ from wgoctopus_orch.api import create_app
 from wgoctopus_orch.config import Settings
 from wgoctopus_orch.db import make_engine, make_session_factory, upgrade_to_head
 from wgoctopus_orch.metrics import render_metrics
-from wgoctopus_orch.models import AlertState, Event, EventSummary, TelegramNotification, User
+from wgoctopus_orch.models import (
+    AlertState,
+    Event,
+    EventSummary,
+    FailoverProposal,
+    TelegramNotification,
+    User,
+    UserRequest,
+)
 from wgoctopus_orch.push import PushOutcome, PushStatus
 from wgoctopus_orch.reconciler import Reconciler
 from wgoctopus_orch.transport import DirectHttpTransport
@@ -437,11 +445,115 @@ def test_events_page_is_admin_only_keyset_paginated_and_hides_payloads(ui):
     assert client.get("/ui/events", params={"cursor": malformed_cursor(
         ["9999-12-31T23:59:59.999999-12:00", 1])}).status_code == 200
     settings_page = client.get("/ui/settings")
-    assert settings_page.status_code == 200 and "events_retention_days" in settings_page.text
+    assert settings_page.status_code == 200
+    assert 'href="/ui/bootstrap"' in settings_page.text and 'href="/ui/events"' in settings_page.text
+    assert "events_retention_days" not in settings_page.text
+    retention_page = client.get("/ui/settings?section=retention")
+    assert retention_page.status_code == 200 and "events_retention_days" in retention_page.text
+    assert client.get("/ui/profile").status_code == 200
     with sessions.begin() as s:
         s.execute(delete(Event))
     empty = client.get("/ui/events")
     assert empty.status_code == 200 and 'colspan="4"' in empty.text
     assert "No events are retained" in empty.text
     login(client, "ops")
+    operator_settings = client.get("/ui/settings")
+    assert operator_settings.status_code == 200 and 'href="/ui/bootstrap"' in operator_settings.text
+    assert 'href="/ui/api-tokens"' not in operator_settings.text
+    assert "events_retention_days" not in operator_settings.text
+    assert client.get("/ui/profile").status_code == 200
     assert client.get("/ui/events").status_code == 403
+
+
+def test_dashboard_readiness_matches_readyz_and_lists_actionable_items(ui, crypto):
+    client, sessions = ui
+    assert login(client).status_code == 200
+    instance, node_a, node_b = make_instance(client, "dash0", index=5)
+    now = datetime.now(UTC)
+    with sessions.begin() as s:
+        proposals = [FailoverProposal(instance_id=instance["id"], hop_id=node_a["id"],
+                                      from_node_id=node_a["id"], to_node_id=node_b["id"],
+                                      state="pending", mode_at_creation="auto", reason="health",
+                                      expires_at=now + timedelta(minutes=5 + offset))
+                     for offset in range(4)]
+        expired = FailoverProposal(instance_id=instance["id"], hop_id=node_a["id"],
+                                   from_node_id=node_a["id"], to_node_id=node_b["id"],
+                                   state="pending", mode_at_creation="auto", reason="health",
+                                   expires_at=now - timedelta(minutes=5))
+        s.add_all([*proposals, expired])
+        s.flush()
+        access = service_users.create_request(s, "access", 5501, "dash_access", "Dash", None)
+        s.add(UserRequest(type="limit", status="pending", tg_id=5502, username="dash_limit",
+                          requested_limit=7, previous_limit=3))
+        s.flush()
+        s.add(Event(ts=now, kind="node.in_sync", subject=str(node_a["id"]), data={}))
+
+    page = client.get("/ui/")
+    assert page.status_code == 200
+    # Minimal strip: /readyz answer plus the latest known successful sync, no
+    # reconciliation summary duplicating the inventory below.
+    assert "/readyz" in page.text and "Last successful sync" in page.text
+    assert "Node reconciliation" not in page.text and "Orchestrator readiness" not in page.text
+    # One row per actionable item, expired pending proposals are not attention.
+    assert page.text.count('href="/ui/failover#proposal-') == 3
+    assert f"/ui/failover#proposal-{expired.id}" not in page.text
+    # Specific review links: failover row anchor and request deep link.
+    assert f"request_id={access.id}" in page.text and f"#request-{access.id}" in page.text
+    assert "dash_access requested access" in page.text
+    assert "dash_limit requested a device limit of 7 (previous 3)" in page.text
+    assert "View all 4 pending failover proposals" in page.text
+    assert "View all 2 pending requests" not in page.text  # exactly the two rows shown
+
+    client.app.state.readiness_probe = lambda: False
+    try:
+        assert client.get("/readyz").status_code == 503
+        assert "Not ready" in client.get("/ui/").text
+    finally:
+        del client.app.state.readiness_probe
+    assert client.get("/readyz").status_code == 200
+
+    # Polling region carries the same bounded queue.
+    fragment = client.get("/ui/fragments/status")
+    assert fragment.status_code == 200
+    assert fragment.text.count('href="/ui/failover#proposal-') == 3
+
+
+def test_dashboard_queue_is_role_scoped(ui, crypto):
+    client, sessions = ui
+    assert login(client).status_code == 200
+    instance, node_a, node_b = make_instance(client, "role0", index=6)
+    now = datetime.now(UTC)
+    with sessions.begin() as s:
+        proposal = FailoverProposal(instance_id=instance["id"], hop_id=node_a["id"],
+                                    from_node_id=node_a["id"], to_node_id=node_b["id"],
+                                    state="pending", mode_at_creation="auto", reason="health",
+                                    expires_at=now + timedelta(minutes=5))
+        s.add(proposal)
+        s.add(UserRequest(type="access", status="pending", tg_id=5601,
+                          username="private_applicant", first_name="Private"))
+        s.flush()
+        proposal_id = proposal.id
+    webauth_password = PW
+
+    for username, role in (("ops", "operator"), ("view1", "viewer"), ("usr1", "user")):
+        if role != "operator":
+            with sessions.begin() as s:
+                webauth.create_account(s, username, webauth_password, role)
+        client.cookies.clear()
+        assert login(client, username).status_code == 200
+        page = client.get("/ui/")
+        assert page.status_code == 200
+        # Every role sees the same minimal /readyz strip.
+        assert "/readyz" in page.text
+        if role == "viewer" or role == "user":
+            # They cannot decide, so nothing actionable is queued for them.
+            assert f"#proposal-{proposal_id}" not in page.text
+            assert "Review failover" not in page.text
+            assert "private_applicant" not in page.text and "request_id=" not in page.text
+            assert "Nothing needs attention." in page.text
+            fragment = client.get("/ui/fragments/status")
+            assert fragment.status_code == 200 and "private_applicant" not in fragment.text
+        if role == "operator":
+            assert f"/ui/failover#proposal-{proposal_id}" in page.text
+            assert "Review failover" in page.text
+            assert "private_applicant" not in page.text and "request_id=" not in page.text

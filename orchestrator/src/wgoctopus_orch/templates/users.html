@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, form_field, modal, badge, empty_state, timestamp %}
+{% from "_components.html" import page_header, data_table, form_field, modal, badge, empty_state, timestamp, table_toolbar with context %}
 {% block title %}Users - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(t("users.header"), t("users.subtitle")) %}{% if editable %}<button type="button" class="btn btn-primary" data-open-dialog="create-user">{{ t("users.add") }}</button>{% endif %}{% endcall %}
@@ -20,15 +20,38 @@
 </form>
 {% endcall %}
 {% endif %}
-<div class="mb-3">{% call form_field(t("users.search_label"), "user-search") %}<input class="form-control" id="user-search" type="search" placeholder="{{ t("users.search_placeholder") }}" data-table-search="#user-rows tr" aria-label="{{ t("users.search_label") }}">{% endcall %}</div>
-{% call data_table([t("users.username"), t("users.role"), t("users.status"), t("users.web_access"), t("users.telegram_link"), {"label": t("users.device_count"), "align": "end"}, t("users.last_login")] + ([t("users.actions")] if editable else []), "user-rows", label=t("users.title")) %}
-{% for u in users %}<tr>
+{% set user_filters = [
+  {"label": t("users.role"), "name": "role", "value": "", "options": [
+    {"value": "", "label": t("table.all")},
+    {"value": "admin", "label": "admin"},
+    {"value": "operator", "label": "operator"},
+    {"value": "viewer", "label": "viewer"},
+    {"value": "user", "label": "user"}
+  ]},
+  {"label": t("users.status"), "name": "status", "value": "", "options": [
+    {"value": "", "label": t("table.all")},
+    {"value": "enabled", "label": "enabled"},
+    {"value": "disabled", "label": "disabled"}
+  ]}
+] %}
+{% set user_sorts = [{"key": "username", "label": t("users.username")}, {"key": "role", "label": t("users.role")}, {"key": "status", "label": t("users.status")}, {"key": "web", "label": t("users.web_access")}, {"key": "telegram", "label": t("users.telegram_link")}, {"key": "devices", "label": t("users.device_count")}, {"key": "login", "label": t("users.last_login")}] %}
+{{ table_toolbar("user-rows", t("users.search_label"), t("users.search_placeholder"), filters=user_filters, sort_columns=user_sorts, sort="username", dir="asc") }}
+{% call data_table([
+  {"label": t("users.username"), "sort": "username", "type": "text"},
+  {"label": t("users.role"), "sort": "role", "type": "enum"},
+  {"label": t("users.status"), "sort": "status", "type": "enum"},
+  {"label": t("users.web_access"), "sort": "web", "type": "enum"},
+  {"label": t("users.telegram_link"), "sort": "telegram", "type": "text"},
+  {"label": t("users.device_count"), "align": "end", "sort": "devices", "type": "number"},
+  {"label": t("users.last_login"), "sort": "login", "type": "date"}
+] + ([{"label": t("users.actions")}] if editable else []), "user-rows", label=t("users.title"), sort="username", dir="asc") %}
+{% for u in users %}<tr data-role="{{ u.role }}" data-status="{{ u.status }}">
 <td data-label="{{ t("users.username") }}">{{ u.username }}</td>
-<td data-label="{{ t("users.role") }}">{{ badge(u.role) }}</td>
-<td data-label="{{ t("users.status") }}">{{ badge(u.status, 'ok' if u.status == 'enabled' else 'muted') }}</td>
-<td data-label="{{ t("users.web_access") }}">{{ badge(t("users.on") if u.web_enabled else t("users.off"), 'ok' if u.web_enabled else 'muted') }}</td>
+<td data-label="{{ t("users.role") }}" data-sort-value="{{ {'admin': 0, 'operator': 1, 'viewer': 2, 'user': 3}.get(u.role, 4) }}">{{ badge(u.role) }}</td>
+<td data-label="{{ t("users.status") }}" data-sort-value="{{ 0 if u.status == 'enabled' else 1 }}">{{ badge(u.status, 'ok' if u.status == 'enabled' else 'muted') }}</td>
+<td data-label="{{ t("users.web_access") }}" data-sort-value="{{ 0 if u.web_enabled else 1 }}">{{ badge(t("users.on") if u.web_enabled else t("users.off"), 'ok' if u.web_enabled else 'muted') }}</td>
 <td data-label="{{ t("users.telegram_link") }}">{{ ("@" ~ u.tg_username) if u.tg_username else (t("users.bound_by_id") if u.tg_id else "—") }}</td>
-<td class="text-end tnum" data-label="{{ t("users.device_count") }}">{{ u.device_count }}</td>
+<td class="text-end tnum" data-label="{{ t("users.device_count") }}" data-sort-value="{{ u.device_count }}">{{ u.device_count }}</td>
 <td data-label="{{ t("users.last_login") }}">{{ timestamp(u.last_login_at) }}</td>
 {% if editable %}<td data-label="{{ t("users.actions") }}"><div class="row-actions"><button type="button" class="btn btn-sm" data-open-dialog="user-{{ u.username }}">{{ t("users.edit") }}</button></div>
 {% call modal("user-" ~ u.username, t("users.edit_title", name=u.username)) %}
@@ -64,6 +87,6 @@
   </form>
 </section>
 {% endcall %}</td>{% endif %}
-</tr>{% else %}<tr><td colspan="{{ 8 if editable else 7 }}">{{ empty_state(t("users.empty"), t("users.empty_hint")) }}</td></tr>{% endfor %}
+</tr>{% else %}<tr data-table-empty><td colspan="{{ 8 if editable else 7 }}">{{ empty_state(t("users.empty"), t("users.empty_hint")) }}</td></tr>{% endfor %}
 {% endcall %}
 {% endblock %}

@@ -35,19 +35,28 @@ does not prevent an independent agent update.
 - `admin`: operator + manage instances, nodes, hops, users, provisioning and bootstrap apply.
 - `user`: dashboard plus only granted instances and their own devices; administrators grant/revoke instance access and configure the per-instance device limit from Users or Instance details.
 
+### Dashboard and profile
 
-Display settings are available to every signed-in role from the sidebar: users
-can follow the browser time zone or choose an IANA zone. The preference is
-stored in `localStorage` only; timestamps keep a canonical UTC `datetime`
-attribute and the server-rendered UTC fallback.
+The dashboard starts with orchestrator readiness and the latest recorded
+successful configuration sync, when available. **Needs attention** links to
+failover proposals awaiting a decision for operators and admins, followed by
+pending access and device-limit requests for admins. Instance and node tables
+show status within the user's access. Nodes show connection and configuration
+status separately. Readiness and pending decisions refresh in place; the
+inventory is a snapshot from page load.
 
+On data tables, use the column headings to sort, or the sort control on
+narrow screens. Search and filters run across all matching records on
+paginated pages and return you to the first page of results.
 
-The node list and node detail show separate connection and configuration statuses;
-the dashboard uses the same English status catalog and explanatory hover text.
-Recent events retain the event code and include a translated description and a
-resolved subject link when the related object is available. Device actions are
-shown for operators/admins and for users on their own devices. Peer tables use
-horizontal scrolling at wider widths and a labelled card layout below 576px.
+Open **Profile** from the user menu to change the theme or display time zone.
+Every signed-in role can use the browser time zone or choose an IANA zone.
+Preferences are stored in the browser; timestamps keep a canonical UTC
+`datetime` attribute and the server-rendered UTC fallback.
+
+Device actions are shown for operators/admins and for users on their own
+devices. Peer tables use horizontal scrolling at wider widths and a labelled
+card layout below 576px.
 
 Node details include revision history and redacted diffs with the previous revision. Administrators can restore a snapshot (which creates a new revision and pins the node) or Unpin to publish staged changes. Pinned nodes are badged in the node list; automatic reconcile is blocked until unpinned.
 
@@ -68,17 +77,18 @@ With no admin and no configured admin password (and the web UI on) the app shows
 
 ### SSH keys
 
-Admin page `/ui/ssh-keys`: table (name, public key, fingerprint, source, created, default, delete with confirmation), a generate form (ed25519, name only), an import form (name, private key, optional passphrase; validated, encrypted, never shown again, never echoed back on errors) and "make default"/"clear default" buttons. The button "Import from key file" appears only when `WGOCTOPUS_SSH_KEY_FILE` is set and the file exists, and copies the file into the database only when clicked. While `WGOCTOPUS_SSH_KEY_FILE` is set it takes precedence and the default cannot be changed (the page says so). Deleting the default key or a key referenced by a node is refused. The node create form has an "SSH key" select ("Default (global key)" or a stored key); the key's public key must already be in the host's `authorized_keys`. The "SSH user" field has no default: it is required for push/auto and ignored (together with the other SSH fields, which the page hides) for pull nodes. REST and resolution order: [configuration.md](configuration.md#ssh-keys-in-the-database-8a4-part-2-implemented).
+Admin page `/ui/ssh-keys` (**Settings → Administration → SSH keys**): table (name, public key, fingerprint, source, created, default, delete with confirmation), a generate form (ed25519, name only), an import form (name, private key, optional passphrase; validated, encrypted, never shown again, never echoed back on errors) and "make default"/"clear default" buttons. The button "Import from key file" appears only when `WGOCTOPUS_SSH_KEY_FILE` is set and the file exists, and copies the file into the database only when clicked. While `WGOCTOPUS_SSH_KEY_FILE` is set it takes precedence and the default cannot be changed (the page says so). Deleting the default key or a key referenced by a node is refused. The node create form has an "SSH key" select ("Default (global key)" or a stored key); the key's public key must already be in the host's `authorized_keys`. The "SSH user" field has no default: it is required for push/auto and ignored (together with the other SSH fields, which the page hides) for pull nodes. REST and resolution order: [configuration.md](configuration.md#ssh-keys-in-the-database-8a4-part-2-implemented).
 
 ### Events
 
-Admin-only page `/ui/events` (nav "Events", plus **View all events** beside the
-dashboard's recent-events table): the retained audit history, newest first,
-using the same safe `event_view()` projection as the dashboard (no raw event
-payload is rendered). A period selector offers the last 24 hours, 7 days, 30
-days, or whole retention; the page states the current retention. Pagination is
-keyset-based on `(ts, id)` with an opaque cursor, so timestamp ties are stable
-and the indexed query does not drift when new events arrive. Empty periods show
+Admin-only page `/ui/events` (**Settings → Administration → Events**) shows
+the retained audit history, newest first by default, with translated event
+descriptions and links to subjects when available. It does not render raw event
+payloads. A period selector offers the last 24 hours, 7 days, 30
+days, or whole retention; the page states the current retention. Search and
+sorting apply to all matching retained events. Pagination uses an opaque
+keyset cursor with the active sort column and event ID as the tie-breaker.
+The default time sort uses the `(ts, id)` index. Empty periods show
 the shared empty state. The page is admin-only because it exposes the full
 audit trail, and it is served with `Cache-Control: no-store` like every UI page.
 Retention is configurable in **Settings → retention**
@@ -86,12 +96,21 @@ Retention is configurable in **Settings → retention**
 [configuration.md](configuration.md#event-retention-implemented).
 
 ### Settings
+Open `/ui/settings` from **Settings** in the sidebar. Section tabs stay visible
+while you work in one section. **Administration** groups Bootstrap, API Tokens,
+Events, and SSH Keys. A link is shown only when your role can open it.
+Viewers and operators see only the Administration section.
 
-Admin page `/ui/settings` (nav "Settings"): settings grouped by area with a source badge (`env`, `env file`, `ui`, `bootstrap`, `default`), a lock icon with the tooltip "set via environment" for env-managed and env-only keys (shown read-only), a "restart required" marker, a warning mark when a stored database value is hidden by the environment, and an inline form per key (CSRF-protected; each key has an info icon with a translatable description and an "Allowed" line (type, min/max, units, choices, default); booleans are toggles, enums are selects, numbers are number inputs with min/max, `alert_kinds` is a checkbox list (none selected = all kinds); a legend at the top explains the source badges; secrets as a password field with the placeholder "••••• (set)" that replaces the value and never shows it). "Revert to default" removes the stored value. Refused changes show a flash message. REST and rules: [configuration.md](configuration.md#settings-api-and-ui-8a5-implemented).
+Admins can edit settings one key at a time. Each key shows its source, allowed
+values, and help; environment-managed keys are locked and changes requiring a
+restart are marked. Secret fields can replace the stored value without
+displaying it. **Revert to default** removes the stored value. See
+[configuration.md](configuration.md#settings-api-and-ui-8a5-implemented) for
+source precedence and validation.
 
 ### API tokens
 
-Admin page `/ui/api-tokens`: table (name, prefix, created, last used, expiry, status, source; the env token appears as a locked entry), create form (name, optional expiry in days) and a revoke button with confirmation. The creation response renders the page once with the plaintext token (`Cache-Control: no-store`, no redirect, never in a URL, flash or log); reloading never shows it again. REST: `GET /v1/api-tokens`, `POST /v1/api-tokens` `{name, expires_in_days?}` (201, plaintext in `token` once), `DELETE /v1/api-tokens/{id}` (revoke, idempotent; 409 `last_token` for the last active token without an env token). Details: [configuration.md](configuration.md#api-token-without-env).
+Admin page `/ui/api-tokens` (**Settings → Administration → API tokens**): table (name, prefix, created, last used, expiry, status, source; the env token appears as a locked entry), create form (name, optional expiry in days) and a revoke button with confirmation. The creation response renders the page once with the plaintext token (`Cache-Control: no-store`, no redirect, never in a URL, flash or log); reloading never shows it again. REST: `GET /v1/api-tokens`, `POST /v1/api-tokens` `{name, expires_in_days?}` (201, plaintext in `token` once), `DELETE /v1/api-tokens/{id}` (revoke, idempotent; 409 `last_token` for the last active token without an env token). Details: [configuration.md](configuration.md#api-token-without-env).
 
 ## Bootstrap YAML
 

@@ -1,8 +1,12 @@
 S = {
+    "agent_images.search": "Search agent images",
+    "agent_images.search_placeholder": "Version, reference or status",
     "api_tokens.title": "API tokens",
     "api_tokens.description": "Named bearer tokens for the REST API, the bot and scripts. Only a hash is stored; the token is shown once at creation.",
     "api_tokens.create": "Create token",
     "api_tokens.name": "Name",
+    "api_tokens.search": "Search API tokens",
+    "api_tokens.search_placeholder": "Name, prefix or status",
     "api_tokens.prefix": "Prefix",
     "api_tokens.created": "Created",
     "api_tokens.last_used": "Last used",

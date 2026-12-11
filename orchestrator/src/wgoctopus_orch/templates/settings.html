@@ -1,25 +1,42 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, badge %}
+{% from "_components.html" import page_header, badge, table_shell, help_tip %}
 {% block title %}{{ t("settings.title") }} - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(t("settings.title"), t("settings.description")) %}{% endcall %}
+<nav class="settings-sections" aria-label="{{ t('settings.sections') }}">
+  <ul class="nav nav-tabs">
+  {% for item in sections %}<li class="nav-item"><a class="nav-link{% if item.slug == section %} active{% endif %}" href="/ui/settings?section={{ item.slug }}"{% if item.slug == section %} aria-current="page"{% endif %}>{{ item.label }}</a></li>{% endfor %}
+  </ul>
+</nav>
 {% if error %}<div class="alert alert-danger" role="alert">{{ error }}</div>{% endif %}
 {% if notice %}<div class="alert alert-success" role="status">{{ notice }}</div>{% endif %}
+{% if section == "administration" %}
+<section class="card"><div class="card-header"><h2 class="card-title">{{ t("settings.admin.title") }}</h2></div>
+<div class="list-group list-group-flush">
+{% for link in admin_links %}
+<a class="list-group-item list-group-item-action" href="{{ link.href }}">
+  <div class="d-flex align-items-start justify-content-between gap-3">
+    <div><div class="fw-semibold">{{ link.title }}</div><div class="text-secondary small">{{ link.description }}</div></div>
+    {% if link.badge %}{{ badge(link.badge, link.badge_kind) }}{% endif %}
+  </div>
+</a>
+{% endfor %}
+</div></section>
+{% else %}
 <section class="card"><div class="card-header"><h2 class="card-title">{{ t("settings.legend") }}</h2></div><div class="card-body"><dl class="row mb-0 small">
 {% for src in ("default", "db", "env", "file-env", "bootstrap") %}<dt class="col-sm-2">{{ badge(t("settings.source." ~ src), "info" if src in ("env", "file-env") else "muted") }}</dt><dd class="col-sm-10">{{ t("settings.legend." ~ src) }}</dd>{% endfor %}
 <dt class="col-sm-2">&#128274;</dt><dd class="col-sm-10 mb-0">{{ t("settings.legend.locked") }}</dd>
 </dl></div></section>
-<form id="settings-form" method="post" action="/ui/settings-all" autocomplete="off"><input type="hidden" name="_csrf" value="{{ info.csrf }}">
+<form id="settings-form" method="post" action="/ui/settings-group/{{ section }}" autocomplete="off"><input type="hidden" name="_csrf" value="{{ info.csrf }}">
 {% for group, items in groups.items() %}
-<section class="card"><div class="card-header"><h2 class="card-title">{{ group }}</h2></div>
-<div class="table-responsive" data-table-scroll tabindex="0" role="region" aria-label="{{ t('settings.title') }}"><table class="table card-table table-vcenter data-table settings-table"><caption class="visually-hidden">{{ t("settings.title") }}</caption><thead><tr>
-<th scope="col">{{ t("settings.key") }}</th><th scope="col">{{ t("settings.source") }}</th><th scope="col">{{ t("settings.value") }}</th></tr></thead><tbody>
+<section class="card"><div class="card-header"><h2 class="card-title">{{ t("settings.group." ~ group) }}</h2></div>
+{% call table_shell([t("settings.key"), t("settings.source"), t("settings.value")], label=t("settings.group." ~ group), caption=t("settings.group." ~ group), table_class="settings-table") %}
 {% for it in items %}{% set fname = "v." ~ it.key %}{% set ev = entered.get(it.key) %}<tr>
-<td data-label="{{ t('settings.key') }}"><code>{{ it.key }}</code> <span class="info-tip" tabindex="0" role="img" data-tip="{{ t('settings.help.' ~ it.key) }}" aria-label="{{ t('settings.help.' ~ it.key) }}">&#9432;</span></td>
-<td data-label="{{ t('settings.source') }}"><span title="{{ t('settings.legend.' ~ it.source) }}">{{ badge(t("settings.source." ~ it.source), "info" if it.source in ("env", "file-env") else "muted") }}</span>
-{% if it.locked %}<span title="{{ t('settings.locked') }}" aria-label="{{ t('settings.locked') }}">&#128274;</span>{% endif %}
-{% if it.restart_required %}<span title="{{ t('settings.restart_tip') }}">{{ badge(t("settings.restart"), "warn") }}</span>{% endif %}
-{% if it.db_value_shadowed %}<span class="text-secondary" title="{{ t('settings.shadowed') }}">&#9888;</span>{% endif %}</td>
+<td data-label="{{ t('settings.key') }}"><code>{{ it.key }}</code> {{ help_tip(t('settings.help.' ~ it.key), label=t('settings.help.' ~ it.key)) }}</td>
+<td data-label="{{ t('settings.source') }}">{{ badge(t("settings.source." ~ it.source), "info" if it.source in ("env", "file-env") else "muted") }}{{ help_tip(t('settings.legend.' ~ it.source)) }}
+{% if it.locked %}<span aria-hidden="true">&#128274;</span>{{ help_tip(t('settings.locked')) }}{% endif %}
+{% if it.restart_required %}{{ badge(t("settings.restart"), "warn") }}{{ help_tip(t('settings.restart_tip')) }}{% endif %}
+{% if it.db_value_shadowed %}<span class="text-secondary" aria-hidden="true">&#9888;</span>{{ help_tip(t('settings.shadowed')) }}{% endif %}</td>
 <td data-label="{{ t('settings.value') }}">
 {% if not it.editable %}
 {% if it.secret %}{{ t("settings.secret_set") if it.set else t("settings.secret_unset") }}{% else %}<code>{{ it.value if it.value is not none else "—" }}</code>{% endif %}
@@ -45,7 +62,7 @@
 {%- else %} {{ t("settings.allowed.str") }}{% endif %}.
 {% if not it.secret %}{{ t("settings.default") }}: <code>{{ it.default|join(",") if it.default is iterable and it.default is not string else (it.default if it.default is not none else "—") }}</code>{% endif %}</div>
 </td></tr>{% endfor %}
-</tbody></table></div>
+{% endcall %}
 </section>
 {% endfor %}
 <noscript><div class="text-end mb-3"><button class="btn btn-primary" type="submit">{{ t("settings.save_group") }}</button></div></noscript>
@@ -54,4 +71,5 @@
 <span class="settings-bar-text"></span>
 <span class="settings-bar-actions"><button class="btn" type="button" data-act="discard">{{ t("settings.discard") }}</button><button class="btn btn-primary" type="button" data-act="save">{{ t("settings.save_group") }}</button></span>
 </div>
+{% endif %}
 {% endblock %}

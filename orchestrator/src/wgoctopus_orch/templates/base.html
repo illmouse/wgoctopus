@@ -1,4 +1,3 @@
-{% from "_components.html" import modal, form_field %}
 <!doctype html>
 <html lang="en" data-bs-theme="light">
 <head>
@@ -28,18 +27,20 @@
       </div>
       <div class="collapse navbar-collapse" id="sidebar-menu">
         <nav class="navbar-nav pt-lg-3" aria-label="{{ t('base.main_nav') }}">
-          {% for href, label in nav %}<a href="{{ href }}" class="nav-link{% if path == href or (href != "/ui/" and path.startswith(href)) %} active{% endif %}"{% if path == href or (href != "/ui/" and path.startswith(href)) %} aria-current="page"{% endif %}>
+          {% for href, label in nav %}{% set active = path == href or (href != "/ui/" and path.startswith(href)) or (href == "/ui/settings" and path.startswith(("/ui/bootstrap", "/ui/api-tokens", "/ui/events", "/ui/ssh-keys"))) %}<a href="{{ href }}" class="nav-link{% if active %} active{% endif %}"{% if active %} aria-current="page"{% endif %}>
             <span class="nav-link-title">{{ label }}</span>
           </a>{% endfor %}
         </nav>
         <div class="mt-auto pt-3">
-          <div class="text-secondary small px-2">{{ info.username }} · {{ info.role }}</div>
-          <div class="text-secondary small px-2 mt-1">{{ t("prefs.time_zone") }}: <span data-timezone-label>UTC</span></div>
-          <div class="d-flex flex-column gap-2 p-2">
-            <button class="btn btn-outline-light" type="button" data-open-dialog="display-settings" aria-label="{{ t('prefs.open_aria') }}">{{ t("prefs.open") }}</button>
-            <button class="btn btn-outline-light" type="button" data-theme-toggle aria-label="{{ t('common.theme_aria') }}">{{ t("common.theme") }}</button>
-            <button class="btn btn-ghost-light" type="button" data-logout>{{ t("base.logout") }}</button>
-          </div>
+          <details class="user-menu">
+            <summary class="user-menu-summary" aria-label="{{ t('base.account_menu') }}">
+              <span class="text-truncate"><span class="d-block text-white">{{ info.username }}</span><span class="d-block text-secondary small">{{ info.role }}</span></span>
+            </summary>
+            <div class="user-menu-panel">
+              <a href="/ui/profile" class="user-menu-item"{% if path == "/ui/profile" %} aria-current="page"{% endif %}>{{ t("base.profile") }}</a>
+              <button type="button" class="user-menu-item" data-logout>{{ t("base.logout") }}</button>
+            </div>
+          </details>
         </div>
       </div>
     </div>
@@ -60,18 +61,6 @@
 {% else %}
 </div>
 {% endif %}
-{% call modal("display-settings", t("prefs.title")) %}
-<p class="text-secondary" id="timezone-description">{{ t("prefs.description") }}</p>
-{% call form_field(t("prefs.time_zone"), "timezone-select") %}
-<select class="form-select" id="timezone-select" data-timezone-select data-browser-label="{{ t('prefs.browser_default') }}" data-timezone-changed="{{ t('prefs.changed', zone='__ZONE__') }}" aria-describedby="timezone-description">
-  <option value="browser">{{ t("prefs.browser_default") }}</option>
-</select>
-{% endcall %}
-<p class="text-secondary small mb-0">{{ t("prefs.current") }}: <span data-timezone-label>UTC</span></p>
-<p class="text-secondary small mb-0" data-timezone-status aria-live="polite"></p>
-<noscript><p class="text-secondary small mb-0">{{ t("prefs.noscript") }}</p></noscript>
-<div class="dialog-actions"><button type="button" class="btn" data-close-dialog>{{ t("common.close") }}</button></div>
-{% endcall %}
 <dialog id="confirm-dialog" class="app-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-question">
   <div class="dialog-header"><h3 class="modal-title" id="confirm-title">{{ t("base.confirm_title") }}</h3><button type="button" class="btn-close" data-close-dialog aria-label="{{ t('common.close') }}"></button></div>
   <div class="dialog-body">

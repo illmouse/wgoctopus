@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, form_field, form_actions, modal, badge, empty_state, last_seen, row_menu %}
+{% from "_components.html" import page_header, data_table, form_field, form_actions, modal, badge, empty_state, last_seen, row_menu, table_toolbar with context %}
 {% block title %}Devices - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(t("devices.title"), t("devices.subtitle")) %}{% if info.role == 'admin' %}<button type="button" class="btn btn-primary" data-open-dialog="create-device">{{ t("devices.add") }}</button>{% endif %}{% endcall %}
@@ -14,11 +14,31 @@
 </form>
 {% endcall %}
 {% endif %}
-<div class="mb-3">{% call form_field(t("devices.search_label"), "device-search") %}<input class="form-control" id="device-search" type="search" placeholder="{{ t("devices.search_placeholder") }}" data-table-search="#device-rows tr" aria-label="{{ t("devices.search_label") }}">{% endcall %}</div>
-{% call data_table([t("devices.name"), t("devices.instance"), t("devices.owner"), t("devices.enabled"), t("devices.online"), t("devices.handshake"), {"label": t("devices.rx"), "align": "end"}, {"label": t("devices.tx"), "align": "end"}] + ([t("devices.actions")] if can_operate or info.role == 'user' else []), "device-rows", label=t("devices.title")) %}
-{% for peer, instance_name in devices %}{% set stats = stats_by_peer[peer.id] %}<tr><td data-label="{{ t("devices.name") }}"><a href="/ui/peers/{{ peer.id }}">{{ peer.name }}</a></td><td data-label="{{ t("devices.instance") }}">{{ instance_name }}</td><td data-label="{{ t("devices.owner") }}">{{ peer.owner or '—' }}</td><td data-label="{{ t("devices.enabled") }}">{{ badge(t("devices.enabled") if peer.enabled else 'Disabled', 'ok' if peer.enabled else 'muted') }}</td>
-<td data-label="{{ t("devices.online") }}">{{ badge(t("devices.stale") if stats.stale else t("devices.online") if stats.online else t("devices.offline"), 'muted' if stats.stale else 'ok' if stats.online else 'muted') }}</td>
-<td data-label="{{ t("devices.handshake") }}">{{ stats.latest_handshake_at|age }}{{ last_seen(stats.latest_handshake_at) }}</td><td class="text-end tnum" data-label="{{ t("devices.rx") }}">{{ stats.rx_total|bytes }}</td><td class="text-end tnum" data-label="{{ t("devices.tx") }}">{{ stats.tx_total|bytes }}</td>
+{% set owner_options = [{"value": "", "label": t("table.all")}] %}
+{% for u in users %}{% set _ = owner_options.append({"value": u.username, "label": u.username}) %}{% endfor %}
+{% set device_filters = [
+  {"label": t("devices.owner"), "name": "owner", "value": "", "options": owner_options},
+  {"label": t("devices.enabled"), "name": "status", "value": "", "options": [
+    {"value": "", "label": t("table.all")},
+    {"value": "enabled", "label": t("devices.enabled")},
+    {"value": "disabled", "label": t("devices.disabled")}
+  ]}
+] %}
+{% set device_sorts = [{"key": "name", "label": t("devices.name")}, {"key": "instance", "label": t("devices.instance")}, {"key": "owner", "label": t("devices.owner")}, {"key": "enabled", "label": t("devices.enabled")}, {"key": "online", "label": t("devices.online")}, {"key": "handshake", "label": t("devices.handshake")}, {"key": "rx", "label": t("devices.rx")}, {"key": "tx", "label": t("devices.tx")}] %}
+{{ table_toolbar("device-rows", t("devices.search_label"), t("devices.search_placeholder"), filters=device_filters, sort_columns=device_sorts, sort="name", dir="asc") }}
+{% call data_table([
+  {"label": t("devices.name"), "sort": "name", "type": "text"},
+  {"label": t("devices.instance"), "sort": "instance", "type": "text"},
+  {"label": t("devices.owner"), "sort": "owner", "type": "text"},
+  {"label": t("devices.enabled"), "sort": "enabled", "type": "enum"},
+  {"label": t("devices.online"), "sort": "online", "type": "enum"},
+  {"label": t("devices.handshake"), "sort": "handshake", "type": "date"},
+  {"label": t("devices.rx"), "align": "end", "sort": "rx", "type": "number"},
+  {"label": t("devices.tx"), "align": "end", "sort": "tx", "type": "number"}
+] + ([{"label": t("devices.actions")}] if can_operate or info.role == 'user' else []), "device-rows", label=t("devices.title"), sort="name", dir="asc") %}
+{% for peer, instance_name in devices %}{% set stats = stats_by_peer[peer.id] %}<tr data-owner="{{ peer.owner or '' }}" data-status="{{ 'enabled' if peer.enabled else 'disabled' }}"><td data-label="{{ t("devices.name") }}"><a href="/ui/peers/{{ peer.id }}">{{ peer.name }}</a></td><td data-label="{{ t("devices.instance") }}">{{ instance_name }}</td><td data-label="{{ t("devices.owner") }}">{{ peer.owner or '—' }}</td><td data-label="{{ t("devices.enabled") }}" data-sort-value="{{ 0 if peer.enabled else 1 }}">{{ badge(t("devices.enabled") if peer.enabled else t("devices.disabled"), 'ok' if peer.enabled else 'muted') }}</td>
+<td data-label="{{ t("devices.online") }}" data-sort-value="{{ 2 if stats.stale else 0 if stats.online else 1 }}">{{ badge(t("devices.stale") if stats.stale else t("devices.online") if stats.online else t("devices.offline"), 'muted' if stats.stale else 'ok' if stats.online else 'muted') }}</td>
+<td data-label="{{ t("devices.handshake") }}">{{ stats.latest_handshake_at|age }}{{ last_seen(stats.latest_handshake_at) }}</td><td class="text-end tnum" data-label="{{ t("devices.rx") }}" data-sort-value="{{ stats.rx_total }}">{{ stats.rx_total|bytes }}</td><td class="text-end tnum" data-label="{{ t("devices.tx") }}" data-sort-value="{{ stats.tx_total }}">{{ stats.tx_total|bytes }}</td>
 {% if can_operate or info.role == 'user' %}<td data-label="{{ t("devices.actions") }}"><div class="row-actions">
 <a class="btn btn-sm" href="/ui/peers/{{ peer.id }}/config" download>{{ t("peer.download_config") }}</a><a class="btn btn-sm" href="/ui/peers/{{ peer.id }}/qr" target="_blank" rel="noopener">{{ t("peer.qr_code") }}</a>
 {% call row_menu(t("common.more")) %}<a href="/ui/peers/{{ peer.id }}">{{ t("peer.details") }}</a>{% if info.role == 'admin' %}<button type="button" data-open-dialog="device-{{ peer.id }}">{{ t("devices.change_owner") }}</button>{% endif %}{% endcall %}
@@ -28,6 +48,6 @@
 <form method="post" action="/ui/devices/{{ peer.id }}/revoke" class="dialog-danger" data-confirm-form="{{ t("devices.revoke_confirm", name=peer.name) }}" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("devices.updated") }}"><div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}">{% call form_actions() %}<button class="btn btn-danger">{{ t("devices.revoke") }}</button>{% endcall %}</form>
 {% endcall %}
 {% endif %}
-</div></td>{% endif %}</tr>{% else %}<tr><td data-label="{{ t("devices.name") }}" colspan="{{ 9 if can_operate or info.role == 'user' else 8 }}">{{ empty_state(t("devices.empty"), t("devices.title_will_appear_when_peers_are_created")) }}</td></tr>{% endfor %}
+</div></td>{% endif %}</tr>{% else %}<tr data-table-empty><td data-label="{{ t("devices.name") }}" colspan="{{ 9 if can_operate or info.role == 'user' else 8 }}">{{ empty_state(t("devices.empty"), t("devices.title_will_appear_when_peers_are_created")) }}</td></tr>{% endfor %}
 {% endcall %}
 {% endblock %}

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, form_field, form_actions, empty_state, timestamp %}
+{% from "_components.html" import page_header, data_table, form_field, form_actions, empty_state, timestamp, table_toolbar with context %}
 {% block title %}{{ t("ssh_keys.title") }} - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(t("ssh_keys.title"), t("ssh_keys.description")) %}{% endcall %}
@@ -28,15 +28,30 @@
 {% call form_actions() %}<button class="btn btn-outline-primary" type="submit">{{ t("ssh_keys.import_file") }}</button>{% endcall %}
 </form></div></section>{% endif %}
 {% if not locked and default_id is not none %}<form method="post" action="/ui/ssh-keys/default" class="mb-3"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="id" value=""><button class="btn btn-outline-secondary btn-sm">{{ t("ssh_keys.clear_default") }}</button></form>{% elif default_id is none and not locked %}<p class="text-secondary">{{ t("ssh_keys.no_default") }}</p>{% endif %}
-{% call data_table([t("ssh_keys.name"), t("ssh_keys.public_key"), t("ssh_keys.fingerprint"), t("ssh_keys.source"), t("ssh_keys.created"), t("ssh_keys.default"), t("common.actions")], label=t("ssh_keys.title")) %}
-{% for key in keys %}<tr>
+{% set key_filters = [{"label": t("ssh_keys.source"), "name": "source", "value": "", "options": [
+  {"value": "", "label": t("table.all")},
+  {"value": "generated", "label": t("ssh_keys.source.generated")},
+  {"value": "imported", "label": t("ssh_keys.source.imported")}
+]}] %}
+{% set key_sorts = [{"key": "name", "label": t("ssh_keys.name")}, {"key": "source", "label": t("ssh_keys.source")}, {"key": "created", "label": t("ssh_keys.created")}, {"key": "default", "label": t("ssh_keys.default")}] %}
+{{ table_toolbar("ssh-key-rows", t("ssh_keys.search"), t("ssh_keys.search_placeholder"), filters=key_filters, sort_columns=key_sorts, sort="name", dir="asc") }}
+{% call data_table([
+  {"label": t("ssh_keys.name"), "sort": "name", "type": "text"},
+  {"label": t("ssh_keys.public_key"), "type": "text"},
+  {"label": t("ssh_keys.fingerprint"), "type": "text"},
+  {"label": t("ssh_keys.source"), "sort": "source", "type": "enum"},
+  {"label": t("ssh_keys.created"), "sort": "created", "type": "date"},
+  {"label": t("ssh_keys.default"), "sort": "default", "type": "enum"},
+  t("common.actions")
+], body_id="ssh-key-rows", label=t("ssh_keys.title"), sort="name", dir="asc") %}
+{% for key in keys %}<tr data-source="{{ key.source }}" data-default="{{ 0 if key.is_default else 1 }}">
 <td data-label="{{ t('ssh_keys.name') }}">{{ key.name }}</td>
 <td data-label="{{ t('ssh_keys.public_key') }}"><code class="text-break">{{ key.public_key }}</code></td>
 <td data-label="{{ t('ssh_keys.fingerprint') }}"><code>{{ key.fingerprint }}</code></td>
-<td data-label="{{ t('ssh_keys.source') }}">{% if key.source == "generated" %}{{ t("ssh_keys.source.generated") }}{% else %}{{ t("ssh_keys.source.imported") }}{% endif %}</td>
+<td data-label="{{ t('ssh_keys.source') }}" data-sort-value="{{ key.source }}">{% if key.source == "generated" %}{{ t("ssh_keys.source.generated") }}{% else %}{{ t("ssh_keys.source.imported") }}{% endif %}</td>
 <td data-label="{{ t('ssh_keys.created') }}">{{ timestamp(key.created_at) }}</td>
-<td data-label="{{ t('ssh_keys.default') }}">{% if key.is_default %}{{ t("ssh_keys.is_default_badge") }}{% elif not locked %}<form method="post" action="/ui/ssh-keys/default"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="id" value="{{ key.id }}"><button class="btn btn-outline-secondary btn-sm">{{ t("ssh_keys.set_default") }}</button></form>{% else %}—{% endif %}</td>
+<td data-label="{{ t('ssh_keys.default') }}" data-sort-value="{{ 0 if key.is_default else 1 }}">{% if key.is_default %}{{ t("ssh_keys.is_default_badge") }}{% elif not locked %}<form method="post" action="/ui/ssh-keys/default"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="id" value="{{ key.id }}"><button class="btn btn-outline-secondary btn-sm">{{ t("ssh_keys.set_default") }}</button></form>{% else %}—{% endif %}</td>
 <td data-label="{{ t('common.actions') }}"><div class="row-actions"><form method="post" action="/ui/ssh-keys/{{ key.id }}/delete" data-confirm-form="{{ t('ssh_keys.delete_confirm') }}"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-outline-danger btn-sm">{{ t("ssh_keys.delete") }}</button></form></div></td></tr>
-{% else %}<tr><td colspan="7">{{ empty_state(t("ssh_keys.empty"), t("ssh_keys.empty_description")) }}</td></tr>{% endfor %}
+{% else %}<tr data-table-empty><td colspan="7">{{ empty_state(t("ssh_keys.empty"), t("ssh_keys.empty_description")) }}</td></tr>{% endfor %}
 {% endcall %}
 {% endblock %}

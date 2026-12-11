@@ -1,16 +1,26 @@
-{% from "_components.html" import data_table, badge, timestamp %}
-{% call data_table([t("nodes.name"), t("nodes.kind"), t("nodes.mode"), t("nodes.connection"), t("nodes.configuration"), t("nodes.agent_version"), t("nodes.last_seen"), t("nodes.revision"), t("nodes.flags")], body_id="node-rows", label=t("nodes.title")) %}
+{% from "_components.html" import data_table, badge, timestamp, help_tip with context %}
+{% call data_table([
+  {"label": t("nodes.name"), "sort": "name", "type": "text"},
+  {"label": t("nodes.kind"), "sort": "kind", "type": "text"},
+  {"label": t("nodes.mode"), "sort": "mode", "type": "text"},
+  {"label": t("nodes.connection"), "sort": "connection", "type": "enum"},
+  {"label": t("nodes.configuration"), "sort": "configuration", "type": "enum"},
+  {"label": t("nodes.agent_version"), "sort": "agent", "type": "text"},
+  {"label": t("nodes.last_seen"), "sort": "last_seen", "type": "date"},
+  t("nodes.revision"),
+  t("nodes.flags")
+], body_id="node-rows", label=t("nodes.title"), sort="name", dir="asc") %}
   {% for n in nodes %}
-  <tr>
+  <tr data-connection="{{ n.status_labels.connection_key }}">
     <td data-label="{{ t('nodes.name') }}"><a href="/ui/nodes/{{ n.id }}">{{ n.name }}</a></td>
     <td data-label="{{ t('nodes.kind') }}">{{ badge(n.kind) }}</td>
     <td data-label="{{ t('nodes.mode') }}">{{ n.mgmt_mode }}</td>
-    <td data-label="{{ t('nodes.connection') }}"><span title="{{ n.status_labels.connection_help }}">{{ badge(n.status_labels.connection, 'ok' if n.status_labels.connection_key == 'online' else 'warn' if n.status_labels.connection_key == 'auth_failed' else 'muted') }}</span></td>
-    <td data-label="{{ t('nodes.configuration') }}"><span title="{{ n.status_labels.config_help }}">{{ badge(n.status_labels.config, 'ok' if n.status_labels.config_key == 'node.config.applied' else 'warn' if n.status_labels.config_key in ['node.config.blocked', 'node.config.applying'] else 'muted') }}</span>{% if n.pinned %} {{ badge(t("node.pinned"), "warn") }}{% endif %}</td>
+    <td data-label="{{ t('nodes.connection') }}" data-sort-value="{{ {'online': 0, 'auth_failed': 1}.get(n.status_labels.connection_key, 2) }}">{{ badge(n.status_labels.connection, 'ok' if n.status_labels.connection_key == 'online' else 'warn' if n.status_labels.connection_key == 'auth_failed' else 'muted') }} {{ help_tip(n.status_labels.connection_help, label=t('nodes.connection')) }}</td>
+    <td data-label="{{ t('nodes.configuration') }}" data-sort-value="{{ {'node.config.applied': 0, 'node.config.applying': 1, 'node.config.blocked': 2}.get(n.status_labels.config_key, 3) }}">{{ badge(n.status_labels.config, 'ok' if n.status_labels.config_key == 'node.config.applied' else 'warn' if n.status_labels.config_key in ['node.config.blocked', 'node.config.applying'] else 'muted') }} {{ help_tip(n.status_labels.config_help, label=t('nodes.configuration')) }}{% if n.pinned %} {{ badge(t("node.pinned"), "warn") }}{% endif %}</td>
     <td data-label="{{ t('nodes.agent_version') }}">{{ n.agent_version or "—" }}</td>
     <td data-label="{{ t('nodes.last_seen') }}">{% if n.observed and n.observed.last_seen_at %}{{ timestamp(n.observed.last_seen_at) }}{% else %}—{% endif %}</td>
     <td data-label="{{ t('nodes.revision') }}">{{ n.observed.applied_revision if n.observed else "-" }} / {{ n.desired_revision if n.desired_revision is not none else "-" }}</td>
     <td data-label="{{ t('nodes.flags') }}">{% if n.protected %}{{ badge("protected", "warn") }}{% endif %}</td>
   </tr>
-  {% else %}<tr><td data-label="{{ t('nodes.name') }}" colspan="9"><div class="empty-state"><h2>{{ t("nodes.empty_title") }}</h2><p>{{ t("nodes.empty_description") }}</p></div></td></tr>{% endfor %}
+  {% else %}<tr data-table-empty><td colspan="9"><div class="empty-state"><h2>{{ t("nodes.empty_title") }}</h2><p>{{ t("nodes.empty_description") }}</p></div></td></tr>{% endfor %}
 {% endcall %}

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, form_field, form_actions, modal, badge, empty_state, last_seen, row_menu, peer_row %}
+{% from "_components.html" import page_header, data_table, form_field, form_actions, modal, badge, empty_state, last_seen, row_menu, peer_row, table_toolbar with context %}
 {% block title %}{{ instance.name }} - wgoctopus{% endblock %}
 {% block body %}
 {% if notice %}<div class="alert alert-success" role="status">{{ notice }}</div>{% endif %}
@@ -35,7 +35,21 @@
     <div class="dialog-actions"><button class="btn btn-primary" type="submit">{{ t("peer.create_peer") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div>
   </form>{% endcall %}{% endif %}
   <div id="peer-add-result" aria-live="polite"></div>
-  <div class="mb-3">{% call form_field(t("peer.search_peers"), "peer-search") %}<input class="form-control" id="peer-search" type="search" placeholder="{{ t('peer.search_placeholder') }}" data-table-search="#peer-rows tr" aria-label="{{ t('peer.search_peers') }}">{% endcall %}</div>
+  {% set peer_filters = [
+    {"label": t("peer.status"), "name": "status", "value": status, "options": [
+      {"value": "", "label": t("table.all")},
+      {"value": "enabled", "label": t("peer.enabled")},
+      {"value": "disabled", "label": t("peer.disabled")}
+    ]},
+    {"label": t("devices.online"), "name": "online", "value": online, "options": [
+      {"value": "", "label": t("table.all")},
+      {"value": "online", "label": t("devices.online")},
+      {"value": "offline", "label": t("devices.offline")},
+      {"value": "stale", "label": t("devices.stale")}
+    ]}
+  ] %}
+  {% set peer_sorts = [{"key": "name", "label": t("peer.name")}, {"key": "owner", "label": t("peer.owner")}, {"key": "address", "label": t("peer.address")}, {"key": "status", "label": t("peer.status")}, {"key": "online", "label": t("devices.online")}, {"key": "handshake", "label": t("devices.handshake")}, {"key": "rx", "label": t("devices.rx")}, {"key": "tx", "label": t("devices.tx")}, {"key": "created", "label": t("peer.created_label")}] %}
+  {{ table_toolbar("peer-rows", t("peer.search_peers"), t("peer.search_placeholder"), q=q, filters=peer_filters, sort_columns=peer_sorts, sort=sort, dir=dir, mode="server", clear_url=request.url.remove_query_params(['q', 'status', 'online', 'offset', 'sort', 'dir']), hidden=[{"name": "tab", "value": "peers"}]) }}
   {% if can_operate %}<form method="post" action="/ui/instances/{{ instance.id }}/peers/delete" data-peer-bulk
         data-confirm-form="{{ t('peer.bulk_delete_confirm', count=0) }}"
         data-confirm-template="{{ t('peer.bulk_delete_confirm', count='__COUNT__') }}"
@@ -48,9 +62,21 @@
       <span class="text-secondary small">{{ t("peer.bulk_delete_scope") }}</span>
     </div>
   {% endif %}
-  {% call data_table([t("peer.name"), t("peer.owner"), t("peer.address"), t("peer.status"), t("devices.online"), t("devices.handshake"), {"label": t("devices.rx"), "align": "end"}, {"label": t("devices.tx"), "align": "end"}, t("peer.created_label"), t("common.actions")], body_id="peer-rows", select_all=t("peer.selection") if can_operate else none, label=t("instance.peers_count", total=total)) %}
-  {% for p in peers %}{{ peer_row(p, can_operate) }}{% else %}<tr><td data-label="{{ t('peer.name') }}" colspan="{{ 11 if can_operate else 10 }}">{{ empty_state(t("peer.no_peers"), t("peer.add_to_connect") if can_operate else t("peer.will_appear")) }}</td></tr>{% endfor %}
-  {% endcall %}{% if can_operate %}</form>{% endif %}<p class="d-flex gap-2 mt-3">{% if offset > 0 %}<a class="btn btn-sm" href="?offset={{ [offset - page_size, 0]|max }}">{{ t("instance.previous") }}</a>{% endif %}{% if offset + page_size < total %}<a class="btn btn-sm" href="?offset={{ offset + page_size }}">{{ t("instance.next") }}</a>{% endif %}</p>
+  {% set peer_columns = [
+    {"label": t("peer.name"), "sort": "name", "type": "text"},
+    {"label": t("peer.owner"), "sort": "owner", "type": "text"},
+    {"label": t("peer.address"), "sort": "address", "type": "text"},
+    {"label": t("peer.status"), "sort": "status", "type": "enum"},
+    {"label": t("devices.online"), "sort": "online", "type": "enum"},
+    {"label": t("devices.handshake"), "sort": "handshake", "type": "date"},
+    {"label": t("devices.rx"), "align": "end", "sort": "rx", "type": "number"},
+    {"label": t("devices.tx"), "align": "end", "sort": "tx", "type": "number"},
+    {"label": t("peer.created_label"), "sort": "created", "type": "date"},
+    t("common.actions")
+  ] %}
+  {% call data_table(peer_columns, body_id="peer-rows", select_all=t("peer.selection") if can_operate else none, label=t("instance.peers_count", total=total), sort=sort, dir=dir, mode="server") %}
+  {% for p in peers %}{{ peer_row(p, can_operate) }}{% else %}<tr data-table-empty><td colspan="{{ 11 if can_operate else 10 }}">{{ empty_state(t("table.no_matches") if q or status or online else t("peer.no_peers"), t("peer.add_to_connect") if can_operate and not (q or status or online) else (t("peer.will_appear") if not (q or status or online) else none)) }}</td></tr>{% endfor %}
+  {% endcall %}{% if can_operate %}</form>{% endif %}<p class="d-flex gap-2 mt-3">{% if offset > 0 %}<a class="btn btn-sm" href="{{ request.url.remove_query_params('offset').include_query_params(offset=[offset - page_size, 0]|max, tab='peers') }}">{{ t("instance.previous") }}</a>{% endif %}{% if offset + page_size < total %}<a class="btn btn-sm" href="{{ request.url.remove_query_params('offset').include_query_params(offset=offset + page_size, tab='peers') }}">{{ t("instance.next") }}</a>{% endif %}</p>
 </section>
 {% if info.role != 'user' %}<section id="tab-obfuscation" role="tabpanel" class="tab-panel" data-ui-panel="obfuscation" hidden>
   <section class="card"><div class="card-header"><h2 class="card-title">{{ t("instance.obfuscation_parameters") }}</h2></div><div class="card-body"><div class="datagrid">{% for key, value in instance.obfuscation.items() if key != "header_protection_key_set" %}<div class="datagrid-item"><div class="datagrid-title">{{ key }}</div><div class="datagrid-content"><code>{{ value }}</code></div></div>{% endfor %}{% if instance.obfuscation.header_protection_key_set %}<div class="datagrid-item"><div class="datagrid-title">{{ t("instance.header_protection_key") }}</div><div class="datagrid-content">{{ badge(t("instance.header_protection_masked")) }}</div></div>{% endif %}</div></div></section>

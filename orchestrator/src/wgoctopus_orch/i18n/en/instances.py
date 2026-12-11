@@ -33,7 +33,7 @@ S = {
     "instance.network": "Network",
     "instance.network_saved": "Network settings saved",
     "instance.peers_count": "Peers ({total})",
-    "instance.peer_search_hint": "Search this page of peers, then download or copy a client configuration.",
+    "instance.peer_search_hint": "Search all peers on this instance, then download or copy a client configuration.",
     "instance.obfuscation_parameters": "Obfuscation parameters",
     "instance.header_protection_key": "Header protection key",
     "instance.header_protection_masked": "header protection key set (masked)",

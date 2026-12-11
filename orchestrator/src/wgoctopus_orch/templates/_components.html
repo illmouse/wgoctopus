@@ -14,13 +14,66 @@
 </div>
 {% endmacro %}
 
-{% macro data_table(columns, body_id=none, select_all=none, label=none, caption=none) %}
-<div class="card"><div class="table-responsive" data-table-scroll tabindex="0" role="region" aria-label="{{ label or caption or t('common.table') }}">
-<table class="table table-vcenter card-table data-table"{% if label %} aria-label="{{ label }}"{% endif %}>
+{% macro table_shell(columns, body_id=none, select_all=none, label=none, caption=none, sort=none, dir='asc', mode='local', table_class='', body=none) %}
+<div class="table-responsive" data-table-scroll tabindex="0" role="region" aria-label="{{ label or caption or t('common.table') }}">
+<table class="table table-vcenter card-table data-table{{ (' ' ~ table_class) if table_class else '' }}"{% if label %} aria-label="{{ label }}"{% endif %} data-table-mode="{{ mode }}" data-sort-key="{{ sort or '' }}" data-sort-dir="{{ dir }}">
   {% if caption %}<caption class="visually-hidden">{{ caption }}</caption>{% endif %}
-  <thead><tr>{% if select_all %}<th scope="col" class="w-1">{{ select_all }}</th>{% endif %}{% for column in columns %}{% if column is mapping %}{% set head = column.label %}{% set align = column.align|default('') %}{% else %}{% set head = column %}{% set align = '' %}{% endif %}<th scope="col"{% if align %} class="text-{{ align }}{% if align == 'end' %} tnum{% endif %}"{% endif %}>{{ head }}</th>{% endfor %}</tr></thead>
-  <tbody{% if body_id %} id="{{ body_id }}"{% endif %}>{% if caller is defined %}{{ caller() }}{% endif %}</tbody>
-</table></div></div>
+  <thead><tr>{% if select_all %}<th scope="col" class="w-1">{{ select_all }}</th>{% endif %}{% for column in columns %}{% if column is mapping %}{% set head = column.label %}{% set align = column.align|default('') %}{% set sort_key = column.sort|default(none) %}{% set sort_type = column.type|default('text') %}{% else %}{% set head = column %}{% set align = '' %}{% set sort_key = none %}{% set sort_type = 'text' %}{% endif %}<th scope="col"{% if align %} class="text-{{ align }}{% if align == 'end' %} tnum{% endif %}"{% endif %}{% if sort_key %} data-sort-column="{{ sort_key }}"{% if sort == sort_key %} aria-sort="{{ 'ascending' if dir == 'asc' else 'descending' }}"{% endif %}{% endif %}>{% if sort_key %}{% set next_dir = 'desc' if sort == sort_key and dir == 'asc' else 'asc' %}{% if mode == 'server' %}<a class="table-sort" href="{{ request.url.remove_query_params(['offset', 'cursor']).include_query_params(sort=sort_key, dir=next_dir) }}" data-sort-link data-sort-key="{{ sort_key }}" aria-label="{{ t('table.sort_by', column=head) }}">{{ head }}<span class="table-sort-indicator" aria-hidden="true"></span></a>{% else %}<button type="button" class="table-sort" data-sort-key="{{ sort_key }}" data-sort-type="{{ sort_type }}" data-sort-index="{{ loop.index0 + (1 if select_all else 0) }}" aria-label="{{ t('table.sort_by', column=head) }}">{{ head }}<span class="table-sort-indicator" aria-hidden="true"></span></button>{% endif %}{% else %}{{ head }}{% endif %}</th>{% endfor %}</tr></thead>
+  <tbody{% if body_id %} id="{{ body_id }}"{% endif %}>{% if caller is defined %}{{ caller() }}{% elif body is not none %}{{ body }}{% endif %}</tbody>
+</table></div>
+{% endmacro %}
+
+{% macro data_table(columns, body_id=none, select_all=none, label=none, caption=none, sort=none, dir='asc', mode='local') %}
+{% set body_content %}{% if caller is defined %}{{ caller() }}{% endif %}{% endset %}
+<div class="card">{{ table_shell(columns, body_id=body_id, select_all=select_all, label=label, caption=caption, sort=sort, dir=dir, mode=mode, body=body_content) }}</div>
+{% endmacro %}
+
+{% macro table_toolbar(target, search_label, search_placeholder='', q='', filters=[], sort_columns=[], sort='', dir='asc', mode='local', prefix='', action=none, total=none, clear_url=none, help=none, hidden=[]) %}
+{% set field_prefix = (prefix ~ '.') if mode == 'local' and prefix else '' %}
+<form class="table-toolbar" method="get" action="{{ action or request.url.path }}" role="search"
+      data-table-toolbar data-table-target="#{{ target }}" data-table-mode="{{ mode }}" data-table-prefix="{{ prefix }}"
+      data-table-count-template="{{ t('table.count', count='__COUNT__') }}" data-table-no-matches="{{ t('table.no_matches') }}"
+      data-table-sorted-template="{{ t('table.sorted', column='__COLUMN__', direction='__DIRECTION__') }}"
+      data-table-ascending="{{ t('table.ascending') }}" data-table-descending="{{ t('table.descending') }}">
+  {% for item in hidden %}<input type="hidden" name="{{ item.name }}" value="{{ item.value }}">{% endfor %}
+  <div class="table-toolbar-field table-toolbar-search">
+    <label class="form-label" for="{{ target }}-search">{{ search_label }}{% if help %} {{ help_tip(help) }}{% endif %}</label>
+    <input class="form-control" id="{{ target }}-search" type="search" name="{{ field_prefix }}q" value="{{ q }}" placeholder="{{ search_placeholder }}" autocomplete="off">
+  </div>
+  {% for f in filters %}
+  <div class="table-toolbar-field">
+    <label class="form-label" for="{{ target }}-{{ f.name }}">{{ f.label }}</label>
+    <select class="form-select" id="{{ target }}-{{ f.name }}" name="{{ field_prefix }}{{ f.name }}">
+      {% for opt in f.options %}<option value="{{ opt.value }}"{% if opt.value|string == f.value|string %} selected{% endif %}>{{ opt.label }}</option>{% endfor %}
+    </select>
+  </div>
+  {% endfor %}
+  {% if sort_columns %}
+  <div class="table-toolbar-field table-toolbar-sort">
+    <label class="form-label" for="{{ target }}-sort">{{ t('table.sort') }}</label>
+    <div class="table-toolbar-sort-controls">
+      <select class="form-select" id="{{ target }}-sort" name="{{ field_prefix }}sort" data-table-sort-select>
+        {% for col in sort_columns %}<option value="{{ col.key }}"{% if col.key == sort %} selected{% endif %}>{{ col.label }}</option>{% endfor %}
+      </select>
+      <select class="form-select" id="{{ target }}-dir" name="{{ field_prefix }}dir" data-table-dir-select aria-label="{{ t('table.direction') }}">
+        <option value="asc"{% if dir != 'desc' %} selected{% endif %}>{{ t('table.ascending') }}</option>
+        <option value="desc"{% if dir == 'desc' %} selected{% endif %}>{{ t('table.descending') }}</option>
+      </select>
+    </div>
+  </div>
+  {% endif %}
+  <div class="table-toolbar-actions">
+    <button class="btn" type="submit">{{ t('table.apply') }}</button>
+    <a class="btn" href="{{ clear_url or request.url.path }}" data-table-clear>{{ t('table.clear') }}</a>
+  </div>
+  <p class="table-toolbar-status" data-table-status aria-live="polite">{% if total is not none %}{{ t('table.count', count=total) }}{% endif %}</p>
+  <p class="visually-hidden" data-table-announce aria-live="polite"></p>
+</form>
+<p class="table-toolbar-none" data-table-none hidden>{{ t('table.no_matches') }} <button type="button" class="btn btn-sm" data-table-clear>{{ t('table.clear') }}</button></p>
+{% endmacro %}
+
+{% macro help_tip(text, label=none) %}
+<button type="button" class="info-tip" data-tip="{{ text }}" aria-label="{{ label or t('common.help') }}" aria-describedby="app-tooltip"><span aria-hidden="true">&#9432;</span></button>
 {% endmacro %}
 {% macro timestamp(value) %}{% if value %}<time datetime="{{ value|iso_utc }}" title="{{ value|ts }}">{{ value|ts }}</time>{% else %}—{% endif %}{% endmacro %}
 {% macro stat_card(label, value, help=none, href=none, icon=none, action=none) %}{% set tag = 'a' if href else 'div' %}

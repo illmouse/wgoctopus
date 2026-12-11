@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, form_field, form_actions %}
+{% from "_components.html" import page_header, form_field, form_actions, table_toolbar with context %}
 {% block title %}{{ t("nodes.title") }} - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(t("nodes.add") if create_only else t("nodes.title"), t("nodes.description")) %}
@@ -40,7 +40,14 @@
 </div></div>
 {% endif %}
 {% if not create_only %}
-<div class="mb-3"><label class="form-label" for="node-search">{{ t("nodes.search") }}</label><input id="node-search" class="form-control" type="search" placeholder="{{ t('nodes.search_placeholder') }}" data-table-search="#node-rows tr" aria-label="{{ t('nodes.search') }}"></div>
+{% set node_filters = [{"label": t("nodes.connection"), "name": "connection", "value": "", "options": [
+  {"value": "", "label": t("table.all")},
+  {"value": "online", "label": t("node.connection.online")},
+  {"value": "auth_failed", "label": t("node.connection.auth_failed")},
+  {"value": "offline", "label": t("node.connection.offline")}
+]}] %}
+{% set node_sorts = [{"key": "name", "label": t("nodes.name")}, {"key": "kind", "label": t("nodes.kind")}, {"key": "mode", "label": t("nodes.mode")}, {"key": "connection", "label": t("nodes.connection")}, {"key": "configuration", "label": t("nodes.configuration")}, {"key": "agent", "label": t("nodes.agent_version")}, {"key": "last_seen", "label": t("nodes.last_seen")}] %}
+{{ table_toolbar("node-rows", t("nodes.search"), t("nodes.search_placeholder"), filters=node_filters, sort_columns=node_sorts, sort="name", dir="asc") }}
 <div hx-get="/ui/fragments/nodes" hx-trigger="every 10s" hx-swap="innerHTML">
 {% include "_nodes.html" %}
 </div>

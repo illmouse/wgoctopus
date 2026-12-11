@@ -1,25 +1,25 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, empty_state, timestamp %}
+{% from "_components.html" import page_header, data_table, empty_state, timestamp, table_toolbar with context %}
 {% block title %}{{ t("events.title") }} - wgoctopus{% endblock %}
 {% block body %}
-{% call page_header(t("events.title"), t("events.subtitle", days=retention_days)) %}
-<form method="get" action="/ui/events" class="d-flex gap-2 align-items-end">
-  <div>
-    <label class="form-label" for="events-period">{{ t("events.period") }}</label>
-    <select class="form-select" id="events-period" name="period">
-      {% for option in periods %}<option value="{{ option }}"{% if option == period %} selected{% endif %}>{{ t("events.period." ~ option) }}</option>{% endfor %}
-    </select>
-  </div>
-  <button class="btn" type="submit">{{ t("events.apply") }}</button>
-</form>
-{% endcall %}
-{% call data_table([t("dashboard.time"), t("dashboard.event"), t("dashboard.description"), t("dashboard.subject")], label=t("events.title")) %}
+{% call page_header(t("events.title"), t("events.subtitle", days=retention_days)) %}{% endcall %}
+{% set period_options = [] %}
+{% for option in periods %}{% set _ = period_options.append({"value": option, "label": t("events.period." ~ option)}) %}{% endfor %}
+{% set event_filters = [{"label": t("events.period"), "name": "period", "value": period, "options": period_options}] %}
+{% set event_sorts = [{"key": "ts", "label": t("dashboard.time")}, {"key": "kind", "label": t("dashboard.event")}, {"key": "subject", "label": t("dashboard.subject")}] %}
+{{ table_toolbar("events-rows", t("events.search"), t("events.search_placeholder"), q=q, filters=event_filters, sort_columns=event_sorts, sort=sort, dir=dir, mode="server", clear_url=request.url.remove_query_params(['q', 'cursor'])) }}
+{% call data_table([
+  {"label": t("dashboard.time"), "sort": "ts", "type": "date"},
+  {"label": t("dashboard.event"), "sort": "kind", "type": "text"},
+  t("dashboard.description"),
+  {"label": t("dashboard.subject"), "sort": "subject", "type": "text"}
+], body_id="events-rows", label=t("events.title"), sort=sort, dir=dir, mode="server") %}
 {% for event in events %}<tr><td data-label="{{ t('dashboard.time') }}">{{ timestamp(event.ts) }}</td><td data-label="{{ t('dashboard.event') }}"><code>{{ event.kind }}</code></td><td data-label="{{ t('dashboard.description') }}">{{ event.description }}</td><td data-label="{{ t('dashboard.subject') }}">{% if event.subject_url %}<a href="{{ event.subject_url }}">{{ event.subject }}</a>{% else %}{{ event.subject }}{% endif %}</td></tr>
-{% else %}<tr><td colspan="4">{{ empty_state(t("events.empty", days=retention_days)) }}</td></tr>{% endfor %}
+{% else %}<tr data-table-empty><td colspan="4">{% if q %}{{ empty_state(t("table.no_matches")) }}{% else %}{{ empty_state(t("events.empty", days=retention_days)) }}{% endif %}</td></tr>{% endfor %}
 {% endcall %}
 {% if next_url or has_cursor %}
 <nav class="mt-3 d-flex gap-2" aria-label="{{ t('events.pagination') }}">
-  {% if has_cursor %}<a class="btn" href="/ui/events?period={{ period }}">{{ t("events.newest") }}</a>{% endif %}
+  {% if has_cursor %}<a class="btn" href="{{ request.url.remove_query_params('cursor') }}">{{ t("events.newest") }}</a>{% endif %}
   {% if next_url %}<a class="btn" href="{{ next_url }}" rel="next">{{ t("events.next") }}</a>{% endif %}
 </nav>
 {% endif %}

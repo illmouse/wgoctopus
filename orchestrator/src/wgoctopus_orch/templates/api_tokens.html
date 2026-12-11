@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, form_field, form_actions, empty_state, timestamp %}
+{% from "_components.html" import page_header, data_table, form_field, form_actions, empty_state, timestamp, table_toolbar with context %}
 {% block title %}{{ t("api_tokens.title") }} - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(t("api_tokens.title"), t("api_tokens.description")) %}{% endcall %}
@@ -15,16 +15,40 @@
 {% call form_field(t("api_tokens.expires_in_days"), "expires_in_days") %}<input class="form-control" type="number" name="expires_in_days" min="1" max="3650">{% endcall %}
 {% call form_actions() %}<button class="btn btn-primary" type="submit">{{ t("api_tokens.create") }}</button>{% endcall %}
 </form></div></section>
-{% call data_table([t("api_tokens.name"), t("api_tokens.prefix"), t("api_tokens.created"), t("api_tokens.last_used"), t("api_tokens.expires"), t("api_tokens.status"), t("api_tokens.source"), t("common.actions")], label=t("api_tokens.title")) %}
-{% for tok in tokens %}<tr>
+{% set token_filters = [
+  {"label": t("api_tokens.status"), "name": "status", "value": "", "options": [
+    {"value": "", "label": t("table.all")},
+    {"value": "active", "label": t("api_tokens.status.active")},
+    {"value": "expired", "label": t("api_tokens.status.expired")},
+    {"value": "revoked", "label": t("api_tokens.status.revoked")}
+  ]},
+  {"label": t("api_tokens.source"), "name": "source", "value": "", "options": [
+    {"value": "", "label": t("table.all")},
+    {"value": "db", "label": t("api_tokens.source.db")},
+    {"value": "env", "label": t("api_tokens.source.env")}
+  ]}
+] %}
+{% set token_sorts = [{"key": "name", "label": t("api_tokens.name")}, {"key": "created", "label": t("api_tokens.created")}, {"key": "last_used", "label": t("api_tokens.last_used")}, {"key": "expires", "label": t("api_tokens.expires")}, {"key": "status", "label": t("api_tokens.status")}] %}
+{{ table_toolbar("api-token-rows", t("api_tokens.search"), t("api_tokens.search_placeholder"), filters=token_filters, sort_columns=token_sorts, sort="name", dir="asc") }}
+{% call data_table([
+  {"label": t("api_tokens.name"), "sort": "name", "type": "text"},
+  {"label": t("api_tokens.prefix"), "type": "text"},
+  {"label": t("api_tokens.created"), "sort": "created", "type": "date"},
+  {"label": t("api_tokens.last_used"), "sort": "last_used", "type": "date"},
+  {"label": t("api_tokens.expires"), "sort": "expires", "type": "date"},
+  {"label": t("api_tokens.status"), "sort": "status", "type": "enum"},
+  {"label": t("api_tokens.source"), "type": "text"},
+  t("common.actions")
+], body_id="api-token-rows", label=t("api_tokens.title"), sort="name", dir="asc") %}
+{% for tok in tokens %}<tr data-status="{{ tok.status }}" data-source="{{ tok.source }}">
 <td data-label="{{ t('api_tokens.name') }}">{{ tok.name }}</td>
 <td data-label="{{ t('api_tokens.prefix') }}">{% if tok.prefix %}<code>{{ tok.prefix }}…</code>{% else %}—{% endif %}</td>
 <td data-label="{{ t('api_tokens.created') }}">{{ timestamp(tok.created_at) }}</td>
 <td data-label="{{ t('api_tokens.last_used') }}">{{ timestamp(tok.last_used_at) }}</td>
 <td data-label="{{ t('api_tokens.expires') }}">{% if tok.expires_at %}{{ timestamp(tok.expires_at) }}{% else %}{{ t("api_tokens.never") }}{% endif %}</td>
-<td data-label="{{ t('api_tokens.status') }}">{% if tok.status == "active" %}{{ t("api_tokens.status.active") }}{% elif tok.status == "expired" %}{{ t("api_tokens.status.expired") }}{% else %}{{ t("api_tokens.status.revoked") }}{% endif %}</td>
+<td data-label="{{ t('api_tokens.status') }}" data-sort-value="{{ {'active': 0, 'expired': 1, 'revoked': 2}.get(tok.status, 3) }}">{% if tok.status == "active" %}{{ t("api_tokens.status.active") }}{% elif tok.status == "expired" %}{{ t("api_tokens.status.expired") }}{% else %}{{ t("api_tokens.status.revoked") }}{% endif %}</td>
 <td data-label="{{ t('api_tokens.source') }}">{% if tok.source == "env" %}{{ t("api_tokens.source.env") }}{% else %}{{ t("api_tokens.source.db") }}{% endif %}</td>
 <td data-label="{{ t('common.actions') }}"><div class="row-actions">{% if tok.revocable and tok.status != "revoked" %}<form method="post" action="/ui/api-tokens/{{ tok.id }}/revoke" data-confirm-form="{{ t('api_tokens.revoke_confirm') }}"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-outline-danger btn-sm">{{ t("api_tokens.revoke") }}</button></form>{% endif %}</div></td></tr>
-{% else %}<tr><td colspan="8">{{ empty_state(t("api_tokens.empty"), t("api_tokens.empty_description")) }}</td></tr>{% endfor %}
+{% else %}<tr data-table-empty><td colspan="8">{{ empty_state(t("api_tokens.empty"), t("api_tokens.empty_description")) }}</td></tr>{% endfor %}
 {% endcall %}
 {% endblock %}

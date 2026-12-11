@@ -119,7 +119,7 @@ Legend: ✅ Done | ⏳ In Progress | 🔲 Not Started | ⚠️ Needs Work
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Dashboard | ✅ | Node/instance/peer counts, health |
+| Dashboard | ✅ | Orchestrator health, pending decisions, instance and node status |
 | Nodes list & detail | ✅ | Actions: provision, reconcile, update-agent |
 | Instances list & detail | ✅ | Peer management, QR codes |
 | Peers list | ✅ | Stats, last handshake |

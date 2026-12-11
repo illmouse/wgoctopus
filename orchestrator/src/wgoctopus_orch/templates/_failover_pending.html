@@ -2,7 +2,7 @@
 <div id="pending" hx-get="/ui/fragments/failover" hx-trigger="every 10s" hx-swap="outerHTML">
 {% call data_table(["#", t("failover.instance"), t("failover.hop"), t("failover.from"), t("failover.to"), t("failover.reason"), t("failover.expires"), t("common.actions")], label=t("failover.pending_proposals")) %}
   {% for p in proposals %}
-  <tr>
+  <tr id="proposal-{{ p.id }}">
     <td data-label="#">{{ p.id }}</td><td data-label="{{ t("failover.instance") }}">{{ p.instance }}</td><td data-label="{{ t("failover.hop") }}">{{ p.hop }}</td><td data-label="{{ t("failover.from") }}">{{ p.from_node }}</td><td data-label="{{ t("failover.to") }}">{{ p.to_node }}</td>
     <td data-label="{{ t("failover.reason") }}">{{ p.reason }}</td><td data-label="{{ t("failover.expires") }}">{{ timestamp(p.expires_at) }}</td>
     <td data-label="{{ t('common.actions') }}">

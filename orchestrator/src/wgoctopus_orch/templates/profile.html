@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% from "_components.html" import page_header, form_field, badge %}
+{% block title %}{{ t("profile.title") }} - wgoctopus{% endblock %}
+{% block body %}
+{% call page_header(t("profile.title"), t("profile.description")) %}{% endcall %}
+<div class="row g-3">
+  <div class="col-12 col-lg-5">
+    <section class="card h-100"><div class="card-header"><h2 class="card-title">{{ t("profile.account") }}</h2></div>
+    <div class="card-body"><dl class="row mb-0 small">
+      <dt class="col-4">{{ t("profile.username") }}</dt>
+      <dd class="col-8"><code>{{ info.username }}</code></dd>
+      <dt class="col-4 mb-0">{{ t("profile.role") }}</dt>
+      <dd class="col-8 mb-0">{{ badge(info.role, "info") }}</dd>
+    </dl></div></section>
+  </div>
+  <div class="col-12 col-lg-7">
+    <section class="card h-100"><div class="card-header"><h2 class="card-title">{{ t("profile.preferences") }}</h2></div>
+    <div class="card-body">
+    <p class="text-secondary">{{ t("profile.preferences_hint") }}</p>
+    <div class="row g-3">
+      <div class="col-12 col-md-6">
+        {% call form_field(t("profile.theme"), "theme-select", t("profile.theme_hint")) %}
+        <select class="form-select" id="theme-select" data-theme-select data-theme-changed="{{ t('profile.theme_changed', theme='__THEME__') }}">
+          <option value="system">{{ t("profile.theme_system") }}</option>
+          <option value="light">{{ t("profile.theme_light") }}</option>
+          <option value="dark">{{ t("profile.theme_dark") }}</option>
+        </select>
+        {% endcall %}
+        <p class="text-secondary small mb-0" data-theme-status aria-live="polite"></p>
+        <noscript><p class="text-secondary small mb-0">{{ t("profile.theme_noscript") }}</p></noscript>
+      </div>
+      <div class="col-12 col-md-6">
+        {% call form_field(t("prefs.time_zone"), "timezone-select", t("prefs.description")) %}
+        <select class="form-select" id="timezone-select" data-timezone-select data-browser-label="{{ t('prefs.browser_default') }}" data-timezone-changed="{{ t('prefs.changed', zone='__ZONE__') }}">
+          <option value="browser">{{ t("prefs.browser_default") }}</option>
+        </select>
+        {% endcall %}
+        <p class="text-secondary small mb-0">{{ t("prefs.current") }}: <span data-timezone-label>UTC</span></p>
+        <p class="text-secondary small mb-0" data-timezone-status aria-live="polite"></p>
+        <noscript><p class="text-secondary small mb-0">{{ t("prefs.noscript") }}</p></noscript>
+      </div>
+    </div>
+    </div></section>
+  </div>
+</div>
+{% endblock %}

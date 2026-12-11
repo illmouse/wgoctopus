@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_components.html" import page_header, data_table, form_field, form_actions, badge, empty_state %}
+{% from "_components.html" import page_header, data_table, form_field, form_actions, badge, empty_state, table_toolbar with context %}
 {% block title %}Instances - wgoctopus{% endblock %}
 {% block body %}
 {% call page_header(t("instances.new_instance") if new_only else t("instances.instances"), t("instances.configure_new") if new_only else t("instances.fleet_services")) %}{% if can_create and not new_only %}<a class="btn btn-primary" href="/ui/instances/new">{{ t("instances.add") }}</a>{% endif %}{% endcall %}
@@ -142,16 +142,30 @@
 </div></section>
 {% endif %}
 {% if new_only %}<p class="mt-3"><a class="btn" href="/ui/instances">{{ t("common.cancel") }}</a></p>{% else %}
-<div class="mb-3">{% call form_field(t("instances.search_instances"), "instance-search") %}<input class="form-control" id="instance-search" type="search" placeholder="{{ t('instances.search_placeholder') }}" data-table-search="#instance-rows tr" aria-label="{{ t('instances.search_instances') }}">{% endcall %}</div>
-{% call data_table([t("instances.instance"), t("instances.state"), t("instances.awg"), t("instances.address"), t("instances.endpoint"), t("instances.active_node"), {"label": t("instances.peers"), "align": "end"}], body_id="instance-rows", label=t("instances.instances")) %}
+{% set instance_filters = [{"label": t("instances.state"), "name": "state", "value": "", "options": [
+  {"value": "", "label": t("table.all")},
+  {"value": "active", "label": t("instances.active")},
+  {"value": "unassigned", "label": t("instances.unassigned")}
+]}] %}
+{% set instance_sorts = [{"key": "name", "label": t("instances.instance")}, {"key": "state", "label": t("instances.state")}, {"key": "awg", "label": t("instances.awg")}, {"key": "address", "label": t("instances.address")}, {"key": "endpoint", "label": t("instances.endpoint")}, {"key": "node", "label": t("instances.active_node")}, {"key": "peers", "label": t("instances.peers")}] %}
+{{ table_toolbar("instance-rows", t("instances.search_instances"), t("instances.search_placeholder"), filters=instance_filters, sort_columns=instance_sorts, sort="name", dir="asc") }}
+{% call data_table([
+  {"label": t("instances.instance"), "sort": "name", "type": "text"},
+  {"label": t("instances.state"), "sort": "state", "type": "enum"},
+  {"label": t("instances.awg"), "sort": "awg", "type": "text"},
+  {"label": t("instances.address"), "sort": "address", "type": "text"},
+  {"label": t("instances.endpoint"), "sort": "endpoint", "type": "text"},
+  {"label": t("instances.active_node"), "sort": "node", "type": "text"},
+  {"label": t("instances.peers"), "align": "end", "sort": "peers", "type": "number"}
+], body_id="instance-rows", label=t("instances.instances"), sort="name", dir="asc") %}
   {% for i in instances %}
-  <tr class="instance-entry">
-    <td data-label="{{ t('instances.instance') }}"><a href="/ui/instances/{{ i.id }}"><strong>{{ i.name }}</strong></a><small class="text-secondary"> · {{ t("instances.port", port=i.listen_port) }}</small></td>
-     <td data-label="{{ t('instances.state') }}">{{ badge(t("instances.active") if i.active_node_id else t("instances.unassigned"), 'ok' if i.active_node_id else 'muted') }}</td><td data-label="{{ t('instances.awg') }}">{{ badge('AWG ' ~ i.awg_version) }}</td><td data-label="{{ t('instances.address') }}">{{ i.address }}</td><td data-label="{{ t('instances.endpoint') }}">{{ i.endpoint_host or "—" }}</td>
+  <tr class="instance-entry" data-state="{{ 'active' if i.active_node_id else 'unassigned' }}">
+    <td data-label="{{ t('instances.instance') }}" data-sort-value="{{ i.name }}"><a href="/ui/instances/{{ i.id }}"><strong>{{ i.name }}</strong></a><small class="text-secondary"> · {{ t("instances.port", port=i.listen_port) }}</small></td>
+     <td data-label="{{ t('instances.state') }}" data-sort-value="{{ 0 if i.active_node_id else 1 }}">{{ badge(t("instances.active") if i.active_node_id else t("instances.unassigned"), 'ok' if i.active_node_id else 'muted') }}</td><td data-label="{{ t('instances.awg') }}">{{ badge('AWG ' ~ i.awg_version) }}</td><td data-label="{{ t('instances.address') }}">{{ i.address }}</td><td data-label="{{ t('instances.endpoint') }}">{{ i.endpoint_host or "—" }}</td>
     <td data-label="{{ t('instances.active_node') }}">{{ node_names.get(i.active_node_id, "-") if i.active_node_id else "-" }}</td>
-    <td class="text-end tnum" data-label="{{ t('instances.peers') }}">{{ i.peer_count }}</td>
+    <td class="text-end tnum" data-label="{{ t('instances.peers') }}" data-sort-value="{{ i.peer_count }}">{{ i.peer_count }}</td>
   </tr>
-  {% else %}<tr><td data-label="{{ t('instances.instance') }}" colspan="7">{{ empty_state(t("instances.no_instances"), t("instances.get_started") ~ (" <a href=\"/ui/instances/new\" class=\"btn btn-primary\">" ~ t("instances.add") ~ "</a>" if can_create else "")) }}</td></tr>{% endfor %}
+  {% else %}<tr data-table-empty><td data-label="{{ t('instances.instance') }}" colspan="7">{{ empty_state(t("instances.no_instances"), t("instances.get_started") ~ (" <a href=\"/ui/instances/new\" class=\"btn btn-primary\">" ~ t("instances.add") ~ "</a>" if can_create else "")) }}</td></tr>{% endfor %}
 {% endcall %}
 {% endif %}
 {% endblock %}

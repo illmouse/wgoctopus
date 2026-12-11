@@ -64,6 +64,37 @@ Related: [component macros](ui-guidelines.md), [web UI architecture](web-ui.md),
 - Use the `t()` catalogue for every header, `data-label`, badge, and tooltip.
   Literal English in a template is a defect.
 
+### Sorting, search, and filtering
+
+- Use `data_table` for every table. Sorting and filtering live in the shared
+  component and shared script; extend them once instead of cloning per-page
+  behaviour.
+- Put search and filters in one shared toolbar directly above the table, in a
+  stable order and spacing. Use a labelled `type="search"` input for free
+  text and selects/checkboxes for enumerated filters. Use a GET form for
+  server-side controls so they still work without JavaScript.
+- Search matches the visible text of the row. A filter uses typed values
+  (state, period, role, owner), not free-form guesses, and its selected value
+  is visible.
+- Sort only meaningful columns: names, timestamps, counts, sizes, states.
+  Never make actions, selection, or menu columns sortable. Sort by the real
+  data type (numeric, date/time, defined enum order), not by the rendered
+  string, and use a deterministic tie-breaker.
+- Put the sort control inside its `<th>` as a button or link. Set
+  `aria-sort="ascending"` or `aria-sort="descending"` only on the currently
+  sorted header; unsorted headers carry no `aria-sort`. Announce the new
+  order after an HTMX swap and keep focus on the sort control.
+- Sort and filter the **whole dataset before pagination**: apply `WHERE` and
+  `ORDER BY` to the server query before `LIMIT`/`OFFSET` or the keyset cursor.
+  Never sort or filter only the rows on the current page. A table with no
+  pagination may sort/filter locally in the browser, provided the
+  server-rendered table remains complete without JavaScript.
+- For paginated tables, keep `q`, filters, sort, direction, and page/cursor in
+  the URL. Changing a search or filter returns to the first page; changing sort
+  keeps the filters. Back/forward restores the same view.
+- Translate every toolbar label and announcement. Empty results show a
+  translated “no matches” state with a way to clear the search and filters.
+
 ## Responsive tables, overflow, and row actions
 
 - Wrap wide tables in `.table-responsive` (the `data_table` macro does this).
@@ -76,6 +107,9 @@ Related: [component macros](ui-guidelines.md), [web UI architecture](web-ui.md),
   and each `td::before` prints its `data-label`. Therefore every non-empty
   `td` needs a translated `data-label`, including action/status cells. Keep
   labels out of `colspan` cells.
+- When column headers are visually hidden, offer the same sort columns and
+  direction in the visible toolbar. Keep the hidden header controls out of the
+  tab order at that breakpoint.
 - The card layout sets `display:block` on table elements. That can remove
   native table semantics in some browsers. Our `thead` is clipped, never
   `display:none`, and Chromium's accessibility tree still exposes `table`,
@@ -107,7 +141,7 @@ Related: [component macros](ui-guidelines.md), [web UI architecture](web-ui.md),
 - Store UTC. The server always renders a UTC fallback, and the canonical
   machine value is UTC: `datetime="{{ value|iso_utc }}"` (ending in `Z`).
 - Users see the browser's default time zone unless they choose another zone in
-  **Display settings**. The choice is an IANA zone name stored only in
+  **Profile**. The choice is an IANA zone name stored only in
   `localStorage` (`wgoctopus.timezone`); it is not a database or account
   setting. The control must be available to every signed-in user, including
   non-admins, without exposing admin forms.
@@ -121,11 +155,11 @@ Related: [component macros](ui-guidelines.md), [web UI architecture](web-ui.md),
   formats the visible text and title in the selected zone, adds the zone
   abbreviation, and re-runs after HTMX swaps (including SSE-style fragment
   updates). Never emit a bare `<time>` without `datetime`.
-- Show the selected zone in the UI (sidebar label and display-settings dialog)
+- Show the selected zone in the UI (Profile and its current-zone label)
   and include a zone abbreviation in formatted timestamps. Do not append
   `UTC` by hand to a `|ts` value; the filter already includes it. Do not show
   an ambiguous local time.
-- Display settings offers **Browser default** plus explicit IANA zones. If the
+- Profile offers **Browser default** plus explicit IANA zones. If the
   stored zone is invalid or unavailable, fall back to the browser zone and then
   UTC. The preference applies immediately, including after navigation and
   fragment refreshes.
@@ -137,19 +171,35 @@ Related: [component macros](ui-guidelines.md), [web UI architecture](web-ui.md),
 
 ## Cards, help, links, focus, and forms
 
+- On the dashboard, surface tasks the signed-in user can act on before
+  routine inventory. Keep detailed counts and audit history on their own
+  pages. Use a short empty state when no action is needed.
+
 - Heading order: one `h1` from `page_header`; cards use the next level (`h2`
-  in page sections). Do not skip levels. `_components.card` currently emits
-  `h3`; fix that when touching it rather than copying the skip.
+  in page sections). Do not skip levels.
 - Cards group related content; use a heading, not colour alone, to identify
   them. Do not nest cards just to draw borders.
 - Help text:
   - Visible inline hints use `form-hint` or `text-secondary`.
-  - Icon help must be keyboard focusable (`tabindex="0"`), expose the text via
-    `aria-label`/`aria-describedby`, and show on focus as well as hover. Do
-    not rely on `title` alone.
+  - Reuse the Settings parameter trigger: the `.info-tip` ⓘ with the same
+    appearance and behavior everywhere. Give the focusable control an
+    accessible name and associate it with the tooltip text. Use a button
+    when the trigger toggles the tooltip on tap.
+  - The trigger must show the same translated text on hover, keyboard focus,
+    and tap, and dismiss on blur, `Escape`, or a tap elsewhere. Its bubble
+    must not be clipped by the card or table scroll container, and the focus
+    indicator stays visible. Moving the pointer from the trigger to the
+    tooltip keeps it open.
+  - Tooltip prose belongs in the trigger. Do not move it into a summary
+    card’s body, add it as a second line under the value, or turn it into a
+    permanent paragraph. Summary cards stay label + value + action.
   - Explanations must be translated and must not contain secrets.
 - Links navigate; buttons perform actions. Do not attach `hx-post` to an `<a>`.
   Link text must describe the destination (“Open peer details”, not “here”).
+- A card with a single destination is one link. Do not nest another link or
+  button inside it unless it is a clearly separate action. Use the whole-card
+  border/shadow/focus ring for hover affordance; do not underline the card
+  label, value, or action text on hover or focus.
 - Focus: never remove outlines. Every interactive element needs a visible
   focus indicator with at least 3:1 contrast against its surroundings. After
   an HTMX swap, keep focus on the triggering control or move it to the new
@@ -224,6 +274,15 @@ Run through this for every UI change; `make orch-dev` gives a real screen at
       show labels; actions remain reachable; menus are not clipped.
 - [ ] Keyboard only: tab through nav, table scroller, row menu, dialog; focus is
       always visible; `Escape` closes menus/dialogs and returns focus.
+- [ ] Sort a numeric and a timestamp column in both directions. Search for a
+      match originally on a later page. Change filters, paginate, and use
+      Back; the controls and results agree with the URL.
+- [ ] The same info tooltip opens on hover, focus, and tap; it remains
+      readable near viewport edges and closes with Escape.
+- [ ] A dashboard review link opens the exact pending item. Read-only
+      accounts do not see decisions they cannot make.
+- [ ] Settings tabs fit on mobile, the active tab survives a save, and
+      theme and time-zone preferences survive a page reload.
 - [ ] Screen reader: table announces column headers and the table name; in the
       mobile card layout the table/row/columnheader/cell roles and clipped
       headers still appear in the accessibility tree; action headers are not
@@ -255,11 +314,10 @@ findings:
   server fallback; browser/selected-zone formatting happens in `app.js`.
 - The old failover inline style is gone and the explanation is a native
   disclosure with numbered steps. Failover From/To labels are translated.
-- Card headings use `h2`, and dashboard cards are real links only when they
-  have a destination.
+- Card headings use `h2`, and clickable cards have a real destination.
 
-Verified in Chromium 1140 against the local stand: dashboard cards and
-keyboard focus; failover disclosure; every table's labels/scopes on desktop
+Baseline verification in Chromium 1140 covered card keyboard focus and the
+failover disclosure; table labels and scopes on desktop
 and mobile; mobile card accessibility tree (`table`, `rowgroup`, `row`,
 `columnheader`, `cell`); browser, selected-zone, reload, no-JavaScript, invalid
 zone, and storage-failure timezone paths; DNS create through the normal UI and
@@ -273,6 +331,8 @@ payload and maintenance data.
 
 - W3C WAI, [Tables tutorial](https://www.w3.org/WAI/tutorials/tables/) and
   [tables with one/two headers](https://www.w3.org/WAI/tutorials/tables/two-headers/).
+- W3C WAI ARIA APG, [Sortable Table Example](https://www.w3.org/WAI/ARIA/apg/patterns/table/examples/sortable-table/)
+  (interactive headers, `aria-sort`, and focus).
 - GOV.UK Design System, [Table component](https://design-system.service.gov.uk/components/table/)
   (scope, captions, right-aligned numbers).
 - U.S. Web Design System, [Table component](https://designsystem.digital.gov/components/table/)
@@ -280,6 +340,7 @@ payload and maintenance data.
 - WCAG 2.2: [Info and Relationships](https://www.w3.org/WAI/WCAG22/Understanding/info-and-relationships.html),
   [Contrast (Minimum)](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html),
   [Non-text Contrast](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast.html),
+  [Content on Hover or Focus](https://www.w3.org/WAI/WCAG22/Understanding/content-on-hover-or-focus.html),
   [Focus Visible](https://www.w3.org/WAI/WCAG22/Understanding/focus-visible.html),
   [Focus Not Obscured (Minimum)](https://www.w3.org/WAI/WCAG22/Understanding/focus-not-obscured-minimum.html),
   [Target Size (Minimum)](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html),

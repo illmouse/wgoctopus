@@ -2,6 +2,8 @@ S = {
     "ssh_keys.title": "SSH keys",
     "ssh_keys.description": "Management SSH keys stored (encrypted) in the database. Only public keys are ever shown; private keys cannot be read back.",
     "ssh_keys.name": "Name",
+    "ssh_keys.search": "Search SSH keys",
+    "ssh_keys.search_placeholder": "Name, fingerprint or source",
     "ssh_keys.public_key": "Public key",
     "ssh_keys.fingerprint": "Fingerprint",
     "ssh_keys.source": "Source",

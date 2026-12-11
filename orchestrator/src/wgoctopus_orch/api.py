@@ -30,9 +30,9 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import String, case, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from . import (
     agent_images,
@@ -1124,13 +1124,46 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             raise HTTPException(422, "invalid decision")
         return failover_op(None, ident, action, by, actor)
 
-    def failovers_page(s, state, limit, offset):
-        query = select(FailoverProposal)
-        if state: query = query.where(FailoverProposal.state == state)
+    def failovers_page(s, state, limit, offset, q=None, sort="id", direction="desc"):
+        instance = aliased(Instance)
+        old_node = aliased(Node)
+        new_node = aliased(Node)
+        query = (select(FailoverProposal)
+                 .outerjoin(instance, FailoverProposal.instance_id == instance.id)
+                 .outerjoin(old_node, FailoverProposal.from_node_id == old_node.id)
+                 .outerjoin(new_node, FailoverProposal.to_node_id == new_node.id))
+        if state:
+            query = query.where(FailoverProposal.state == state)
+        if q:
+            like = f"%{q}%"
+            query = query.where(or_(
+                cast(FailoverProposal.id, String).ilike(like),
+                FailoverProposal.state.ilike(like),
+                FailoverProposal.decided_by.ilike(like),
+                FailoverProposal.error.ilike(like),
+                instance.name.ilike(like),
+                old_node.name.ilike(like),
+                new_node.name.ilike(like),
+            ))
         total = s.scalar(select(func.count()).select_from(query.subquery()))
+        # Sort on the real column, before LIMIT/OFFSET, with the id as a deterministic tie-breaker.
+        columns = {
+            "id": (FailoverProposal.id,),
+            "instance": (instance.name,),
+            "from_to": (old_node.name, new_node.name),
+            "state": (FailoverProposal.state,),
+            "created": (FailoverProposal.created_at,),
+            "decided": (FailoverProposal.decided_at,),
+            "by": (FailoverProposal.decided_by,),
+            "error": (FailoverProposal.error,),
+        }
+        descending = direction == "desc"
+        order = [(column.desc() if descending else column.asc()) for column in columns.get(sort, columns["id"])]
+        if columns.get(sort) != columns["id"]:
+            order.append(FailoverProposal.id.desc() if descending else FailoverProposal.id.asc())
         names = dict(s.execute(select(Node.id, Node.name)).all())
         inst_names = dict(s.execute(select(Instance.id, Instance.name)).all())
-        rows = [dict(proposal_json(p), instance=inst_names.get(p.instance_id, p.instance_id), hop=names.get(p.hop_id, p.hop_id), from_node=names.get(p.from_node_id, p.from_node_id), to_node=names.get(p.to_node_id, p.to_node_id)) for p in s.scalars(query.order_by(FailoverProposal.id.desc()).limit(limit).offset(offset))]
+        rows = [dict(proposal_json(p), instance=inst_names.get(p.instance_id, p.instance_id), hop=names.get(p.hop_id, p.hop_id), from_node=names.get(p.from_node_id, p.from_node_id), to_node=names.get(p.to_node_id, p.to_node_id)) for p in s.scalars(query.order_by(*order).limit(limit).offset(offset))]
         return rows, total
 
     def failover_info():
@@ -1232,13 +1265,20 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     @app.get("/healthz")
     def health(): return {"status":"ok"}
 
-    @app.get("/readyz")
-    def ready():
+    def readiness_probe():
+        """Database access plus an encryption round-trip; shared with the dashboard strip."""
         try:
             with sessions() as s: s.execute(select(1))
             cipher.decrypt(cipher.encrypt("ready"))
-            return {"status":"ready"}
-        except Exception: raise HTTPException(503,"not ready")
+            return True
+        except Exception:
+            return False
+
+    @app.get("/readyz")
+    def ready():
+        probe = getattr(app.state, "readiness_probe", None) or readiness_probe
+        if not probe(): raise HTTPException(503,"not ready")
+        return {"status":"ready"}
 
     @app.post("/v1/instances", dependencies=[Depends(auth)], status_code=201)
     def create_instance(body: InstanceIn, s: Session=Depends(db)):
@@ -2118,24 +2158,82 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         i = s.get(Instance, ident)
         return inst(i, s) if i else None
 
-    def peers_page(s, ident, limit, offset, username=None):
-        query = select(Peer).where(Peer.instance_id == ident, Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery())
+    def peers_page(s, ident, limit, offset, username=None, q=None, status=None, online=None, sort="name", direction="asc"):
+        scope = select(Peer).where(
+            Peer.instance_id == ident,
+            Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery(),
+        )
         if username is not None:
             owner_user = users.get_user(s, username)
-            query = query.where(Peer.user_id == owner_user.id)
+            scope = scope.where(Peer.user_id == owner_user.id)
+        # Stats predicates and ordering must use the same snapshot that is rendered.
+        # Refresh the whole scoped list first; otherwise a page selected on old rows
+        # could show a freshly scraped status that no longer matches the filter.
+        stats_driven = bool(online) or sort in {"online", "handshake", "rx", "tx"}
+        if stats_driven:
+            refresh_stats_for_peers(s, list(s.scalars(scope)))
+        query = scope.outerjoin(PeerStats, PeerStats.peer_id == Peer.id)
+        if q:
+            like = f"%{q}%"
+            query = query.where(or_(Peer.name.ilike(like), Peer.owner.ilike(like), Peer.allowed_ip.ilike(like)))
+        if status == "enabled":
+            query = query.where(Peer.enabled.is_(True))
+        elif status == "disabled":
+            query = query.where(Peer.enabled.is_(False))
+        if online == "online":
+            query = query.where(PeerStats.online.is_(True), PeerStats.stale.is_not(True))
+        elif online == "stale":
+            query = query.where(PeerStats.stale.is_(True))
+        elif online == "offline":
+            query = query.where(or_(PeerStats.peer_id.is_(None), PeerStats.online.is_not(True)),
+                                or_(PeerStats.stale.is_(None), PeerStats.stale.is_(False)))
         total = s.scalar(select(func.count()).select_from(query.subquery()))
-        records = list(s.scalars(query.order_by(Peer.id).offset(offset).limit(limit)))
-        refresh_stats_for_peers(s, records)
+        columns = {
+            "name": (Peer.name,), "owner": (Peer.owner,), "address": (Peer.allowed_ip,),
+            "status": (Peer.enabled,), "handshake": (PeerStats.latest_handshake,),
+            "online": (case((PeerStats.stale.is_(True), 2), (PeerStats.online.is_(True), 0), else_=1),),
+            "rx": (PeerStats.rx_total,), "tx": (PeerStats.tx_total,), "created": (Peer.created_at,),
+        }
+        descending = direction == "desc"
+        order = [(column.desc() if descending else column.asc()) for column in columns.get(sort, columns["name"])]
+        order.append(Peer.id.desc() if descending else Peer.id.asc())
+        records = list(s.scalars(query.order_by(*order).offset(offset).limit(limit)))
+        if not stats_driven:
+            refresh_stats_for_peers(s, records)
         return [
             {**peer(p), **stored_peer_stats(s, p.id)}
             for p in records
         ], total
 
-    def requests_page(s, status, limit, offset):
+    def requests_page(s, status, limit, offset, q=None, sort="id", direction="desc", request_id=None):
         query = select(UserRequest)
-        if status: query = query.where(UserRequest.status == status)
+        if request_id is not None:
+            query = query.where(UserRequest.id == request_id)
+        else:
+            if status:
+                query = query.where(UserRequest.status == status)
+            if q:
+                like = f"%{q}%"
+                query = query.where(or_(
+                    cast(UserRequest.id, String).ilike(like),
+                    UserRequest.username.ilike(like),
+                    UserRequest.first_name.ilike(like),
+                    UserRequest.last_name.ilike(like),
+                    UserRequest.type.ilike(like),
+                    UserRequest.status.ilike(like),
+                    cast(UserRequest.tg_id, String).ilike(like),
+                ))
         total = s.scalar(select(func.count()).select_from(query.subquery()))
-        return [request_json(r) for r in s.scalars(query.order_by(UserRequest.id.desc()).limit(limit).offset(offset))], total
+        columns = {
+            "id": (UserRequest.id,), "type": (UserRequest.type,), "requester": (UserRequest.username,),
+            "status": (UserRequest.status,), "requested": (UserRequest.requested_at,),
+            "decided": (UserRequest.decided_at,),
+        }
+        descending = direction == "desc"
+        order = [(column.desc() if descending else column.asc()) for column in columns.get(sort, columns["id"])]
+        if sort != "id":
+            order.append(UserRequest.id.desc() if descending else UserRequest.id.asc())
+        return [request_json(r) for r in s.scalars(query.order_by(*order).limit(limit).offset(offset))], total
 
     def approve_op(s, ident, default_limit, instance_ids=None):
         return user_call(users.approve_request, s, ident, None, None, default_limit, instance_ids)
@@ -2183,7 +2281,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 restore_node_revision=restore_web_revision,
                 edit_node=lambda s, ident, changes: apply_node_patch(ident, NodePatch(**changes).model_dump(exclude_unset=True), s),
                 unpin_node=unpin_web_node, env_token=lambda: token, allow_no_auth=allow_no_auth,
-                live=alert_settings)
+                live=alert_settings, readiness=readiness_probe)
 
     app.state.setup = setup_state
     setup_mode.install(app, state=setup_state, sessions=sessions, sessions_store=app_web_sessions, live=alert_settings,
