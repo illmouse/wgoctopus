@@ -5,7 +5,7 @@ HTMX fragments, shared macros). This is a documentation baseline: the runtime
 was not changed when it was written.
 
 Related: [component macros](ui-guidelines.md), [web UI architecture](web-ui.md),
-[local development](dev.md).
+[local development](dev.md), [Tabler frontend workflow](tabler-frontend-workflow.md).
 
 ## Stack and constraints
 

@@ -2,6 +2,8 @@
 
 Status as of 2026-12-06 (percentages and time estimates are rough judgement, not measured). This document breaks down the roadmap by functional area rather than chronological stages.
 
+> **Current UI progress (2026-12-12):** use the dated [handoff](handoff-2026-12-12.md) and [Tabler workflow](tabler-frontend-workflow.md) for completed Dashboard, Requests, Profile, Settings, shared table-consistency work, and Tabler rollout. Percentages below are the older 2026-12-06 estimate, not a current completion measure; this update does not close unrelated backlog.
+
 Legend: ✅ Done | ⏳ In Progress | 🔲 Not Started | ⚠️ Needs Work
 
 ---
@@ -404,7 +406,7 @@ After the track: alternative control and notification channel (self-hosted, not 
 
 ---
 
-## Recommended Pre-Release Sequence
+## Recommended Pre-Release Sequence (historical estimate; review before reuse)
 
 1. **Core verification track** — first-run setup, rollout, provisioning, failover, peer management, bot notifications
 2. **Import cutover** (1 day) — migrate production data

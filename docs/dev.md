@@ -36,6 +36,9 @@ Read and follow [ux-ui-guidelines.md](ux-ui-guidelines.md) before changing
 templates, `static/app.css`, or `static/app.js`. Every UI change must pass its
 test checklist at 320/768/1280 px and with a keyboard. Keep the server-rendered
 Jinja2 + HTMX setup: do not add a Node build chain, a CDN, or inline script/style.
+For agent roles, clean-clone setup, and the verified Tabler workflow, see
+[the frontend workflow](tabler-frontend-workflow.md) and
+[repo-owned frontend agent policy](frontend-agent-policy.md).
 
 ## Local orchestrator stand
 
