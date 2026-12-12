@@ -66,6 +66,7 @@ from .models import (
 )
 from .provision import ProvisionError, validate_options
 from .settings_registry import RANGES
+from .topology import build_topology_snapshot
 
 HERE = Path(__file__).parent
 SECURITY_HEADERS = {
@@ -778,6 +779,23 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return RedirectResponse("/ui/", status_code=303, headers=SECURITY_HEADERS)
         return render("login.html", request, oidc=app.state.oidc_get() is not None)
 
+    @app.get("/ui/topology", include_in_schema=False)
+    def topology_page(request: Request):
+        _info, denied = check(request, "viewer")
+        if denied:
+            return denied
+        return RedirectResponse("/ui/#topology", status_code=303, headers=SECURITY_HEADERS)
+
+    @app.get("/ui/topology/snapshot", include_in_schema=False)
+    def topology_snapshot(request: Request):
+        info, denied = check(request, "viewer", page=False)
+        if denied:
+            return denied
+        with sessions() as session:
+            snapshot = build_topology_snapshot(session, actor_role=info.role)
+        # ProbeStatus has no evaluation timestamp; never pass it as runtime evidence.
+        return JSONResponse(snapshot, headers=SECURITY_HEADERS)
+
     # dashboard
     def last_successful_sync(session, node_ids=None):
         """Latest recorded successful configuration apply (node.in_sync event).
@@ -943,7 +961,15 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
     @app.get("/ui/", include_in_schema=False)
     def dashboard(request: Request):
         info, denied = check(request, "user")
-        return denied or render("dashboard.html", request, info, **dashboard_data(info))
+        if denied:
+            return denied
+        topology = {}
+        if webauth.has_role(info.role, "viewer"):
+            from .i18n.en.topology import S
+            with sessions() as session:
+                topology["snapshot"] = build_topology_snapshot(session, actor_role=info.role)
+            topology["topology_strings"] = {key.removeprefix("topology."): t(key) for key in S}
+        return render("dashboard.html", request, info, **dashboard_data(info), **topology)
 
     @app.get("/ui/fragments/status", include_in_schema=False)
     def status_fragment(request: Request):
