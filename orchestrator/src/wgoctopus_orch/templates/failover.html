@@ -31,23 +31,7 @@
   </div>
 {% endcall %}
 {% if can_admin %}
-{% call modal("failover-settings", t("failover.failover_settings")) %}<form method="post" action="/ui/failover/settings" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="{{ t("failover.failover_settings_saved") }}">
-  <div class="form-errors error" role="alert"></div>
-  <input type="hidden" name="_csrf" value="{{ info.csrf }}">
-  {% for key, label in [('mode', t('failover.mode')), ('down_seconds', t('failover.down_seconds')), ('proposal_ttl_seconds', t('failover.proposal_ttl_seconds')), ('cooldown_seconds', t('failover.cooldown_seconds')), ('eval_interval', t('failover.evaluation_interval_seconds'))] %}
-  {% call form_field(label, key) %}
-    {% if key == 'mode' %}
-    <select class="form-select" name="mode" {% if settings.locked[key] %}disabled{% endif %}>
-      {% for mode in ['off', 'confirm', 'auto'] %}<option value="{{ mode }}" {% if settings.mode == mode %}selected{% endif %}>{{ mode }}</option>{% endfor %}
-    </select>
-    {% else %}
-    <input class="form-control" type="number" name="{{ key }}" value="{{ settings[key] }}" min="{{ 0 if key == 'cooldown_seconds' else 1 }}" step="any" {% if settings.locked[key] %}disabled{% endif %}>
-    {% endif %}
-    {% if settings.locked[key] %}<span class="text-secondary">{{ t("failover.set_via_env") }}</span>{% endif %}
-  {% endcall %}
-  {% endfor %}
-  <div class="dialog-actions"><button type="submit" class="btn btn-primary">{{ t("common.save_settings") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div>
-</form>{% endcall %}
+{% include "_failover_settings.html" %}
 {% endif %}
 
 

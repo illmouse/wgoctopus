@@ -9,7 +9,7 @@ import secrets
 from contextlib import contextmanager
 
 import asyncssh
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .awgcps import generate_cps, validate_cps_chain
@@ -94,14 +94,22 @@ def validate_endpoint_host(value):
 
 
 def check_endpoint_host(session, instance_id, value):
-    """Validated endpoint; with hop links it must be the IP of one of the linked hops, else clients bypass the hop."""
+    """Validate syntax and guard literal IPs against bypassing linked hops.
+
+    DNS names may point at a hop or its public NAT address; their resolution is
+    the client's responsibility and must not depend on the orchestrator's DNS.
+    """
     value = validate_endpoint_host(value)
     hops = [ip for ip in session.scalars(select(Node.hop_ip).join(HopLink, HopLink.hop_id == Node.id)
                                          .where(HopLink.instance_id == instance_id)) if ip]
     if value and hops:
         host = value.rsplit(":", 1)[0] if value.count(":") == 1 and value.rsplit(":", 1)[1].isdigit() else value
-        if host not in hops:
-            raise ValueError("endpoint_host must be the hop IP of a linked hop: " + ", ".join(hops))
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return value
+        if address not in {ipaddress.ip_address(ip) for ip in hops}:
+            raise ValueError("endpoint_host literal IP must be the hop IP of a linked hop: " + ", ".join(hops))
     return value
 
 
@@ -422,6 +430,12 @@ def place(session: Session, instance_id, node_id, role="active", weight=1, crypt
             raise ValueError("node runs a probe of this instance; it cannot also host the instance")
         if role == 'active':
             require_instance_backend(session, instance_id, node)
+        from .networks import check_node_subnets
+
+        instance = session.get(Instance, instance_id)
+        if instance is None:
+            raise ValueError(f"unknown instance {instance_id}")
+        check_node_subnets(session, node_id, instance)
         placement = Placement(instance_id=instance_id, node_id=node_id, role=role, weight=weight)
         session.add(placement)
         session.flush()
@@ -539,13 +553,29 @@ def switch_active(
     return target
 
 
-def add_peer(session: Session, instance_id, name, *, owner=None, crypto=None, bypass_device_limit=False):
+def add_peer(session: Session, instance_id, name=None, *, owner=None, crypto=None, bypass_device_limit=False):
     crypto = _crypto(crypto)
     with _transaction(session):
+        # A write lock serializes name, address and quota allocation on SQLite too.
+        session.execute(update(Instance).where(Instance.id == instance_id).values(id=Instance.id))
         instance = session.get(Instance, instance_id)
         if instance is None:
             raise ValueError(f"unknown instance {instance_id}")
         private, public = generate_keypair()
+        from .service_users import UserError
+        names = {value.lower() for value in session.scalars(
+            select(Peer.name).where(Peer.instance_id == instance_id)
+        )}
+        if name is None:
+            digest = hashlib.sha256(public.encode("ascii")).hexdigest()
+            for length in range(8, 16):
+                name = digest[:length]
+                if name not in names:
+                    break
+            else:
+                raise UserError("conflict", "automatic device name exhausted")
+        elif name.lower() in names:
+            raise UserError("conflict", "device name exists")
         used = set(session.scalars(select(Peer.allowed_ip).where(Peer.instance_id == instance_id)).all())
         allowed_ip = next_free_peer_ip(instance.address, used)
         username = owner.strip().lstrip("@").lower() if owner and owner != PROBE_OWNER else owner

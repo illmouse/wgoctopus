@@ -123,7 +123,7 @@
     <input type="hidden" name="awg_version" value="3.1">
     <input type="hidden" name="mtu" value="1280">
     <div class="col-12 col-md-6">{% call form_field("Name", "ci-name") %}<input class="form-control" id="ci-name" name="name" required pattern="[A-Za-z0-9_=+.\-]{1,15}">{% endcall %}</div>
-    <div class="col-12 col-md-6">{% call form_field("Address", "ci-address") %}<input class="form-control" id="ci-address" name="address" required placeholder="10.0.0.1/24">{% endcall %}</div>
+    <div class="col-12 col-md-6">{% call form_field(t("instances.interface_address"), "ci-address", t("instances.interface_address_hint")) %}<input class="form-control" id="ci-address" name="address" required placeholder="10.10.0.1/24">{% endcall %}</div>
     <div class="col-12 col-md-6">{% call form_field("Listen port", "ci-port") %}<input class="form-control" id="ci-port" name="listen_port" type="number" min="1" max="65535" required>{% endcall %}</div>
     <div class="col-12 col-md-6">{% call form_field("Endpoint host", "ci-endpoint") %}<input class="form-control" id="ci-endpoint" name="endpoint_host">{% endcall %}</div>
     <div class="col-12 col-md-6">{% call form_field(t("instance.client_dns"), "ci-dns", t("instance.client_dns_hint")) %}<input class="form-control" id="ci-dns" name="client_dns" placeholder="1.1.1.1, 9.9.9.9">{% endcall %}</div>

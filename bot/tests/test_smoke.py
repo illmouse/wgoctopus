@@ -17,11 +17,9 @@ from wgoctopus_bot.handlers import build_application
 from wgoctopus_bot.notifications import deliver_once
 from wgoctopus_bot.router import (
     Actor,
-    AskInput,
     ShowScreen,
     cmd_create,
     handle_callback,
-    handle_input,
 )
 
 CFG = SimpleNamespace(bot_instance="test", default_config_limit=3)
@@ -55,13 +53,10 @@ async def test_mocked_device_create_flow():
     api = FakeApi()
     alice = Actor("alice", 1, "user")
     assert isinstance(await cmd_create(alice, api, CFG), ShowScreen)
-    asked = await handle_callback("create:self", alice, api, CFG)
-    assert isinstance(asked, AskInput)
-    created = await handle_input(asked.kind, asked.payload, alice, api, "smoke-device", CFG)
+    created = await handle_callback("create:self", alice, api, CFG)
     assert isinstance(created, ShowScreen)
-    assert ("smoke-device", "alice") in [
-        (device["name"], device["owner"]) for device in api.devices_data
-    ]
+    assert api.devices_data[-1]["name"] in created.screen.text
+    assert all(device["owner"] == "alice" for device in api.devices_data)
 
 
 @pytest.mark.asyncio

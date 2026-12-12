@@ -57,6 +57,8 @@ func (e commandExecutor) Run(argv []string) (string, int, error) {
 
 // IPTables manages the WGOCT_FWD and WGOCT_NAT chains.
 type IPTables struct {
+	Exec6         Executor
+	IPv6Path      string
 	Exec          Executor
 	Path          string
 	DefaultEgress func() (string, error)
@@ -92,6 +94,9 @@ func (f IPTables) Ensure(s FirewallSpec) error {
 			return err
 		}
 	}
+	if err := f.Prepare([]FirewallSpec{s}); err != nil {
+		return err
+	}
 	for _, chain := range []struct{ table, name string }{{"filter", "WGOCT_FWD"}, {"nat", "WGOCT_NAT"}} {
 		args := []string{}
 		if chain.table == "nat" {
@@ -116,8 +121,12 @@ func (f IPTables) Ensure(s FirewallSpec) error {
 				command = 2
 			}
 			a[command] = "-I"
-			a = append(a[:command+2], append([]string{"1"}, a[command+2:]...)...)
-			if _, _, err = f.run(a...); err != nil {
+			position := "1"
+			if a[command+1] == "FORWARD" {
+				position = "2"
+			}
+			a = append(a[:command+2], append([]string{position}, a[command+2:]...)...)
+			if err = f.checked(a...); err != nil {
 				return err
 			}
 		}
@@ -148,11 +157,11 @@ func (f IPTables) Ensure(s FirewallSpec) error {
 		return err
 	}
 	for _, args := range want {
-		if _, _, err := f.run(args...); err != nil {
+		if err := f.checked(args...); err != nil {
 			return err
 		}
 	}
-	_, _, err = f.run(append([]string{"-t", "nat"}, nat...)...)
+	err = f.checked(append([]string{"-t", "nat"}, nat...)...)
 	return err
 }
 
@@ -217,13 +226,13 @@ func (f IPTables) removeTagged(name string) error {
 			if err != nil {
 				return err
 			}
-			if len(fields) == 0 || fields[0] != "-A" || !(hasComment(fields, tag) || strings.Contains(line, tag)) {
+			if len(fields) == 0 || fields[0] != "-A" || !hasComment(fields, tag) {
 				continue
 			}
 			del := append([]string(nil), table.args...)
 			del = append(del, "-D")
 			del = append(del, fields[1:]...)
-			if _, _, err := f.run(del...); err != nil {
+			if err := f.checked(del...); err != nil {
 				return err
 			}
 		}
@@ -287,7 +296,7 @@ func hasComment(rule []string, tag string) bool {
 }
 
 func validateIface(s string) error {
-	if len(s) == 0 || len(s) > 15 {
+	if len(s) == 0 || len(s) > 15 || strings.Contains(s, "+") {
 		return fmt.Errorf("invalid interface name %q", s)
 	}
 	for _, r := range s {
@@ -301,8 +310,8 @@ func validateSpec(s FirewallSpec) error {
 	if err := validateIface(s.Name); err != nil {
 		return err
 	}
-	if _, err := netip.ParsePrefix(s.ClientSubnet); err != nil {
-		return fmt.Errorf("invalid client subnet: %w", err)
+	if p, err := netip.ParsePrefix(s.ClientSubnet); err != nil || !p.Addr().Is4() {
+		return fmt.Errorf("client subnet must be IPv4")
 	}
 	if s.EgressIface != "" {
 		if err := validateIface(s.EgressIface); err != nil {

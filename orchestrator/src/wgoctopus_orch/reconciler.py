@@ -145,6 +145,7 @@ class Reconciler:
         previous = self._status.get(ident, NodeStatus())
         started = datetime.now().astimezone()
         push_started = self.clock()
+        node_name = None
         try:
             with self.session_factory() as session:
                 node = session.get(Node, ident)
@@ -152,6 +153,7 @@ class Reconciler:
                     outcome = PushOutcome(PushStatus.SKIPPED_DISABLED)
                     self._outcomes[outcome.status.value] = self._outcomes.get(outcome.status.value, 0) + 1
                     return outcome
+                node_name = node.name
                 transport = self.transport_factory(node)
                 outcome = await asyncio.wait_for(
                     push_node(session, ident, transport=transport, allow_dangerous=allow_dangerous,
@@ -165,7 +167,9 @@ class Reconciler:
         except Exception as exc:  # noqa: BLE001 - one node must never stop the cycle
             log.warning("Reconcile failed for node %s (%s)", ident, type(exc).__name__)
             outcome = PushOutcome(PushStatus.FAILED, error="reconciliation failed")
-            self._event(ident, "reconcile.error", {"error_kind": type(exc).__name__})
+            self._event(ident, "reconcile.error", {
+                "node_name": node_name, "error_kind": type(exc).__name__,
+            })
 
         duration = max(0.0, self.clock() - push_started)
         self._outcomes[outcome.status.value] = self._outcomes.get(outcome.status.value, 0) + 1

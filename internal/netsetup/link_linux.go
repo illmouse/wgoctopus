@@ -39,6 +39,16 @@ func (Netlink) EnsureUp(name, addressCIDR string, mtu int) error {
 			return err
 		}
 	}
+	// A managed link owns one address. Remove obsolete addresses only after
+	// adding the desired one; global isolation retains old subnet guards until
+	// this operation and the full node apply have completed successfully.
+	for _, a := range addrs {
+		if a.IP.To4() != nil && a.IPNet.String() != prefixIPNet(p).String() {
+			if err := netlink.AddrDel(l, &a); err != nil {
+				return err
+			}
+		}
+	}
 	if mtu > 0 && l.Attrs().MTU != mtu {
 		if err = netlink.LinkSetMTU(l, mtu); err != nil {
 			return err

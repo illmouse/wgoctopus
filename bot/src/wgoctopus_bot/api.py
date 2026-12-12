@@ -101,7 +101,10 @@ class OrchApi:
         return await self._request("GET", "/v1/devices", params=params)
 
     async def create_device(self, username: str, instance_id: int, name: str | None = None) -> Any:
-        return await self._request("POST", f"/v1/users/{username}/devices", json={"instance_id": instance_id, "name": name})
+        data = {"instance_id": instance_id}
+        if name is not None:
+            data["name"] = name
+        return await self._request("POST", f"/v1/users/{username}/devices", json=data)
 
     async def device(self, device_id: int) -> dict[str, Any]:
         return await self._request("GET", f"/v1/devices/{device_id}")

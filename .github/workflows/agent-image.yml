@@ -68,6 +68,8 @@ jobs:
         with:
           context: .
           file: agent/Dockerfile
+          build-args: |
+            VERSION=${{ github.sha }}
           platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}

@@ -1931,6 +1931,16 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 node_names = {n["id"]: n["name"] for n in all_nodes}
                 access_users = service_users.list_instance_access_users(s, instance_id)
                 access_candidates = service_users.list_users(s)
+            effective_network = []
+            if info.role != "user":
+                active_node = s.get(Node, instance["active_node_id"]) if instance["active_node_id"] else None
+                for field in ("egress_interface", "snat_ip"):
+                    override = getattr(active_node, field, None)
+                    default = instance.get(field)
+                    effective_network.append({
+                        "field": field, "value": override or default,
+                        "source": "node" if override else ("instance" if default else "automatic"),
+                    })
         try:
             deleted = int(request.query_params.get("deleted") or 0)
         except ValueError:
@@ -1938,6 +1948,8 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         notice = t("peer.bulk_deleted", count=deleted) if deleted > 0 else None
         return render("instance.html", request, info, instance=instance, peers=peers, total=total, offset=offset, page_size=PEER_PAGE,
                       q=q, status=status, online=online, sort=sort, dir=direction,
+                      effective_network=effective_network,
+                      failover_settings=failover_info() if info.role != "user" else None,
                       hop_routes=hop_routes, node_backends={n["id"]: n for n in all_nodes},
                       node_names=node_names, can_operate=webauth.has_role(info.role, "operator"),
                       can_create=webauth.has_role(info.role, "admin"), available_nodes=all_nodes,
@@ -2633,6 +2645,18 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
     def valid_csrf(request, info, form):
         return webauth.check_csrf(info, request.headers.get("x-csrf-token") or form.get("_csrf"))
 
+    def failover_return(form, instance_id=None):
+        try:
+            target = int(form.get("return_instance", ""))
+        except (TypeError, ValueError):
+            return "/ui/failover"
+        if instance_id is not None and target != instance_id:
+            return "/ui/failover"
+        with sessions() as s:
+            if s.get(Instance, target) is None:
+                return "/ui/failover"
+        return f"/ui/instances/{target}?tab=overview"
+
     @app.post("/ui/failover/settings", include_in_schema=False)
     async def failover_settings_update(request: Request):
         info, denied = check(request, "admin", page=False)
@@ -2655,7 +2679,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 raise ValueError
             save_failover_settings(values)
             audit("web.failover_settings", info, values)
-            return RedirectResponse("/ui/failover", status_code=303, headers=SECURITY_HEADERS)
+            return RedirectResponse(failover_return(form), status_code=303, headers=SECURITY_HEADERS)
         except (ValueError, TypeError):
             return message(request, info, 400, t("py.invalid_failover_settings"))
 
@@ -2673,7 +2697,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 service.create_hop_link(s, hop_id, instance_id, crypto)
             if kick:
                 kick([hop_id])
-            return RedirectResponse("/ui/failover", status_code=303, headers=SECURITY_HEADERS)
+            return RedirectResponse(failover_return(form, instance_id), status_code=303, headers=SECURITY_HEADERS)
         except (KeyError, ValueError, IntegrityError):
             return message(request, info, 400, t("py.invalid_or_duplicate_hop_link"))
 
@@ -2692,7 +2716,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 return message(request, info, 404, t("py.hop_link_not_found"))
         if kick:
             kick([hop_id])
-        return RedirectResponse("/ui/failover", status_code=303, headers=SECURITY_HEADERS)
+        return RedirectResponse(failover_return(form, instance_id), status_code=303, headers=SECURITY_HEADERS)
 
     @app.post("/ui/failover/probes", include_in_schema=False)
     async def failover_probe_create(request: Request):

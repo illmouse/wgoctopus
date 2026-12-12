@@ -102,8 +102,9 @@ func (Peer) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 func (s State) Validate() error {
 	names := map[string]bool{}
 	ports := map[uint16]bool{}
+	subnets := map[string]netip.Prefix{}
 	for _, in := range s.Interfaces {
-		if in.Name == "" || len(in.Name) > 15 || names[in.Name] {
+		if !validIface(in.Name) || strings.Contains(in.Name, "+") || names[in.Name] {
 			return fmt.Errorf("invalid or duplicate interface name %q", in.Name)
 		}
 		names[in.Name] = true
@@ -119,6 +120,18 @@ func (s State) Validate() error {
 		}
 		if _, err := netip.ParsePrefix(in.Address); err != nil {
 			return fmt.Errorf("interface %s address: invalid CIDR", in.Name)
+		}
+		if in.Mode != "client" {
+			prefix, _ := netip.ParsePrefix(in.Address)
+			if !prefix.Addr().Is4() {
+				return fmt.Errorf("interface %s: server address must be IPv4; IPv6 tunnels are unsupported", in.Name)
+			}
+			for name, other := range subnets {
+				if prefix.Overlaps(other) {
+					return fmt.Errorf("interface %s subnet overlaps %s on this node", in.Name, name)
+				}
+			}
+			subnets[in.Name] = prefix
 		}
 		if in.MTU != 0 && (in.MTU < 576 || in.MTU > 9000) {
 			return fmt.Errorf("interface %s: mtu must be 576..9000", in.Name)

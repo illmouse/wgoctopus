@@ -103,6 +103,34 @@ func (m *Manager) ApplyContext(ctx context.Context, v state.State, allowDangerou
 	}
 	interfaces := append([]state.Interface(nil), v.Interfaces...)
 	sort.Slice(interfaces, func(i, j int) bool { return interfaces[i].Name < interfaces[j].Name })
+	var isolationSpecs []netsetup.FirewallSpec
+	for _, in := range interfaces {
+		if in.Mode != "client" {
+			prefix, _ := netip.ParsePrefix(in.Address)
+			isolationSpecs = append(isolationSpecs, netsetup.FirewallSpec{Name: in.Name, ClientSubnet: prefix.Masked().String()})
+		}
+	}
+	if owner, ok := m.Firewall.(interface{ OwnedInterfaces() ([]string, error) }); ok {
+		owned, err := owner.OwnedInterfaces()
+		if err != nil {
+			return err
+		}
+		for _, name := range owned {
+			if m.Daemons == nil || m.Links == nil {
+				return fmt.Errorf("isolation cleanup requires daemon and link managers")
+			}
+			for _, in := range interfaces {
+				if in.Name == name && in.Mode == "client" {
+					return fmt.Errorf("interface %s: remove the server interface before recreating it in client mode", name)
+				}
+			}
+		}
+	}
+	if isolation, ok := m.Firewall.(netsetup.Isolation); ok {
+		if err := isolation.Prepare(isolationSpecs); err != nil {
+			return fmt.Errorf("isolation preparation: %w", err)
+		}
+	}
 	wanted := make(map[string]bool, len(interfaces))
 	var errs []error
 	for _, in := range interfaces {
@@ -112,7 +140,20 @@ func (m *Manager) ApplyContext(ctx context.Context, v state.State, allowDangerou
 		}
 	}
 	if m.Daemons != nil {
-		for _, name := range m.Daemons.Names() {
+		names := m.Daemons.Names()
+		if owner, ok := m.Firewall.(interface{ OwnedInterfaces() ([]string, error) }); ok {
+			owned, err := owner.OwnedInterfaces()
+			if err != nil {
+				return err
+			}
+			names = append(names, owned...)
+		}
+		removed := map[string]bool{}
+		for _, name := range names {
+			if removed[name] {
+				continue
+			}
+			removed[name] = true
 			if wanted[name] {
 				continue
 			}
@@ -123,15 +164,15 @@ func (m *Manager) ApplyContext(ctx context.Context, v state.State, allowDangerou
 				}
 				delete(m.routeWarnings, name)
 			}
-			if m.Firewall != nil {
-				if err := m.Firewall.Remove(name); err != nil {
-					errs = append(errs, fmt.Errorf("%s firewall removal: %w", name, err))
-					continue
-				}
-			}
 			if m.Links != nil {
 				if err := m.Links.Delete(name); err != nil {
 					errs = append(errs, fmt.Errorf("%s link removal: %w", name, err))
+					continue
+				}
+			}
+			if m.Firewall != nil {
+				if err := m.Firewall.Remove(name); err != nil {
+					errs = append(errs, fmt.Errorf("%s firewall removal: %w", name, err))
 					continue
 				}
 			}
@@ -155,6 +196,11 @@ func (m *Manager) ApplyContext(ctx context.Context, v state.State, allowDangerou
 	}
 	if err := errors.Join(errs...); err != nil {
 		return err
+	}
+	if isolation, ok := m.Firewall.(netsetup.Isolation); ok {
+		if err := isolation.Finish(isolationSpecs); err != nil {
+			return fmt.Errorf("isolation cleanup: %w", err)
+		}
 	}
 	if m.Store != nil {
 		if err := m.Store.Save(v); err != nil {

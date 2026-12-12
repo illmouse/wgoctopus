@@ -52,6 +52,10 @@ def render_node_state(session: Session, node_id: int, crypto: Crypto | None = No
             schema = json.load(file)
         jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(result)
         return result
+    from .networks import check_node_subnets
+
+    # Publication is a second guard for imports and pre-existing placements.
+    check_node_subnets(session, node_id)
     interfaces = []
     placements = session.scalars(select(Placement).where(Placement.node_id == node_id)).all()
     for placement in sorted(placements, key=lambda item: session.get(Instance, item.instance_id).name):

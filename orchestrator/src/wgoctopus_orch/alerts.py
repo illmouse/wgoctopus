@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 from collections import deque
 from datetime import UTC
@@ -110,9 +111,15 @@ class AlertDispatcher:
     def _label(self, session, event):
         data = event.data or {}
         subject = event.subject
-        if event.kind.startswith("node."):
-            node = session.get(Node, int(subject)) if subject.isdigit() else None
-            subject = node.name if node else subject
+        if event.kind.startswith("node.") or event.kind == "reconcile.error":
+            name = data.get("node_name")
+            if not isinstance(name, str) or not name.strip():
+                name = None
+                if subject.isascii() and subject.isdigit():
+                    name = session.scalar(select(Node.name).where(Node.id == int(subject)))
+            # Plain text: normalize lines without interpreting HTML or Markdown.
+            name = " ".join(name.split())[:200] if name else "Unknown node"
+            subject = f"{name} (node ID: {subject or 'unknown'})"
         elif event.kind.startswith("probe."):
             probe = session.get(Probe, int(subject)) if subject.isdigit() else None
             if probe:
@@ -136,7 +143,12 @@ class AlertDispatcher:
                         detail += f"; confirm via API: POST /v1/failovers/{proposal.id}/confirm"
                     if self.buttons_enabled:
                         detail += "; confirm or reject using the buttons below"
-        if event.kind == "node.blocked" and isinstance(data.get("kind"), str):
+        if event.kind == "reconcile.error":
+            # Exception messages can contain credentials, URLs, or rendered configs.
+            reason = data.get("error_kind")
+            if isinstance(reason, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,99}", reason):
+                detail = f"; reason: {reason}"
+        elif event.kind == "node.blocked" and isinstance(data.get("kind"), str):
             detail = f" ({data['kind']})"
         elif event.kind == "instance.switched":
             before, after = data.get("from"), data.get("to")

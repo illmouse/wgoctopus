@@ -139,3 +139,32 @@ To roll a new agent version:
 - Rolling agents before the orchestrator has been verified can leave new agents driving
   against an old control plane outside the compatibility window.
 - Running two orchestrator instances against one DB during migration can corrupt it.
+
+## Unified isolation and usability release (2026-12-12)
+
+Release all three components from one committed source SHA. The agent workflow
+passes that full SHA as VERSION; verify the published binary with --version and
+pin image digests before GitOps promotion. Never publish a dirty checkout under
+its parent commit's SHA. Verify the same SHA reached GitHub and all three image
+workflows completed; path-filtered workflows alone are not a publication receipt.
+
+Included changes: node-wide instance isolation and subnet conflict validation,
+scalar Disable H headers, DNS endpoint support with literal hop-IP guards,
+server-generated peer hash names and bot creation without a name prompt, instance
+Overview placement/hop controls, explicitly global failover editor, configured
+effective egress/SNAT sources, CIDR help, and node-identifying reconcile alerts.
+Hop removal confirmation gates the HTMX POST. Topology issue #5 is not included.
+
+Before agent rollout, inspect existing server addresses and placements for IPv6
+and overlapping IPv4 subnets on each node. Incompatible persisted state can fail
+validation on startup; do not upgrade affected nodes until corrected through an
+explicitly reviewed configuration change. Require IPv4 and IPv6 filter support.
+Use the canonical orchestrator -> rolling agents -> bot order above, with a
+verified backup and separately retained master key. Check agent image identity
+and installed isolation rules, not health alone; see [network-isolation.md](network-isolation.md).
+
+Source verification before publication: orchestrator 75 tests, bot 11 tests,
+Go tests and vet, namespace kernel/IPv4 UDP packet tests, and Chromium smoke at
+1440/390/320 px. This is not a production verification record. Packet coverage
+does not establish TCP, IPv6 traffic, or encrypted VPN transport behavior; browser
+coverage does not establish other engines or a full dark-mode/zoom matrix.

@@ -358,7 +358,7 @@ class NodeIn(Strict):
         return value
 
 class PeerIn(Strict):
-    name: str
+    name: str | None = None
     owner: str | None = None
 
 
@@ -1886,7 +1886,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             p=service.add_peer(s,ident,name,owner=owner,crypto=cipher)
         except users.UserError as exc:
             raise HTTPException(
-                403, detail={"error": exc.code, "detail": str(exc)}
+                409 if exc.code == "conflict" else 403, detail={"error": exc.code, "detail": str(exc)}
             ) from None
         except ValueError as exc:
             if "no free peer IPs" in str(exc):

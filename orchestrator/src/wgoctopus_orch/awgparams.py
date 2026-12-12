@@ -138,7 +138,7 @@ def generate_obfuscation(version: str = "2.0", mtu: int = 1500, intensity: str =
     if disable_cookies:
         out["disable_cookies"] = True
     if disable_h:
-        out.update(h1="1-1", h2="2-2", h3="3-3", h4="4-4")
+        out.update(h1="1", h2="2", h3="3", h4="4")
     if fixed_s and not unite_s:
         # User-specified values take precedence; validation reports collisions.
         for i in range(1, 5):

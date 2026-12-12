@@ -73,7 +73,8 @@ class FakeApi:
         limit = self.users.get(username, {}).get("config_limit", 3)
         return [{**deepcopy(instance), "effective_device_limit": limit} for instance in self.instances_data]
 
-    async def create_device(self, username: str, instance_id: int, name: str) -> dict[str, Any]:
+    async def create_device(self, username: str, instance_id: int, name: str | None = None) -> dict[str, Any]:
+        name = name or f"{self.next_id:08x}"
         user_devices = await self.devices(username)
         limit = self.users[username]["config_limit"]
         if limit != -1 and len(user_devices) >= limit:

@@ -1,5 +1,4 @@
 import re
-import secrets
 
 from sqlalchemy import func, select, update
 
@@ -416,9 +415,7 @@ def create_device(session, username, name, instance_id, *, crypto=None, admin_by
     user = get_user(session, username)
     if not user: raise UserError("not_found", "user not found")
     if user.status != "enabled": raise UserError("forbidden", "user disabled")
-    if name is None: name = secrets.token_hex(4)
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,15}", name): raise UserError("invalid", "invalid device name")
-    if session.scalar(select(Peer.id).where(Peer.instance_id == instance_id, func.lower(Peer.name) == name.lower())): raise UserError("conflict", "device name exists")
+    if name is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,15}", name): raise UserError("invalid", "invalid device name")
     check_instance_access(session, user, instance_id, check_limit=not admin_bypass)
     return service.add_peer(
         session, instance_id, name, owner=user.username, crypto=crypto,
