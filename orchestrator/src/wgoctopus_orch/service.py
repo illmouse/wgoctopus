@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from .awgcps import generate_cps, validate_cps_chain
 from .awgparams import generate_obfuscation, validate_obfuscation
+from .backend import require_backend, require_instance_backend
 from .crypto import Crypto
 from .keys import derive_public, generate_keypair, generate_psk, next_free_peer_ip
 from .models import (
@@ -419,6 +420,8 @@ def place(session: Session, instance_id, node_id, role="active", weight=1, crypt
             raise ValueError("cannot place an instance on a hop node")
         if session.scalar(select(Probe.id).where(Probe.instance_id == instance_id, Probe.runner_node_id == node_id)):
             raise ValueError("node runs a probe of this instance; it cannot also host the instance")
+        if role == 'active':
+            require_instance_backend(session, instance_id, node)
         placement = Placement(instance_id=instance_id, node_id=node_id, role=role, weight=weight)
         session.add(placement)
         session.flush()
@@ -433,6 +436,11 @@ def create_hop_link(session: Session, hop_id, instance_id, crypto=None):
         hop = session.get(Node, hop_id)
         if hop is None or hop.kind != "hop":
             raise ValueError("hop link requires a hop node")
+        from .renderer import active_placement
+
+        active = active_placement(session, instance_id)
+        if active is not None:
+            require_backend(session.get(Node, active.node_id), hop)
         link = HopLink(hop_id=hop_id, instance_id=instance_id)
         session.add(link)
         session.flush()
@@ -518,6 +526,7 @@ def switch_active(
             raise ValueError("node has no placement for instance")
         if any(session.get(Node, item.node_id).pinned for item in placements):
             raise ValueError("cannot switch placement while a node is pinned")
+        require_instance_backend(session, instance_id, session.get(Node, node_id))
         previous = sorted((p for p in placements if p.role == "active"), key=lambda p: (-p.weight, p.node_id))
         old_node = session.get(Node, previous[0].node_id) if previous else None
         for placement in placements:

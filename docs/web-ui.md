@@ -265,3 +265,22 @@ ip rule add from SNAT_IP/32 lookup T priority P+1
 ```
 
 They are reconciled on every apply (no duplicates; stale rules are deleted when `snat_ip`/`egress_gateway`/subnet change) and removed when `snat_ip` is cleared, becomes the primary address, or the interface is removed. Table ids 10000-19999 and rule priorities 20000-39999 are reserved for wgoctopus. Inspect with `ip rule` and `ip route show table T`. Name hash collisions between two interfaces are not detected.
+
+### Backend IP override and hop forwarding
+
+The AWG node create/edit forms accept an optional Backend IP override. Leaving
+it empty uses the SSH host if it is a usable unicast IPv4 address. The node
+card shows the effective backend and whether it comes from SSH or an explicit
+override. Clearing the override restores the default; it does not erase the
+SSH host or alter SNAT. DNS names are not resolved for this purpose, IPv6 is
+not supported by the hop forwarder, and pull nodes without a usable SSH IPv4
+need an explicit Backend IP. The operator must choose an address reachable
+from the hop.
+
+Instance placements show the destination/source and include it in activation
+confirmation for hop-linked instances. The instance and Failover pages show
+separate hop forwarding readiness, including the target node and missing
+backend reasons. Invalid active placement, switching, hop-link creation or
+active backend edits are rejected by the server, not just the UI.
+`Applied` / `IN_SYNC` means configuration delivery, not a successful handshake;
+route readiness likewise does not replace probes or traffic verification.

@@ -19,6 +19,9 @@
   <div class="mb-2"><label class="form-label">{{ t("node.edit_ssh_port") }}</label><input class="form-control" type="number" name="ssh_port" value="{{ node.ssh_port }}"></div>
   <div class="mb-2"><label class="form-label">{{ t("node.edit_ssh_user") }}</label><input class="form-control" name="ssh_user" value="{{ node.ssh_user }}"></div>
   <div class="mb-2"><label class="form-label">{{ t("node.edit_agent_port") }}</label><input class="form-control" type="number" name="agent_port" value="{{ node.agent_port }}"></div>
+  {% if node.kind == 'awg' %}
+  {% call form_field(t('nodes.backend_ip'), 'edit_backend_ip', t('nodes.backend_ip_hint')) %}<input class="form-control" id="edit_backend_ip" name="backend_ip" value="{{ node.backend_ip or '' }}">{% endcall %}
+  {% endif %}
   {% if node.kind == 'hop' %}
   <div class="mb-2"><label class="form-label">{{ t("node.edit_hop_ip") }}</label><input class="form-control" name="hop_ip" value="{{ node.hop_ip or '' }}"></div>
   <div class="mb-2"><label class="form-label">{{ t("node.edit_wan_interface") }}</label><input class="form-control" name="wan_interface" value="{{ node.wan_interface or '' }}"></div>
@@ -35,6 +38,7 @@
 {% endcall %}
 {% endif %}
 <div class="card mb-3"><div class="card-body"><div class="datagrid">
+    {% if node.kind == 'awg' %}<div class="datagrid-item"><div class="datagrid-title">{{ t('backend.effective') }}</div><div class="datagrid-content"><code>{{ node.backend_ip_effective or '-' }}</code> {{ badge(t('backend.source.' ~ node.backend_ip_source), 'muted' if node.backend_ip_effective else 'warn') }} {{ help_tip(t('nodes.backend_ip_hint'), label=t('nodes.backend_ip')) }}</div></div>{% endif %}
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.kind") }}</div><div class="datagrid-content">{{ node.kind }}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.management") }}</div><div class="datagrid-content">{{ node.mgmt_mode }}{% if node.mgmt_mode != "pull" %} ({{ node.ssh_user }}@{{ node.ssh_host }}:{{ node.ssh_port }}){% endif %}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.agent_port") }}</div><div class="datagrid-content">{{ node.agent_port }}</div></div>

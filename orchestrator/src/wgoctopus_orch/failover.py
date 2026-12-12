@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import select
 
+from .backend import backend_reason
 from .models import Event, FailoverProposal, HopLink, Instance, Node, NodeObserved, Placement, Probe
 from .renderer import active_placement
 from .service import switch_active
@@ -23,6 +24,8 @@ class FailoverError(Exception):
 def pick_candidate(session, instance_id, from_node_id, statuses, scrapes):
     """Pick the highest-weight healthy AWG standby; probe runners may be active."""
     choices = []
+    hops = session.scalars(select(Node).join(HopLink, HopLink.hop_id == Node.id)
+                           .where(HopLink.instance_id == instance_id)).all()
     for placement in session.scalars(select(Placement).where(
             Placement.instance_id == instance_id, Placement.role != "active")).all():
         node = session.get(Node, placement.node_id)
@@ -30,6 +33,7 @@ def pick_candidate(session, instance_id, from_node_id, statuses, scrapes):
         state = statuses.get(placement.node_id)
         observed = session.get(NodeObserved, placement.node_id)
         if (node and node.kind == "awg" and node.enabled and state and not _is_unhealthy(observed) and
+                all(backend_reason(node, hop) is None for hop in hops) and
                 _status_value(state) == "IN_SYNC" and scrape and scrape.ok and
                 (interface := scrape.interfaces.get(session.get(Instance, instance_id).name)) and
                 interface.get("up", False)):

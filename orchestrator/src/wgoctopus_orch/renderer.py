@@ -6,6 +6,7 @@ import jsonschema
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .backend import backend_reason, effective_backend_ip
 from .config import schema_path
 from .crypto import Crypto
 from .models import HopLink, Instance, Node, NodeAddress, NodeRevision, Peer, Placement, Probe
@@ -41,8 +42,8 @@ def render_node_state(session: Session, node_id: int, crypto: Crypto | None = No
                 continue
             backend = session.get(Node, active.node_id)
             instance = session.get(Instance, link.instance_id)
-            if backend is not None and backend.backend_ip:
-                routes.append({"listen_port": instance.listen_port, "backend_ip": backend.backend_ip,
+            if backend is not None and backend_reason(backend, node) is None:
+                routes.append({"listen_port": instance.listen_port, "backend_ip": effective_backend_ip(backend),
                                "backend_port": instance.listen_port, "name": instance.name})
         result = {"revision": revision.desired_revision if revision else 0, "interfaces": [],
                   "hop": {"wan_interface": node.wan_interface, "hop_ip": node.hop_ip,

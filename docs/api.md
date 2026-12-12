@@ -130,3 +130,26 @@ Used by the peer-management bot; all endpoints need the admin bearer token. User
 ## OIDC endpoints
 
 `GET /auth/methods` (`{local, oidc}`), `GET /auth/oidc/login`, `GET /auth/oidc/callback`; see [web-ui.md](web-ui.md#oidc-login) for the `WGOCTOPUS_OIDC_*` settings. They are cookie/redirect based and not part of the bearer-token API.
+
+### Backend address defaults and hop readiness
+
+`backend_ip` is an optional override for the AWG UDP destination used by a hop.
+When unset, the effective backend is `ssh_host` only if it is a usable unicast
+IPv4 address (not loopback, unspecified, multicast, link-local or broadcast).
+No DNS lookup is performed. A DNS SSH host, IPv6-only host, or pull node without
+an SSH IPv4 needs an explicit IPv4 override to receive hop traffic.
+Private IPv4 addresses are allowed when reachable from the hop.
+
+Node responses expose `backend_ip_effective` and `backend_ip_source`
+(`explicit`, `ssh_host`, `missing`); `backend_ip` remains the stored override.
+PATCH `backend_ip: null` restores fallback. Changing SSH host updates linked
+hop revisions when the default is used. SSH management, hop UDP ingress, and
+client egress `snat_ip` are separate settings.
+
+Hop-link responses expose the effective `backend_ip`, its source, `ready`, and
+`reason`: `no_active_placement`, `backend_ip_missing`, or
+`backend_ip_matches_hop`. Readiness means the destination is configured, not
+that network reachability or a handshake has been verified. Active placement,
+switch and hop-link creation reject unusable destinations; active-route node
+edits are rejected if they would invalidate a backend. Failover skips such
+candidates. A link may be staged without an active placement and reports not ready.

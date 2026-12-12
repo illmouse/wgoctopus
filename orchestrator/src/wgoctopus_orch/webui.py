@@ -35,6 +35,7 @@ from . import (
     ssh_keys,
     webauth,
 )
+from .backend import hop_link_details
 from .device_stats import format_bytes, handshake_age
 from .i18n import NATIVE_NAMES, pick_language, set_language, t
 from .i18n.en.fleet import (
@@ -1247,7 +1248,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         info, denied = check(request, "admin", page=False)
         if denied:
             return denied
-        form = await form_data(request)
+        form = {k: v[0] for k, v in parse_qs((await request.body()).decode(), keep_blank_values=True).items()}
         if not valid_csrf(request, info, form):
             return Response(status_code=403, headers=SECURITY_HEADERS)
         changes = {}
@@ -1257,14 +1258,14 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         for key in ("ssh_port", "agent_port"):
             if str(form.get(key, "")).strip():
                 changes[key] = int(form[key])
-        changes = {k: v for k, v in changes.items() if v is not None}
+        changes = {k: v for k, v in changes.items() if v is not None or k == "backend_ip"}
         try:
             with sessions.begin() as s:
                 edit_node(s, node_id, changes)
         except HTTPException as exc:
             return message(request, info, exc.status_code, str(exc.detail))
-        except (ValueError, TypeError):
-            return message(request, info, 422, t("py.check_the_node_name_ports"))
+        except (ValueError, TypeError) as exc:
+            return message(request, info, 422, str(exc) or t("py.check_the_node_name_ports"))
         return Response(status_code=303, headers={**SECURITY_HEADERS, "Location": f"/ui/nodes/{node_id}"})
 
     @app.post("/ui/nodes/{node_id}/delete", include_in_schema=False)
@@ -1920,10 +1921,13 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             if info.role == "user":
                 instance["peer_count"] = total
                 all_nodes, node_names = [], {}
+                hop_routes = []
                 access_users = []
                 access_candidates = []
             else:
                 all_nodes = nodes(s)
+                hop_routes = [dict(hop_link_details(s, link.hop_id, instance_id), hop_id=link.hop_id)
+                              for link in s.scalars(select(HopLink).where(HopLink.instance_id == instance_id))]
                 node_names = {n["id"]: n["name"] for n in all_nodes}
                 access_users = service_users.list_instance_access_users(s, instance_id)
                 access_candidates = service_users.list_users(s)
@@ -1934,6 +1938,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         notice = t("peer.bulk_deleted", count=deleted) if deleted > 0 else None
         return render("instance.html", request, info, instance=instance, peers=peers, total=total, offset=offset, page_size=PEER_PAGE,
                       q=q, status=status, online=online, sort=sort, dir=direction,
+                      hop_routes=hop_routes, node_backends={n["id"]: n for n in all_nodes},
                       node_names=node_names, can_operate=webauth.has_role(info.role, "operator"),
                       can_create=webauth.has_role(info.role, "admin"), available_nodes=all_nodes,
                       access_users=access_users, access_candidates=access_candidates, notice=notice,
@@ -2592,6 +2597,9 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             instance_names = {i.id: i.name for i in s.scalars(select(Instance)).all()}
             probes = s.scalars(select(Probe).order_by(Probe.id)).all()
             links = s.scalars(select(HopLink).order_by(HopLink.hop_id, HopLink.instance_id)).all()
+            links = [dict(hop_link_details(s, p.hop_id, p.instance_id), hop_id=p.hop_id,
+                          hop=node_names.get(p.hop_id, p.hop_id),
+                          instance=instance_names.get(p.instance_id, p.instance_id)) for p in links]
             node_rows, instance_rows = nodes(s), instances(s)
             probe_states = (app.state.reconciler.probe_statuses()
                             if app.state.reconciler and callable(getattr(app.state.reconciler, "probe_statuses", None))
@@ -2606,9 +2614,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                                "runner": node_names.get(p.runner_node_id, p.runner_node_id),
                                "status": getattr(getattr(probe_states.get(p.id), "state", "UNKNOWN"), "value",
                                                  getattr(probe_states.get(p.id), "state", "UNKNOWN"))} for p in probes],
-                      links=[{"hop_id": p.hop_id, "instance_id": p.instance_id,
-                              "hop": node_names.get(p.hop_id, p.hop_id),
-                              "instance": instance_names.get(p.instance_id, p.instance_id)} for p in links])
+                      links=links)
 
     @app.get("/ui/fragments/failover", include_in_schema=False)
     def failover_fragment(request: Request):

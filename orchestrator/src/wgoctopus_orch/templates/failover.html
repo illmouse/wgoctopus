@@ -56,7 +56,7 @@
   <div class="form-errors error" role="alert"></div>
   <input type="hidden" name="_csrf" value="{{ info.csrf }}">
   {% call form_field(t("failover.instance"), "instance_id") %}<select class="form-select" name="instance_id" required>{% for item in instances %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
-  {% call form_field(t("failover.target_node"), "node_id") %}<select class="form-select" name="node_id" required>{% for item in nodes if item.kind == 'awg' %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
+  {% call form_field(t("failover.target_node"), "node_id") %}<select class="form-select" name="node_id" required>{% for item in nodes if item.kind == 'awg' %}<option value="{{ item.id }}">{{ item.name }} - {{ item.backend_ip_effective or t('backend.source.missing') }} ({{ t('backend.source.' ~ item.backend_ip_source) }})</option>{% endfor %}</select>{% endcall %}
   <input type="hidden" name="confirm" value="yes">
   <div class="dialog-actions"><button type="submit" class="btn btn-primary">{{ t("failover.switch_now") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div>
 </form>{% endcall %}
@@ -73,13 +73,13 @@
 </form>{% endcall %}
 {% endif %}
 <section class="card">
-<div class="card-header"><h2 class="card-title">{{ t("failover.hop_links") }}</h2></div>
-{% call table_shell([t("failover.hop"), t("failover.instance")] + ([t("failover.action")] if can_admin else []), label=t("failover.hop_links")) %}
-{% for link in links %}<tr><td data-label="{{ t("failover.hop") }}">{{ link.hop }}</td><td data-label="{{ t("failover.instance") }}">{{ link.instance }}</td>{% if can_admin %}<td data-label="{{ t("failover.action") }}">
+<div class="card-header"><h2 class="card-title">{{ t("failover.hop_links") }}</h2></div><div class="card-body"><p class="text-secondary mb-0">{{ t('backend.readiness_hint') }}</p></div>
+{% call table_shell([t("failover.hop"), t("failover.instance"), t("backend.effective"), t("backend.readiness")] + ([t("failover.action")] if can_admin else []), label=t("failover.hop_links")) %}
+{% for link in links %}<tr><td data-label="{{ t("failover.hop") }}">{{ link.hop }}</td><td data-label="{{ t("failover.instance") }}">{{ link.instance }}</td><td data-label="{{ t('backend.effective') }}">{% if link.active_node_id %}<a href="/ui/nodes/{{ link.active_node_id }}">{{ link.active_node_name }}</a>{% endif %}<div><code>{{ link.backend_ip or '-' }}</code></div>{{ t('backend.source.' ~ link.backend_ip_source) }}</td><td data-label="{{ t('backend.readiness') }}">{{ badge(t('backend.ready') if link.ready else t('backend.' ~ link.reason), 'ok' if link.ready else 'warn') }}</td>{% if can_admin %}<td data-label="{{ t("failover.action") }}">
   <form method="post" action="/ui/failover/links/{{ link.hop_id }}/{{ link.instance_id }}/delete" data-confirm-form="Remove this hop link?" hx-boost="true" hx-target="body" hx-swap="innerHTML" data-toast-success="Hop link removed">
     <div class="form-errors error" role="alert"></div><input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="confirm" value="yes">{% call form_actions() %}<button type="submit" class="btn btn-outline-danger btn-sm">{{ t("common.delete") }}</button>{% endcall %}
   </form>
-</td>{% endif %}</tr>{% else %}<tr><td data-label="{{ t("failover.hop") }}" colspan="{{ 3 if can_admin else 2 }}">{{ empty_state("No hop links") }}</td></tr>{% endfor %}
+</td>{% endif %}</tr>{% else %}<tr><td data-label="{{ t("failover.hop") }}" colspan="{{ 5 if can_admin else 4 }}">{{ empty_state("No hop links") }}</td></tr>{% endfor %}
 {% endcall %}
 </section>
 

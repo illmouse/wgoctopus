@@ -51,6 +51,7 @@ from . import oidc as oidc_mod
 from . import service_users as users
 from . import setup as setup_mode
 from .alerts import AlertDispatcher, NotifyError, TelegramNotifier
+from .backend import backend_details, hop_link_details, validate_node_backends
 from .config import database_url
 from .crypto import Crypto
 from .db import make_engine, make_session_factory, upgrade_to_head
@@ -1212,7 +1213,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     def node(n, session):
         rev=session.get(NodeRevision,n.id); obs=session.get(NodeObserved,n.id)
         status=(app.state.reconciler.status().get(n.id) if app.state.reconciler else None)
-        return dict(id=n.id,name=n.name,ssh_host=n.ssh_host,ssh_port=n.ssh_port,ssh_user=n.ssh_user,
+        return dict(**backend_details(n),id=n.id,name=n.name,ssh_host=n.ssh_host,ssh_port=n.ssh_port,ssh_user=n.ssh_user,
                     ssh_public_key=n.ssh_public_key,
                     ssh_private_key_set=bool(n.ssh_private_key_enc), ssh_password_set=bool(n.ssh_password_enc),
                     ssh_key_id=n.ssh_key_id,
@@ -1796,6 +1797,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 n.provision_options = valid_options(v) if v is not None else None
             else:
                 setattr(n, k, v)
+        if set(body) & {"backend_ip", "ssh_host", "mgmt_mode", "hop_ip"}:
+            validate_node_backends(s, n)
         hop_ids = []
         if body:
             service.bump_revision(s,ident,cipher)
@@ -1803,7 +1806,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 service._bump_probe_runners(s,hop_id=ident,crypto=cipher)
             if n.kind == "awg":
                 service._bump_probe_runners(s,runner_node_id=ident,crypto=cipher)
-            if "backend_ip" in body:
+            if set(body) & {"backend_ip", "ssh_host", "mgmt_mode"}:
                 hop_ids = s.scalars(select(HopLink.hop_id).join(Placement, Placement.instance_id == HopLink.instance_id)
                                     .where(Placement.node_id == ident)).all()
                 for hop_id in hop_ids:
@@ -1818,15 +1821,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if not hop or hop.kind != "hop": raise HTTPException(404,"unknown hop")
         result=[]
         for link in s.scalars(select(HopLink).where(HopLink.hop_id==hop_id)).all():
-            instance=s.get(Instance,link.instance_id)
-            active=active_placement(s, instance.id)
-            backend=s.get(Node,active.node_id) if active else None
-            row=dict(instance_id=instance.id,name=instance.name,listen_port=instance.listen_port,
-                     active_node_id=active.node_id if active else None,active_node_name=backend.name if backend else None,
-                     backend_ip=backend.backend_ip if backend and backend.backend_ip else None)
-            if not active: row["reason"]="no_active_placement"
-            elif not backend.backend_ip: row["reason"]="backend_ip_missing"
-            result.append(row)
+            result.append(hop_link_details(s, hop_id, link.instance_id))
         return result
 
     @app.put("/v1/hops/{hop_id}/links/{instance_id}",dependencies=[Depends(auth)],status_code=204)
