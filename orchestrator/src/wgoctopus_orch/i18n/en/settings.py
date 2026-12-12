@@ -50,6 +50,7 @@ S = {
     "settings.save": "Save",
     "settings.save_group": "Save changes",
     "settings.discard": "Discard",
+    "settings.confirm_leave": "Discard unsaved settings changes and leave this page?",
     "settings.unsaved.one": "1 unsaved change",
     "settings.unsaved.many": "{n} unsaved changes",
     "settings.none": "(none)",

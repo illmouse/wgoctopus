@@ -785,6 +785,8 @@ addEventListener("resize", () => closeMenus());
   const bar = document.getElementById("settings-bar");
   const form = document.getElementById("settings-form");
   if (!bar || !form) return;
+  let dirty = false;
+  let leaving = false;
   const changed = (f) => {
     const o = f.dataset.orig;
     if (f.type === "checkbox") return f.checked !== (o !== undefined ? o === "1" : f.defaultChecked);
@@ -798,11 +800,47 @@ addEventListener("resize", () => closeMenus());
     fields().forEach((f) => { if (changed(f)) rows.add(f.closest("tr")); });
     form.querySelectorAll('input[name^="revert."]:not(:disabled)').forEach((h) => rows.add(h.closest("tr")));
     n = rows.size;
+    dirty = n > 0;
     form.querySelectorAll("tr.is-dirty").forEach((r) => { if (!rows.has(r)) r.classList.remove("is-dirty"); });
     rows.forEach((r) => r && r.classList.add("is-dirty"));
     bar.querySelector(".settings-bar-text").textContent = (n === 1 ? bar.dataset.one : bar.dataset.many).replace("{n}", n);
     bar.hidden = n === 0;
   };
+  window.addEventListener("beforeunload", (event) => {
+    if (!dirty || leaving) return;
+    event.preventDefault();
+    event.returnValue = "";
+  });
+  window.addEventListener("pageshow", () => { leaving = false; });
+  form.addEventListener("submit", (event) => {
+    leaving = true;
+    queueMicrotask(() => { if (event.defaultPrevented) leaving = false; });
+  });
+  document.addEventListener("click", (event) => {
+    const target = event.target.closest("a[href], [data-logout]");
+    if (!target || !dirty || leaving || event.defaultPrevented || event.button !== 0
+        || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (target.matches("a")) {
+      if (target.hasAttribute("download") || (target.target && target.target !== "_self")) return;
+      const url = new URL(target.href, location.href);
+      if (!["http:", "https:"].includes(url.protocol)) return;
+      if (url.origin === location.origin && url.pathname === location.pathname
+          && url.search === location.search && url.hash) return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const dialog = document.getElementById("confirm-dialog");
+    if (dialog.open) return;
+    dialog.querySelector("#confirm-question").textContent = form.dataset.confirmLeave;
+    // Escape and Close must not reuse a previous confirmation.
+    dialog.returnValue = "";
+    dialog.addEventListener("close", () => {
+      if (dialog.returnValue !== "confirm") return;
+      leaving = true;
+      target.click();
+    }, { once: true });
+    dialog.showModal();
+  }, true);
   const pending = (row) => row.querySelector('input[name^="revert."]');
   const edited = (e) => { // a manual edit cancels a pending revert on that row
     if (!form.contains(e.target)) return;

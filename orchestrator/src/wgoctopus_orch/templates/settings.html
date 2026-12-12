@@ -25,7 +25,7 @@
 {% for src in ("default", "db", "env", "file-env", "bootstrap") %}<dt class="col-sm-2">{{ badge(t("settings.source." ~ src), "info" if src in ("env", "file-env") else "muted") }}</dt><dd class="col-sm-10">{{ t("settings.legend." ~ src) }}</dd>{% endfor %}
 <dt class="col-sm-2">&#128274;</dt><dd class="col-sm-10 mb-0">{{ t("settings.legend.locked") }}</dd>
 </dl></div></section>
-<form id="settings-form" method="post" action="/ui/settings-group/{{ section }}" autocomplete="off"><input type="hidden" name="_csrf" value="{{ info.csrf }}">
+<form id="settings-form" data-confirm-leave="{{ t('settings.confirm_leave') }}" method="post" action="/ui/settings-group/{{ section }}" autocomplete="off"><input type="hidden" name="_csrf" value="{{ info.csrf }}">
 {% for group, items in groups.items() %}
 <section class="card"><div class="card-header"><h2 class="card-title">{{ t("settings.group." ~ group) }}</h2></div>
 {% call table_shell([t("settings.key"), t("settings.source"), t("settings.value")], label=t("settings.group." ~ group), caption=t("settings.group." ~ group), table_class="settings-table") %}
