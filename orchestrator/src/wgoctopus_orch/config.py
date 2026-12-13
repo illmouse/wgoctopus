@@ -100,7 +100,8 @@ class Settings:
     ssh_watchdog_interval: float = 30
     key_rotation_interval: float = 86400
     fail2ban_ignoreip: tuple[str, ...] = ()
-    ssh_default_key_id: int | None = None  # last: the golden test builds Settings positionally
+    ssh_default_key_id: int | None = None
+    telegram_message_thread_id: int | None = None
 
     @property
     def oidc_enabled(self):

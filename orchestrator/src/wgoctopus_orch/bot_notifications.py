@@ -64,7 +64,7 @@ def has_web_approval_evidence(session, request, *, before=timedelta(minutes=1),
                for event in events)
 
 
-def enqueue_access_approved(session, request, *, limit=None, language=None):
+def enqueue_decision(session, request, *, kind, limit=None, language=None):
     """Queue one approval message per request, atomically with the approval."""
     existing = _existing(session, request.id)
     if existing is not None:
@@ -74,7 +74,7 @@ def enqueue_access_approved(session, request, *, limit=None, language=None):
         tg_id=request.tg_id,
         username=request.username,
         language=language,
-        kind="access_approved",
+        kind=kind,
         payload={"limit": limit},
         status="pending",
         attempts=0,
@@ -91,6 +91,10 @@ def enqueue_access_approved(session, request, *, limit=None, language=None):
             return existing
         raise
     return row
+
+
+def enqueue_access_approved(session, request, *, limit=None, language=None):
+    return enqueue_decision(session, request, kind="access_approved", limit=limit, language=language)
 
 
 def claim(session, limit=1):

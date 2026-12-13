@@ -396,6 +396,15 @@ def _decide(session, id, status, admin_tg_id, admin_username, default_limit=3, i
                 user = session.scalar(select(BotUser).where(BotUser.tg_id == row.tg_id))
                 if not user: raise UserError("not_found", "user not found")
                 user.config_limit = row.requested_limit
+                if notify_telegram:
+                    bot_notifications.enqueue_decision(
+                        session, row, kind="limit_approved", limit=user.config_limit, language=user.language,
+                    )
+        elif row.type == "limit" and notify_telegram:
+            user = session.scalar(select(BotUser).where(BotUser.tg_id == row.tg_id))
+            bot_notifications.enqueue_decision(
+                session, row, kind="limit_declined", language=user.language if user else None,
+            )
         service._event(session, "request." + status, str(row.id))
         session.refresh(row)
         return row
@@ -407,8 +416,8 @@ def approve_request(session, id, admin_tg_id, admin_username, default_limit=3, i
                    notify_telegram)
 
 
-def decline_request(session, id, admin_tg_id, admin_username):
-    return _decide(session, id, "declined", admin_tg_id, admin_username)
+def decline_request(session, id, admin_tg_id, admin_username, notify_telegram=True):
+    return _decide(session, id, "declined", admin_tg_id, admin_username, notify_telegram=notify_telegram)
 
 
 def create_device(session, username, name, instance_id, *, crypto=None, admin_bypass=False):

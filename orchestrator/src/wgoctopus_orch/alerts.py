@@ -25,10 +25,11 @@ class NotifyError(Exception):
 
 
 class TelegramNotifier:
-    def __init__(self, token: str, chat_id: str, *, api_base: str = "https://api.telegram.org", timeout: float = 10, client=None):
+    def __init__(self, token: str, chat_id: str, *, api_base: str = "https://api.telegram.org", timeout: float = 10, client=None, message_thread_id: int | None = None):
         self._token, self.chat_id = token, chat_id
         self.chat_ids = [value.strip() for value in chat_id.split(",")]
         self.api_base, self.timeout, self.client = api_base.rstrip("/"), timeout, client
+        self.message_thread_id = message_thread_id
 
     def __repr__(self):
         return f"TelegramNotifier(chat_id={self.chat_id!r})"
@@ -38,6 +39,8 @@ class TelegramNotifier:
     async def send(self, text: str, *, buttons: list[list[tuple[str, str]]] | None = None) -> None:
         url = f"{self.api_base}/bot{self._token}/sendMessage"
         payload = {"text": text[:4000], "disable_web_page_preview": True}
+        if self.message_thread_id is not None:
+            payload["message_thread_id"] = self.message_thread_id
         if buttons:
             payload["reply_markup"] = {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row] for row in buttons]}
         failures = []

@@ -582,7 +582,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             elif alert_settings.alerts_enabled:
                 app.state.alerts = AlertDispatcher(sessions, notifier or TelegramNotifier(
                     alert_settings.telegram_token, alert_settings.telegram_chat_id,
-                    api_base=alert_settings.telegram_api_base), delay_seconds=alert_settings.alert_delay_seconds,
+                    api_base=alert_settings.telegram_api_base,
+                    message_thread_id=alert_settings.telegram_message_thread_id), delay_seconds=alert_settings.alert_delay_seconds,
                     max_per_minute=alert_settings.alert_max_per_minute, poll_seconds=alert_settings.alert_poll_seconds,
                     kinds=alert_settings.alert_kinds, buttons_enabled=(alert_settings.telegram_buttons_enabled or alert_settings.telegram_failover_buttons) and alert_settings.alerts_enabled)
             else:
@@ -2516,7 +2517,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @app.post("/v1/requests/{ident}/decline", dependencies=[Depends(auth)])
     def decline_request(ident: int, body: DecisionIn, s: Session = Depends(db)):
-        return request_json(user_call(users.decline_request,s,ident,body.admin_tg_id,body.admin_username))
+        return request_json(user_call(users.decline_request,s,ident,body.admin_tg_id,body.admin_username,
+                                      body.admin_tg_id is None))
 
     @app.put("/v1/requests/{ident}/refs", dependencies=[Depends(auth)])
     def request_refs(ident: int, body: RefsIn, s: Session = Depends(db)):

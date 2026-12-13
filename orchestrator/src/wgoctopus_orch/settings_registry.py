@@ -155,6 +155,12 @@ def _chat_id(raw):
     return ",".join(chat_ids)
 
 
+def _message_thread_id(raw):
+    if not raw.strip():
+        return None
+    return _positive_int("WGOCTOPUS_TELEGRAM_MESSAGE_THREAD_ID")(raw)
+
+
 def _alert_kinds(raw):
     kinds = tuple(k.strip() for k in raw.split(",") if k.strip()) or None
     from .alerts import RULES
@@ -244,6 +250,8 @@ SPECS: tuple[Spec, ...] = (
     _s("telegram_token", "str", None, parse=_str, cls="S", group="telegram", secret=True,
        file_env="WGOCTOPUS_TELEGRAM_TOKEN_FILE", description="Telegram bot token."),
     _s("telegram_chat_id", "str", None, parse=_chat_id, cls="B", group="telegram", description="Telegram chat IDs."),
+    _s("telegram_message_thread_id", "int", None, parse=_message_thread_id, cls="B", group="telegram",
+       description="Optional Telegram topic ID."),
     _s("telegram_api_base", "str", "https://api.telegram.org", parse=_str, cls="B", group="telegram"),
     _s("alerts_enabled", "enum", "auto", parse=_enum("WGOCTOPUS_ALERTS_ENABLED", _AUTO,
        "WGOCTOPUS_ALERTS_ENABLED must be auto, true, or false", lower=True),
@@ -333,7 +341,7 @@ LIMITS = {
     "reconcile_max_backoff": (1, None), "reconcile_blocked_recheck": (1, None), "reconcile_node_timeout": (1, None),
     "scrape_timeout": (1, None), "probe_stale_seconds": (1, None), "probe_grace_seconds": (0, None),
     "alert_delay_seconds": (0, None), "alert_max_per_minute": (1, None), "alert_poll_seconds": (1, None),
-    "telegram_poll_timeout": (1, 50), "pull_login_timeout": (1, None), "web_session_ttl": (60, None),
+    "telegram_message_thread_id": (1, None), "telegram_poll_timeout": (1, 50), "pull_login_timeout": (1, None), "web_session_ttl": (60, None),
     "web_session_idle": (60, None), "stats_retention_days": (1, None), "revision_history_keep": (1, None),
     "ssh_keepalive_interval": (0, None), "ssh_keepalive_count": (1, None), "ssh_watchdog_interval": (0, None),
     "key_rotation_interval": (0, None), "ssh_default_key_id": (1, None), "api_port": (1, 65535),
@@ -347,7 +355,7 @@ CHOICES = {
 
 # Read once at startup (constructor-captured or route-definition-time); a change applies after a restart.
 _STARTUP_CAPTURED = frozenset({
-    "telegram_token", "telegram_chat_id", "telegram_api_base", "telegram_poll_timeout",
+    "telegram_token", "telegram_chat_id", "telegram_message_thread_id", "telegram_api_base", "telegram_poll_timeout",
     "alerts_enabled", "alert_delay_seconds", "alert_max_per_minute", "alert_poll_seconds", "alert_kinds",
     "telegram_buttons", "telegram_failover_buttons",  # AlertDispatcher / TelegramBot
 })

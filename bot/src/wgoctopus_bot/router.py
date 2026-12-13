@@ -580,6 +580,7 @@ async def handle_input(
     api: Any,
     text: str,
     config: Config | Any,
+    send: SendCallback | None = None,
 ) -> Result:
     """Validate and apply a prompted input."""
     try:
@@ -615,7 +616,7 @@ async def handle_input(
             current = int(user.get("config_limit", 3))
             if requested < -1 or requested == current:
                 return Toast(t(actor.lang, "limit_invalid"))
-            await api.create_request(
+            request = await api.create_request(
                 type="limit",
                 tg_id=actor.tg_id,
                 username=actor.username,
@@ -623,6 +624,11 @@ async def handle_input(
                 last_name=None,
                 requested_limit=requested,
             )
+            if send is not None:
+                try:
+                    await _notify_admins(api, request, send)
+                except (ApiError, httpx.HTTPError, OSError):
+                    pass
             return Toast(t(actor.lang, "request_sent"))
     except PermissionError:
         return Toast(t(actor.lang, "forbidden"), alert=True)

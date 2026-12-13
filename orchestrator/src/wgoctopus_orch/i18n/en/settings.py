@@ -100,6 +100,7 @@ S = {
     "settings.help.probe_grace_seconds": 'Grace period before a probe that stopped reporting is treated as down.',
     "settings.help.telegram_token": 'Telegram bot token used to send alerts and receive button callbacks. Stored encrypted; never shown.',
     "settings.help.telegram_chat_id": 'Telegram chat id(s) that receive alerts. Several ids can be separated by commas.',
+    "settings.help.telegram_message_thread_id": 'Optional topic ID for a Telegram forum group. Leave blank to send without a topic.',
     "settings.help.telegram_api_base": 'Base URL of the Telegram Bot API (change only for a self-hosted Bot API server).',
     "settings.help.alerts_enabled": 'Sends Telegram notifications for fleet events (node unreachable/recovered/blocked/drift, probe down/up, instance switched, reconcile errors and failover events) to the configured chat. auto: on when both the Telegram token and chat id are set; true: always on, requires token and chat id; false: off.',
     "settings.help.alert_delay_seconds": 'How long a node.unreachable or probe.down alert is held back; if the matching recovery arrives within this time both are dropped (flap suppression).',

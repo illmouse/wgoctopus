@@ -64,6 +64,8 @@ def _validate(spec: Spec, value):
         raise ValueError(f"{spec.key} requires a value; use delete_value to reset it")
     raw = to_raw(value)
     parsed = spec.parse(raw) if spec.parse else raw
+    if spec.key == "telegram_message_thread_id" and parsed is None:
+        return ""
     bounds = RANGES.get(spec.key)
     if bounds and not bounds[0] <= parsed <= bounds[1]:
         raise ValueError(f"{spec.key} must be between {bounds[0]} and {bounds[1]}")

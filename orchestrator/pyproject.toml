@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wgoctopus-orch"
-version = "0.1.2"
+version = "0.1.3"
 requires-python = ">=3.12"
 dependencies = ["sqlalchemy>=2", "alembic", "cryptography", "jsonschema", "asyncssh[bcrypt]", "httpx", "fastapi", "uvicorn", "pyyaml", "pyjwt", "jinja2", "python-multipart", "qrcode>=7.4"]
 

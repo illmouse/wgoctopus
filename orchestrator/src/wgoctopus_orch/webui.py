@@ -2334,7 +2334,12 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         form = await form_data(request)
         if not valid_csrf(request, info, form):
             return Response(status_code=403, headers=SECURITY_HEADERS)
-        posted = parse_qs((await request.body()).decode("utf-8", "replace"))
+        body = (await request.body()).decode("utf-8", "replace")
+        posted = parse_qs(body)
+        # Preserve a deliberately cleared topic ID without changing other fields.
+        thread = parse_qs(body, keep_blank_values=True).get("v.telegram_message_thread_id")
+        if thread is not None:
+            posted["v.telegram_message_thread_id"] = thread
         has_access = lambda: allow_no_auth or api_tokens.has_tokens(env_token(), sessions)
         errors, status, todo = {}, 200, []
         reverts = [it["key"] for it in settings_api.list_items(live)

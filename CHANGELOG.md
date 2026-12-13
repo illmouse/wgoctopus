@@ -4,6 +4,17 @@ Notable changes are documented using [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-13
+
+### Added
+
+- Notify administrators when a Telegram user requests a limit change, and notify the requester of WebUI approval or decline.
+- Support an optional Telegram topic using `telegram_message_thread_id` for orchestrator Telegram alerts. Configure it through Settings or `WGOCTOPUS_TELEGRAM_MESSAGE_THREAD_ID`; leave it blank to disable topic routing. Changes require an orchestrator restart.
+
+### Upgrade
+
+- Upgrade the bot before the orchestrator: older bots misclassify the new notification types. No database migration is expected.
+
 ## [0.1.2] - 2026-12-13
 
 ### Fixed

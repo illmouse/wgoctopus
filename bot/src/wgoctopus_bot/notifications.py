@@ -14,8 +14,8 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, Forbidden, TelegramError
 
 from .api import ApiError
-from .i18n import lang_from_code
-from .screens import registration_done_screen
+from .i18n import lang_from_code, t
+from .screens import Screen, registration_done_screen
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,17 @@ async def deliver_once(api, bot, limit: int = 1) -> int:
     for row in await api.claim_notifications(limit=limit):
         language = lang_from_code(row.get("language"))
         payload = row.get("payload") or {}
-        screen = registration_done_screen(language, payload.get("limit"))
+        kind = row.get("kind", "access_approved")
+        if kind == "access_approved":
+            screen = registration_done_screen(language, payload.get("limit"))
+        elif kind == "limit_approved":
+            screen = Screen(t(language, "limit_approved", limit=payload.get("limit")), [])
+        elif kind == "limit_declined":
+            screen = Screen(t(language, "declined"), [])
+        else:
+            await _ack(api, row["id"], attempts=int(row["attempts"]), ok=False,
+                       error="unknown notification kind", permanent=True)
+            continue
         try:
             await bot.send_message(
                 int(row["tg_id"]), screen.text, parse_mode="HTML", reply_markup=_markup(screen),

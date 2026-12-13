@@ -319,7 +319,8 @@ async def text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     pending = context.user_data.pop("input", None)
     if pending:
         kind, payload = pending
-        await render(await handle_input(kind, payload, actor, api, message.text, config), update, context)
+        await render(await handle_input(kind, payload, actor, api, message.text, config,
+                                  lambda tg_id, screen: send_admin(context, tg_id, screen)), update, context)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
