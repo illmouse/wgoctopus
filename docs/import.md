@@ -32,6 +32,13 @@ committing. The importer does not import nodes, placements, observed state,
 or runtime configuration. It does not place instances on nodes. Place the
 instance explicitly after import and before cutover.
 
+wg-easy migration is IPv4-only: IPv6 addresses and routes are not migrated.
+Client J/I, MTU and supported 3.x parameters inherit per-peer values, then
+legacy user defaults, then interface values. DNS, allowed IPs and keepalive
+per-client overrides are not imported and are reported as warnings. Existing
+imports must be recreated from the backup to recover lost client overrides.
+Import users before peers when using the legacy bot database.
+
 ## Import a wg-easy database in the web UI
 
 Administrators can import a `wg-easy.db` file from the **Instances** page

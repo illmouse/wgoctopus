@@ -727,13 +727,15 @@ def render_client_config(session: Session, peer_id, endpoint_host=None, *, dns=N
         raise ValueError("endpoint_host is required")
     dns = instance.client_dns if dns is None else dns
     c = _crypto(crypto)
-    o = instance.obfuscation
+    o = {**instance.obfuscation, **(instance.client_defaults or {}),
+         **(peer.client_overrides or {})}
     lines = ["[Interface]", f"PrivateKey = {c.decrypt(peer.private_key_enc)}",
              f"Address = {peer.allowed_ip}/32" if ":" not in peer.allowed_ip else f"Address = {peer.allowed_ip}/128"]
     if dns:
         lines.append(f"DNS = {dns}")
-    if instance.mtu is not None:
-        lines.append(f"MTU = {instance.mtu}")
+    mtu = o.get("mtu", instance.mtu)
+    if mtu is not None:
+        lines.append(f"MTU = {mtu}")
     names = {"jc": "Jc", "jmin": "Jmin", "jmax": "Jmax", **{f"s{i}": f"S{i}" for i in range(1, 5)},
              **{f"h{i}": f"H{i}" for i in range(1, 5)}, **{f"i{i}": f"I{i}" for i in range(1, 6)}}
     lines.extend(f"{label} = {o[key]}" for key, label in names.items() if key in o and o[key] != "")
@@ -742,7 +744,10 @@ def render_client_config(session: Session, peer_id, endpoint_host=None, *, dns=N
                     "reject_after_time": "RejectAfterTime", "keepalive_timeout": "KeepaliveTimeout",
                     "max_handshake_attempts": "MaxHandshakeAttempts"}
     lines.extend(f"{label} = {o[key]}" for key, label in config_names.items() if key in o and o[key] != "")
-    if o.get("random_trailers") or o.get("disable_cookies"):
+    if o.get("random_trailers") or o.get("disable_cookies") or (
+        (instance.client_defaults or peer.client_overrides) and
+        ("random_trailers" in o or "disable_cookies" in o)
+    ):
         lines.extend((f"RandomTrailers = {int(bool(o.get('random_trailers')))}",
                       f"DisableCookies = {int(bool(o.get('disable_cookies')))}"))
     lines.extend(["", "[Peer]", f"PublicKey = {instance.public_key}"])

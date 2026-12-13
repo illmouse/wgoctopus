@@ -18,3 +18,12 @@ The existing branch/PR image workflows continue independently. The release workf
 ## Failure recovery
 
 Image publication and `latest` updates are not atomic across registries or components. A failed run can leave version or latest tags partially updated; do not promote them. Inspect the failed job and registry, then rerun the same workflow after correcting transient infrastructure/permissions. A successful existing release is never overwritten; use a new version for subsequent changes. If source changes are necessary, create a new release commit and version/tag rather than moving an existing tag. Compare the attached digests before GitOps promotion.
+
+## 0.1.1 schema upgrade and rollback
+
+Migration `0031_client_parameters` adds client defaults and peer overrides.
+Back up the database before upgrading. Downgrading drops these columns and
+loses their data; rolling back to 0.1.0 requires restoring a compatible
+pre-upgrade database backup, or accepting that loss. Previously imported
+instances must be reimported to recover legacy values. wg-easy migration is
+IPv4-only; inspect its warnings before cutover.

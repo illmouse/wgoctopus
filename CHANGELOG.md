@@ -4,6 +4,16 @@ Notable changes are documented using [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-13
+
+### Fixed
+
+- Preserve wg-easy IPv4 client AWG defaults and per-peer overrides in generated configurations without changing server settings.
+
+### Upgrade
+
+- Upgrade the database to migration `0031_client_parameters`. Downgrading the schema discards imported client defaults and overrides; restore a matching database backup when rolling back.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

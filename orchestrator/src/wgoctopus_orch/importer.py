@@ -53,6 +53,7 @@ class ParsedPeer:
     allowed_ip: str
     enabled: bool
     owner: str | None
+    client_overrides: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -71,6 +72,7 @@ class ParsedInstance:
     peers: list[ParsedPeer] = field(default_factory=list)
     warnings: list[Warning] = field(default_factory=list)
     awg_version: str = "2.0"
+    client_defaults: dict[str, Any] = field(default_factory=dict)
 
 
 class ImportFailure(ValueError):
@@ -312,6 +314,30 @@ def _count_warnings(warnings: list[Warning]) -> list[Warning]:
     return [Warning(code, count) for code, count in sorted(counts.items())]
 
 
+# Client-specific values inherit from user defaults, then the interface.
+_CLIENT_FIELDS = {
+    "j_c": "jc", "j_min": "jmin", "j_max": "jmax",
+    **{f"i{i}": f"i{i}" for i in range(1, 6)},
+    "mtu": "mtu", "content_padding_addition": "content_padding_addition",
+    "rekey_after_time": "rekey_after_time", "rekey_timeout": "rekey_timeout",
+    "reject_after_time": "reject_after_time", "keepalive_timeout": "keepalive_timeout",
+    "max_handshake_attempts": "max_handshake_attempts", "disable_cookies": "disable_cookies",
+}
+
+
+def _client_fields(row: dict, prefix: str = "") -> dict[str, Any]:
+    result = {}
+    for source, target in _CLIENT_FIELDS.items():
+        value = row.get(prefix + source)
+        if value is not None:
+            if target == "disable_cookies":
+                if type(value) not in (int, bool) or value not in (0, 1):
+                    raise ImportFailure("INVALID_CLIENT_BOOLEAN")
+                value = bool(value)
+            result[target] = value
+    return result
+
+
 def parse_wgeasy(source_dir: str | Path, bot_db: str | Path | None = None) -> ParsedInstance:
     """Parse a wg-easy backup directory opened strictly read-only."""
     return parse_wgeasy_db(Path(source_dir) / "wg-easy.db", bot_db)
@@ -367,14 +393,10 @@ def parse_wgeasy_db(path: str | Path, bot_db: str | Path | None = None) -> Parse
         for client in client_rows:
             if any(client.get(key) is not None for key in ("persistent_keepalive", "dns", "allowed_ips")):
                 warnings.append(Warning("CLIENT_OVERRIDES_IGNORED", 1))
-            if any(client.get(f"i{i}") for i in range(1, 6)) or any(
-                client.get(key) is not None for key in ("j_c", "j_min", "j_max")
-            ):
-                warnings.append(Warning("CLIENT_CPS_IGNORED", 1))
             peers.append(ParsedPeer(str(client.get("name", "")), client["public_key"],
                                     client.get("private_key"), client.get("pre_shared_key"),
                                     str(client.get("ipv4_address", "")).split("/", 1)[0],
-                                    _bool(client.get("enabled")), None))
+                                    _bool(client.get("enabled")), None, _client_fields(client)))
         if bot_db is not None:
             owners: dict[str, str] = {}
             with sqlite3.connect(f"file:{Path(bot_db).resolve()}?mode=ro", uri=True) as bot:
@@ -399,7 +421,8 @@ def parse_wgeasy_db(path: str | Path, bot_db: str | Path | None = None) -> Parse
                               client_keepalive=_int_or_none(user.get("default_persistent_keepalive")),
                               client_allowed_ips=_split_list(user.get("default_allowed_ips")),
                               peers=peers, warnings=_count_warnings(warnings),
-                              awg_version=_detect_awg_version(obf))
+                              awg_version=_detect_awg_version(obf),
+                              client_defaults=_client_fields(user, "default_"))
     except ImportFailure:
         raise
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, StopIteration, OverflowError):
@@ -409,9 +432,50 @@ def parse_wgeasy_db(path: str | Path, bot_db: str | Path | None = None) -> Parse
             conn.close()
 
 
+def _validate_client_parameters(parsed: ParsedInstance) -> list[Problem]:
+    findings: list[Problem] = []
+    layers = [("client_defaults", parsed.client_defaults)]
+    layers.extend((f"peers[{i}].client_overrides", p.client_overrides)
+                  for i, p in enumerate(parsed.peers))
+    for path, values in layers:
+        if not isinstance(values, dict):
+            findings.append(Problem("INVALID_CLIENT_PARAMETERS", path))
+            continue
+        for key, value in values.items():
+            valid = key in _CLIENT_FIELDS.values()
+            if key in ("jc", "jmin", "jmax", "mtu"):
+                valid = valid and type(value) is int and 0 <= value <= 65535
+                if key == "mtu":
+                    valid = valid and value >= 68
+            elif key == "disable_cookies":
+                valid = type(value) is bool
+            else:
+                valid = valid and isinstance(value, str) and not any(
+                    ord(c) < 32 or ord(c) == 127 for c in value)
+            if not valid:
+                findings.append(Problem("INVALID_CLIENT_PARAMETERS", path))
+    if findings:
+        return findings
+    defaults = {**parsed.obfuscation, **parsed.client_defaults}
+    effective = [("client_defaults", defaults)]
+    effective.extend((f"peers[{i}].client_overrides", {**defaults, **p.client_overrides})
+                     for i, p in enumerate(parsed.peers))
+    for path, values in effective:
+        cps = {f"i{i}": str(values.get(f"i{i}", "")) for i in range(1, 6)}
+        if validate_cps_chain(cps) or any("<c>" in v for v in cps.values()):
+            findings.append(Problem("INVALID_CLIENT_CPS", path))
+        if validate_3x_fields(values):
+            findings.append(Problem("INVALID_CLIENT_3X_FIELD", path))
+        low, high = values.get("jmin"), values.get("jmax")
+        if type(low) is int and type(high) is int and low > high:
+            findings.append(Problem("INVALID_CLIENT_J_RANGE", path))
+    return findings
+
+
 def validate_parsed(parsed: ParsedInstance) -> list[Problem]:
     """Return all validation findings without including imported values."""
     result: list[Problem] = []
+    result.extend(_validate_client_parameters(parsed))
     obf = parsed.obfuscation
     for key, value in obf.items():
         if isinstance(value, str) and "<c>" in value:
@@ -548,11 +612,15 @@ def apply_parsed(session, parsed: ParsedInstance, name: str, crypto: Crypto) -> 
         client_allowed_ips=", ".join(parsed.client_allowed_ips) if parsed.client_allowed_ips else None,
         crypto=crypto, awg_version=parsed.awg_version,
     )
+    instance.client_defaults = parsed.client_defaults or None
+    session.flush()
     for peer in parsed.peers:
-        service.import_peer(session, instance.id, peer.name, public_key=peer.public_key,
+        imported_peer = service.import_peer(session, instance.id, peer.name, public_key=peer.public_key,
                             private_key=peer.private_key, preshared_key=peer.preshared_key,
                             allowed_ip=peer.allowed_ip, enabled=peer.enabled,
                             owner=peer.owner, crypto=crypto)
+        imported_peer.client_overrides = peer.client_overrides or None
+    session.flush()
     return instance
 
 
