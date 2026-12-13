@@ -39,7 +39,7 @@ edge IDs reconnect after active-node switches using Cytoscape `move`.
 The card uses Tabler 1.7.5, shared typography, theme tokens and translated text.
 The 44px controls select an instance, refresh, zoom, fit and pause.
 Selection highlights configured routes without hiding other instances. Nodes
-can be dragged; the background supports pan and wheel zoom. Readable flow places independent routes in columns. Selection and unchanged polling preserve positions. Mobile exposes a pannable slice rather than shrinking labels to fit.
+can be dragged; the background supports pan and wheel zoom. Readable flow places independent routes in columns. Standby-only AWG nodes occupy an upper band; an AWG active for any instance remains in the main flow, and unplaced nodes stay outside the standby band. Selection and unchanged polling preserve positions, including manual drags. Curved standby memberships do not indicate forwarding; crossings cannot generally be eliminated. Mobile exposes a pannable slice rather than shrinking labels to fit.
 
 The graph is outside the dashboard's ten-second status fragment. Fragment swaps
 preserve graph state. The paired status focus guard uses the external HTMX
@@ -87,7 +87,7 @@ The main browser harness mutates only synthetic records and checks real
 create/delete/refresh, active switches, selection, configured motion, pause and
 reduced motion, status-fragment isolation, pan/zoom, cleanup/remount, polling,
 backoff, timeout, logout, denial and disposal. It captures desktop/mobile,
-light/dark and no-JavaScript views.
+light/dark and no-JavaScript views. The synthetic fixture includes shared and single-instance standby-only nodes, mixed active/standby nodes and unplaced nodes; browser assertions cover band bounds, a one-reserve case and a representative ingress-hop clearance.
 
 Visibility and persisted restoration checks simulate browser events; they do
 not prove OS backgrounding or real back/forward-cache admission. These tests

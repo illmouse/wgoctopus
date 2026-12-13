@@ -31,8 +31,60 @@ fs.mkdirSync(evidence, { recursive: true });
       const c = document.querySelector('[data-topology-canvas]')._cyreg.cy;
       return { nodes:c.nodes().map(n => ({...n.data(), x:n.position('x')})), edges:c.edges().map(e => e.data()) };
     });
+    // Check full label bounds, shared physical identity, and manual positions.
+    const band = await page.evaluate(() => {
+      const cy = document.querySelector('[data-topology-canvas]')._cyreg.cy;
+      const reserves = cy.nodes().filter(n => n.data('label').startsWith('Mock reserve'));
+      const main = cy.nodes().difference(reserves);
+      return { reserves: reserves.map(n => ({id:n.id(), bounds:n.boundingBox({includeLabels:true})})),
+        main: main.map(n => ({id:n.id(), label:n.data('label'), bounds:n.boundingBox({includeLabels:true})})),
+        edges: cy.edges().filter(e => e.data('kind') === 'placement').map(e => ({target:e.target().id(), instance:e.data('instance_id')})) };
+    });
+    // The first instance has two ingress hops; its reserve curve must avoid them.
+    const curve = await page.evaluate(id => {
+      const cy = document.querySelector('[data-topology-canvas]')._cyreg.cy;
+      const edge = cy.edges().filter(e => e.data('kind') === 'placement' && e.data('instance_id') === 1 && e.target().id() === id).first();
+      return {a:edge.source().position(), b:edge.target().position(), points:edge.controlPoints(),
+        hops:cy.nodes().filter(n => n.data('node_kind') === 'hop' && !n.data('globally_unassigned')).map(n => n.position())};
+    }, band.reserves[0].id);
+    assert.equal(curve.points.length, 1);
+    for (let i = 0; i <= 100; i++) {
+      const t = i / 100, p = curve.points[0];
+      const x = (1-t)**2*curve.a.x + 2*(1-t)*t*p.x + t*t*curve.b.x;
+      const y = (1-t)**2*curve.a.y + 2*(1-t)*t*p.y + t*t*curve.b.y;
+      for (const hop of curve.hops) assert(Math.hypot(x-hop.x, y-hop.y) > 40, 'reserve curve crosses ingress hop');
+    }
+    assert.equal(band.reserves.length, 2);
+    assert.equal(new Set(band.reserves.map(n => n.id)).size, 2);
+    assert.equal(band.edges.filter(e => e.target === band.reserves[0].id).length, 3);
+    assert.equal(band.edges.filter(e => e.target === band.reserves[1].id).length, 1);
+    assert(band.main.some(n => n.label === 'Unplaced AWG'));
+    assert(band.main.some(n => n.label === 'Mock AWG 1'));
+    for (const reserve of band.reserves) for (const node of band.main)
+      assert(reserve.bounds.y2 + 20 <= node.bounds.y1, `${reserve.id} overlaps main ${node.id}`);
+    const positions = () => page.evaluate(() => document.querySelector('[data-topology-canvas]')._cyreg.cy.nodes().map(n => [n.id(), n.position()]));
+    await page.evaluate(id => { document.querySelector('[data-topology-canvas]')._cyreg.cy.$id(id).position({x:777, y:42}); }, band.reserves[0].id);
+    const manual = await positions();
+    await page.selectOption('#topology-instance', '2'); await refresh();
+    assert.deepEqual(await positions(), manual, 'focus and unchanged refresh preserve manual positions');
+    await page.selectOption('#topology-instance', '1');
+    await page.reload(); await ready();
+    // Remove one reserve from a synthetic snapshot to exercise the one-node band.
+    const single = await (await context.request.get(base + '/ui/topology/snapshot')).json();
+    const removed = band.reserves[1].id;
+    const removedNode = Number(removed.split(':')[1]);
+    single.instances.forEach(i => { i.placements = i.placements.filter(p => p.node_id !== removedNode); });
+    single.elements = single.elements.filter(e => e.data.id !== removed && e.data.target !== removed && e.data.source !== removed);
+    await page.route('**/ui/topology/snapshot', route => route.fulfill({json:single}));
+    await refresh();
+    const singleBounds = await page.evaluate(id => {
+      const cy = document.querySelector('[data-topology-canvas]')._cyreg.cy;
+      return {upper:cy.$id(id).boundingBox({includeLabels:true}), main:cy.nodes().filter(n => n.id() !== id).map(n => n.boundingBox({includeLabels:true}))};
+    }, band.reserves[0].id);
+    assert(singleBounds.main.every(b => singleBounds.upper.y2 + 20 <= b.y1));
+    await page.unroute('**/ui/topology/snapshot'); await refresh();
     assert(!initial.nodes.some(n => n.kind === 'endpoint'));
-    assert.equal(initial.nodes.filter(n => n.kind === 'physical').length, 7);
+    assert.equal(initial.nodes.filter(n => n.kind === 'physical').length, 9);
     for (const n of initial.nodes) assert(n.icon.startsWith('/static/topology-icon-'));
     for (const e of initial.edges) {
       const source = initial.nodes.find(n => n.id === e.source), target = initial.nodes.find(n => n.id === e.target);
@@ -57,7 +109,7 @@ fs.mkdirSync(evidence, { recursive: true });
     assert.equal(await page.locator('[data-topology-fallback]').isVisible(), false);
     assert.equal(await page.locator('#status [data-topology]').count(), 0);
     assert.equal(await page.locator('a[href="/ui/topology"]').count(), 0);
-    assert.equal((await graph()).nodes, 13); assert.equal((await graph()).canvases, 3);
+    assert.equal((await graph()).nodes, 15); assert.equal((await graph()).canvases, 3);
     assert((await graph()).moving.every(e => e.instance_id === 1 && (e.kind === 'endpoint_target' || e.forwarding === true || e.kind === 'internet')));
     assert((await graph()).edges.some(e => e.kind === 'placement' && e.display_label.startsWith('Standby ') && e.forwarding === false));
     // Focus must not turn a standby membership into a forwarding route.
@@ -158,11 +210,11 @@ fs.mkdirSync(evidence, { recursive: true });
     assert.equal(created.status(), 303);
     const id = created.headers().location.split('/').pop();
     await refresh(); await page.selectOption('#topology-instance', id);
-    assert.equal((await graph()).nodes, 14);
+    assert.equal((await graph()).nodes, 16);
     assert.equal((await admin.request.post(base + `/ui/instances/${id}/delete`, { headers, form: { confirm: 'yes' }, maxRedirects: 0 })).status(), 303);
     await page.evaluate(() => document.querySelector('[data-topology-action=refresh]').click());
     await page.waitForFunction(() => !document.querySelector('[data-topology-status]').textContent.includes('Refreshing snapshot.'));
-    assert.equal(await page.locator('#topology-instance').inputValue(), '1'); assert.equal((await graph()).nodes, 13);
+    assert.equal(await page.locator('#topology-instance').inputValue(), '1'); assert.equal((await graph()).nodes, 15);
     // HTMX swap lifecycle: real HTMX cleanup/load, repeat without adding scripts or globals.
     for (let n = 0; n < 3; n++) {
       await page.evaluate(async () => { await htmx.ajax('GET', '/ui/instances', { target: 'main', select: 'main > *', swap: 'innerHTML' }); });
@@ -174,8 +226,11 @@ fs.mkdirSync(evidence, { recursive: true });
     await page.clock.install();
     await page.reload(); await ready();
     let requests = 0, release;
+    await page.evaluate(id => { document.querySelector('[data-topology-canvas]')._cyreg.cy.$id(id).position({x:777, y:42}); }, band.reserves[0].id);
+    const beforePoll = await positions();
     await page.clock.runFor(15100);
     await page.waitForFunction(() => !document.querySelector('[data-topology-status]').textContent.includes('Refreshing snapshot.'));
+    assert.deepEqual(await positions(), beforePoll, 'unchanged scheduled poll preserves manual positions');
     const snapshot = await (await context.request.get(base + '/ui/topology/snapshot')).json();
     await page.route('**/ui/topology/snapshot', async route => { requests++; await new Promise(resolve => release = resolve); await route.fulfill({ json: snapshot }); });
     await page.locator('[data-topology-action=refresh]').click();

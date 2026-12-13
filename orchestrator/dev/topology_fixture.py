@@ -45,6 +45,7 @@ with sessions.begin() as s:
     webauth.create_account(s, 'fixture-admin', 'synthetic-only-password', 'admin')
     webauth.create_account(s, 'fixture-viewer', 'synthetic-only-password', 'viewer')
     nodes = [service.create_node(s, f'Mock AWG {i}', f'192.0.2.{10+i}', 'mock', crypto=crypto) for i in range(3)]
+    reserves = [service.create_node(s, f'Mock reserve {i}', f'192.0.2.{30+i}', 'mock', crypto=crypto) for i in range(2)]
     for i, node in enumerate(nodes):
         node.backend_ip = f'198.51.100.{10+i}'
         node.snat_ip = f'203.0.113.{40+i}' if i < 2 else None
@@ -56,6 +57,9 @@ with sessions.begin() as s:
         instance = service.create_instance(s, f'wg{i}', 12000+i, f'10.10.{i}.1/24', crypto=crypto)
         instance.snat_ip = f'203.0.113.{50+i}' if i < 2 else None
         service.place(s, instance.id, nodes[i].id, crypto=crypto)
+        service.place(s, instance.id, reserves[0].id, role='standby', crypto=crypto)
+        if i == 0:
+            service.place(s, instance.id, reserves[1].id, role='standby', crypto=crypto)
         if i < 2:
             service.place(s, instance.id, nodes[(i+1)%3].id, role='standby', crypto=crypto)
             service.create_hop_link(s, hops[0].id, instance.id, crypto=crypto)

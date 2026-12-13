@@ -128,7 +128,12 @@
     }
     function readableLayout() {
         // Independent hops share a column; no serial chain is inferred.
-        const rows = new Map(model.instances.map((i, index) => [i.id, index * 190]));
+        const active = new Set(model.instances.map(i => i.active_node_id));
+        const reserves = new Set(model.instances.flatMap(i => i.placements.filter(p => p.role === 'standby' && !p.selected_active).map(p => p.node_id)));
+        const standbyOnly = cy.nodes().filter(n => n.data('kind') === 'physical' && n.data('node_kind') === 'awg' && reserves.has(n.data('node_id')) && !active.has(n.data('node_id'))).sort((a,b) => a.id() < b.id() ? -1 : a.id() > b.id() ? 1 : 0);
+        const reserveIndex = new Map(standbyOnly.map((n, index) => [n.id(), index]));
+        const mainOffset = standbyOnly.length ? 260 : 0;
+        const rows = new Map(model.instances.map((i, index) => [i.id, mainOffset + index * 190]));
         const occupied = new Map();
         cy.nodes().forEach(n => {
           const d = n.data();
@@ -136,10 +141,14 @@
           let y = rows.get(d.instance_id) || 0;
           if (d.kind === 'physical') {
             x = d.node_kind === 'hop' ? 310 : 620;
+            if (reserveIndex.has(n.id())) {
+              n.position({x:620 + reserveIndex.get(n.id()) * 220, y:0});
+              return;
+            }
             const users = model.instances.filter(i => d.node_kind === 'hop'
               ? i.ingress_routes.some(r => r.hop_node_id === d.node_id)
               : i.active_node_id === d.node_id);
-            y = users.length ? users.reduce((sum,i) => sum + rows.get(i.id),0) / users.length : Math.max(0, (model.instances.length - 1) * 190) + 145;
+            y = users.length ? users.reduce((sum,i) => sum + rows.get(i.id),0) / users.length : mainOffset + Math.max(0, (model.instances.length - 1) * 190) + 145;
             while ((occupied.get(x) || []).some(used => Math.abs(used-y) < 160)) y = Math.max(...occupied.get(x)) + 160;
             occupied.set(x, [...(occupied.get(x) || []),y]);
           }
