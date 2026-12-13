@@ -9,14 +9,14 @@
   <div data-topology-canvas class="topology-canvas" role="img" aria-label="{{ t('topology.canvas') }}"></div>
   <div class="topology-legend text-secondary mt-2 mb-1">
     <div class="topology-legend-group">{% for kind in ['clients', 'hop', 'awg', 'internet'] %}<span><img src="/static/topology-icon-{{ kind }}.svg" alt=""> {{ t('topology.' ~ kind) }}</span>{% endfor %}</div>
-    <div class="topology-legend-group"><span class="topology-legend-active">{{ t('topology.selected_route') }}</span><span class="topology-legend-standby">{{ t('topology.standby') }}</span><span class="topology-legend-unknown">{{ t('topology.association_unknown') }}</span></div>
+    <div class="topology-legend-group"><span class="topology-legend-active">{{ t('topology.selected_route') }}</span><span class="topology-legend-standby">{{ t('topology.standby') }}</span></div>
   </div>
   <p class="text-secondary small mb-0">{{ t('topology.motion_help') }}</p>
   <div data-topology-fallback class="mt-2">
     <p>{{ t('topology.nojs') }}</p>
     {% set labels = {} %}{% for element in snapshot.elements %}{% if not element.data.source %}{% set _ = labels.update({element.data.id: element.data.label}) %}{% endif %}{% endfor %}
     <ul class="mb-0">{% for instance in snapshot.instances %}
-      <li><strong>{{ instance.label }}</strong>: {% for placement in instance.placements %}{{ labels.get('node:' ~ placement.node_id, t('topology.unknown')) }} ({{ t('topology.' ~ placement.role) }}){% if not loop.last %}, {% endif %}{% else %}{{ t('topology.unknown') }}{% endfor %}</li>
+      <li><strong>{{ instance.label }}</strong>: {% for placement in instance.placements %}{{ labels.get('node:' ~ placement.node_id, t('topology.unknown')) }} ({{ t('topology.' ~ placement.role) }}){% if not loop.last %}, {% endif %}{% else %}{{ t('topology.unknown') }}{% endfor %}; {{ t('topology.exit') }} · {{ instance.egress.exit_address or t('topology.unknown') }}{% if instance.egress.exit_address_state == 'estimated' %} ({{ t('topology.estimated') }}){% endif %}{% if instance.egress.exit_address_source %} — {{ t('topology.' ~ instance.egress.exit_address_source) }}{% endif %}</li>
     {% else %}<li>{{ t('topology.empty') }}</li>{% endfor %}</ul>
   </div>
 {% endcall %}

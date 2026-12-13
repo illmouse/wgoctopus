@@ -12,8 +12,9 @@ Security headers, strict same-origin CSP and no-store behavior are preserved.
 Schema version 2 describes configured topology, not observed traffic. All
 instances remain visible, physical AWG and hop nodes are shared and deduplicated,
 and independent ingress hops remain parallel. Standby membership never implies
-forwarding. Endpoint address and port are displayed exactly as configured; DNS
-is not resolved and unknown associations remain unknown. Convergence is separate
+forwarding. Instance IDs on HopLinks and placements define configured routes;
+the active placement follows renderer selection. Endpoint address and port are
+display metadata, not proof of association, and DNS is not resolved. Convergence is separate
 from health. Timestamped probe evidence is required before reporting runtime
 health; the current UI snapshot supplies none. Snapshot construction reads the
 database without network probes, secret decryption or client inventory.
@@ -26,10 +27,11 @@ project drawings rather than official AmneziaWG branding. See
 `orchestrator/src/wgoctopus_orch/static/TOPOLOGY-ICONS.md` for origin and hashes.
 
 The frontend projects the schema's SNAT record onto a stable `egress:<instance>`
-AWG-to-Internet edge. There is no visible SNAT node. The edge label starts with
-SNAT and shows the explicit configured source, MASQUERADE for a dynamic method,
-or Source IP unknown. A configured source is never presented as an observed
-public IP. Node-level SNAT takes precedence over instance configuration. Stable
+AWG-to-Internet edge. There is no visible SNAT node. Exit shows node SNAT, then
+instance SNAT, otherwise a validated selected AWG SSH hostname or IP marked
+estimated, with its source. Missing or invalid values show Unknown. NAT method is
+a separate detail; neither configured nor estimated address is measured outbound
+traffic or a verified public IP. Stable
 edge IDs reconnect after active-node switches using Cytoscape `move`.
 
 ## Interaction and layouts

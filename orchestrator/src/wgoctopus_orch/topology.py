@@ -13,7 +13,7 @@ from ipaddress import ip_address
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .backend import backend_reason, effective_backend_ip
+from .backend import backend_reason
 from .models import HopLink, Instance, Node, NodeObserved, NodeRevision, Placement, Probe
 from .service import validate_endpoint_host
 from .webauth import has_role
@@ -33,19 +33,6 @@ def _utc(value):
 
 def _fresh(value, now, max_age):
     return value is not None and 0 <= (now - _utc(value)).total_seconds() <= max_age
-
-
-def _endpoint_host(instance):
-    try:
-        value = validate_endpoint_host(instance.endpoint_host)
-    except ValueError:
-        return None
-    if not value:
-        return None
-    if value.count(":") == 1 and value.rsplit(":", 1)[1].isdigit():
-        host, port = value.rsplit(":", 1)
-        return host if int(port) == instance.listen_port else None
-    return value
 
 
 def _configured_ip(value):
@@ -89,14 +76,19 @@ def _endpoint_display(address, port):
 
 def _egress(instance, backend):
     if backend is None or backend.kind != 'awg':
-        return {"method": "unknown", "source_ip": None, "configuration_source": None,
+        return {"exit_address": None, "exit_address_state": "unknown",
+                "exit_address_source": None, "method": "unknown", "source_ip": None, "configuration_source": None,
                 "address_state": "unknown", "basis": "configuration",
                 "public_ip_state": "unknown"}
     # Match renderer precedence. Without snat_ip the agent uses MASQUERADE.
     # Its dynamic source and any upstream public NAT address remain unknown.
     value = backend.snat_ip or instance.snat_ip
     address = _configured_ip(value)
-    return {"method": "snat" if value else "masquerade", "source_ip": address,
+    estimate = _ssh_endpoint(backend) if not address else None
+    return {"exit_address": address or estimate,
+            "exit_address_state": "configured" if address else "estimated" if estimate else "unknown",
+            "exit_address_source": ("node_snat" if backend.snat_ip else "instance_snat") if address else "egress_ssh" if estimate else None,
+            "method": "snat" if value else "masquerade", "source_ip": address,
             "configuration_source": ("node" if backend.snat_ip else "instance") if value else "default",
             "address_state": "configured" if address else "unknown",
             "basis": "configuration", "public_ip_state": "unknown"}
@@ -118,19 +110,10 @@ def build_topology_snapshot(
     health is unknown unless a timestamped probe evaluation is fresh. This helper
     performs no network access, decryption, mutation, or peer inventory queries.
 
-    Address contract: endpoint_address is the validated stored value, unchanged,
-    or the selected SSH host when the stored endpoint is blank. Linked hops are
-    considered in HopLink id order; direct fallback uses selected active placement.
-    An invalid nonempty stored endpoint remains unknown and never falls back;
-    ingress_routes[].ingress_address is hop_ip; backend_address is explicit
-    backend_ip only (the renderer may privately fall back to SSH IPv4). Direct
-    ingress uses explicit backend_ip, or an endpoint IP already matched to the
-    active backend. No DNS association is inferred: endpoint_candidate edges
-    identify possible configured paths with association unknown.
-
-    Egress is selected-active AWG configuration, with node snat_ip overriding
-    instance snat_ip. Missing snat_ip means MASQUERADE with unknown source_ip.
-    source_ip is a configured NAT source, never an observed public address.
+    Instance-scoped HopLinks and the selected active placement define configured
+    relationships; endpoint addresses are display metadata, not association
+    evidence. Egress uses node then instance SNAT, or an explicitly estimated
+    selected AWG SSH address. Neither is an observed public address.
     Internet nodes are conceptual; forwarding flags describe desired rules,
     not observed traffic, agent application, availability or reachability.
     """
@@ -164,7 +147,6 @@ def build_topology_snapshot(
                    and link.hop_id in nodes and nodes[link.hop_id].kind == "hop"]
         endpoint_address = _configured_endpoint(instance)
         endpoint_source = 'configured' if endpoint_address else 'unknown'
-        fallback_target = None
         if not instance.endpoint_host:
             candidates = [nodes[link.hop_id] for link in ingress] if ingress else (
                 [backend] if backend and backend.kind == 'awg' else [])
@@ -173,7 +155,6 @@ def build_topology_snapshot(
                 if address:
                     endpoint_address = address
                     endpoint_source = 'hop_ssh' if ingress else 'placement_ssh'
-                    fallback_target = candidate.id
                     break
         endpoint_display = _endpoint_display(endpoint_address, instance.listen_port)
         clients_id, endpoint_id = f"clients:{iid}", f"endpoint:{iid}"
@@ -186,8 +167,9 @@ def build_topology_snapshot(
                       'endpoint_display': endpoint_display, 'listen_port': instance.listen_port}},
         ])
         add_edge(f"clients-endpoint:{iid}", clients_id, endpoint_id, iid, "conceptual")
-        host = _endpoint_host(instance)
-        endpoint_targets = [fallback_target] if fallback_target is not None else []
+        endpoint_targets = [link.hop_id for link in ingress]
+        if not ingress and backend and backend.kind == 'awg':
+            endpoint_targets = [backend.id]
         routes = []
         for link in ingress:
             hop = nodes[link.hop_id]
@@ -216,25 +198,11 @@ def build_topology_snapshot(
                 add_edge(f"ingress:{link.id}", f"node:{hop.id}", f"node:{backend.id}",
                          iid, "ingress", configuration_ready=reason is None,
                          basis='configuration', forwarding=reason is None)
-            if endpoint_source == 'configured' and host and host == hop.hop_ip:
-                endpoint_targets.append(hop.id)
-        # A no-hop deployment alone does not establish where its endpoint resolves.
-        if (not ingress and backend and backend.kind == "awg" and host
-                and host == effective_backend_ip(backend)):
-            endpoint_targets.append(backend.id)
-        candidate_targets = [link.hop_id for link in ingress]
-        if not ingress and backend and backend.kind == 'awg':
-            candidate_targets = [backend.id]
-        for target in candidate_targets:
-            if target not in endpoint_targets:
-                add_edge(f'endpoint-candidate:{iid}:{target}', endpoint_id, f'node:{target}',
-                         iid, 'endpoint_candidate', association='unknown', forwarding=False,
-                         basis='configuration')
+        candidate_targets = list(endpoint_targets)
         for target in endpoint_targets:
             add_edge(f"endpoint-target:{iid}:{target}", endpoint_id, f"node:{target}",
                      iid, 'endpoint_target',
-                     association=('selected_ssh_fallback' if target == fallback_target
-                                  else 'configured_address_match'),
+                     association='configured_relation',
                      basis='configuration')
         memberships = []
         for placement in members:
@@ -262,8 +230,6 @@ def build_topology_snapshot(
         direct_address = None
         if not ingress and backend and backend.kind == 'awg':
             direct_address = _configured_ip(backend.backend_ip)
-            if direct_address is None and backend.id in endpoint_targets:
-                direct_address = host
         rows.append({'id': iid, 'label': instance.name,
                      'endpoint_address': endpoint_address, 'endpoint_source': endpoint_source,
                      'endpoint_display': endpoint_display, 'listen_port': instance.listen_port,
@@ -271,7 +237,7 @@ def build_topology_snapshot(
                      'candidate_node_ids': candidate_targets,
                      'snat_id': snat_id, 'internet_id': internet_id, 'egress': egress,
                      "clients_id": clients_id, "endpoint_id": endpoint_id,
-                     "endpoint_resolution": "matched" if endpoint_targets else "unknown",
+                     "endpoint_resolution": "configured" if endpoint_targets else "unknown",
                      "active_node_id": backend.id if backend else None,
                      "placements": memberships, "ingress_routes": routes})
     for node_id in sorted(nodes):

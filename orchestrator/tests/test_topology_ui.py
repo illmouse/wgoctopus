@@ -73,6 +73,7 @@ def test_topology_model_snapshot_and_safe_rendering(topology_ui, role):
     assert 'href="/ui/topology"' not in page.text
     assert 'aria-current="page"' in page.text
     assert 'id="topology-layout"' not in page.text
+    assert "topology-legend-unknown" not in page.text
     assert "data-topology-inspector" not in page.text
     assert "data-topology-details" not in page.text
     assert "data-topology-nodes" not in page.text
@@ -87,7 +88,7 @@ def test_topology_model_snapshot_and_safe_rendering(topology_ui, role):
     snapshot = response.json()
     assert embedded["elements"] == snapshot["elements"]
     assert len(snapshot["instances"]) == 2
-    assert snapshot["instances"][1]["endpoint_resolution"] == "unknown"
+    assert snapshot["instances"][1]["endpoint_resolution"] == "configured"
     assert snapshot["instances"][0]["ingress_routes"][0]["probe"]["state"] == "unknown"
     assert len([e for e in snapshot["elements"] if e["data"]["kind"] == "physical"]) == 2
     assert all(
@@ -95,7 +96,7 @@ def test_topology_model_snapshot_and_safe_rendering(topology_ui, role):
         for e in snapshot["elements"]
         if e["data"]["kind"] == "placement"
     )
-    assert "secret-user" not in response.text and "192.0.2.10" not in response.text
+    assert "secret-user" not in response.text
     assert "192.0.2.1" in response.text
     assert snapshot["schema_version"] == 2
     assert "private_key" not in response.text and "agent_token" not in response.text

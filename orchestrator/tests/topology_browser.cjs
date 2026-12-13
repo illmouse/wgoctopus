@@ -41,17 +41,17 @@ fs.mkdirSync(evidence, { recursive: true });
     }
     assert(initial.edges.some(n => n.display_label.includes('203.0.113.40')));
     assert(initial.nodes.some(n => n.display_label.includes('198.51.100.12')));
-    for (const ip of ['203.0.113.40', '203.0.113.41', '203.0.113.42']) assert(initial.edges.some(n => n.display_label.includes(ip)));
+    for (const ip of ['203.0.113.40', '203.0.113.41']) assert(initial.edges.some(n => n.display_label.includes(ip)));
     assert(!initial.nodes.some(n => n.display_label.includes('Public IP unknown')));
     assert(!initial.nodes.some(n => n.kind === 'snat'));
     const altered = await (await context.request.get(base + '/ui/topology/snapshot')).json();
     altered.elements.find(e => e.data.id === 'snat:1').data.source_ip = '203.0.113.99';
     await page.route('**/ui/topology/snapshot', route => route.fulfill({json:altered}));
     await refresh();
-    assert(await page.evaluate(() => document.querySelector('[data-topology-canvas]')._cyreg.cy.$id('egress:1').data('display_label').includes('203.0.113.99')));
+    assert(await page.evaluate(() => document.querySelector('[data-topology-canvas]')._cyreg.cy.$id('egress:1').data('display_label').includes('203.0.113.40')));
     altered.elements.find(e => e.data.id === 'snat:1').data.source_ip = null;
     await refresh();
-    assert(await page.evaluate(() => document.querySelector('[data-topology-canvas]')._cyreg.cy.$id('egress:1').data('display_label').includes('Source IP unknown')));
+    assert(await page.evaluate(() => document.querySelector('[data-topology-canvas]')._cyreg.cy.$id('egress:1').data('display_label').includes('203.0.113.40')));
     await page.unroute('**/ui/topology/snapshot'); await refresh();
     assert.equal(await page.locator('[data-topology-inspector], [data-topology-details], [data-topology-nodes]').count(), 0);
     assert.equal(await page.locator('[data-topology-fallback]').isVisible(), false);
@@ -60,6 +60,30 @@ fs.mkdirSync(evidence, { recursive: true });
     assert.equal((await graph()).nodes, 13); assert.equal((await graph()).canvases, 3);
     assert((await graph()).moving.every(e => e.instance_id === 1 && (e.kind === 'endpoint_target' || e.forwarding === true || e.kind === 'internet')));
     assert((await graph()).edges.some(e => e.kind === 'placement' && e.display_label.startsWith('Standby ') && e.forwarding === false));
+    // Focus must not turn a standby membership into a forwarding route.
+    const standby = await page.evaluate(() => {
+      const cy = document.querySelector('[data-topology-canvas]')._cyreg.cy;
+      const edge = cy.edges('[kind = "placement"]').filter(e => e.data('instance_id') === 1).first();
+      const route = cy.edges('.route.moving').first();
+      return {focused: edge.hasClass('focused'), moving: edge.hasClass('moving'),
+        color: edge.style('line-color'), dash: edge.style('line-dash-pattern'),
+        line: edge.style('line-style'), arrow: edge.style('target-arrow-shape'),
+        curve: edge.style('curve-style'), points: edge.controlPoints(),
+        a: edge.source().position(), b: edge.target().position(),
+        routeColor: route.style('line-color'), routeMoving: route.hasClass('moving')};
+    });
+    assert(standby.focused && !standby.moving && standby.routeMoving);
+    assert.notEqual(standby.color, standby.routeColor);
+    assert.equal(standby.line, 'dashed'); assert.equal(standby.dash, '18 8');
+    assert.equal(standby.arrow, 'none'); assert.equal(standby.curve, 'unbundled-bezier');
+    assert(standby.points.length > 0);
+    const p = standby.points[0], a = standby.a, b = standby.b;
+    assert(Math.abs((b.x-a.x)*(p.y-a.y) - (b.y-a.y)*(p.x-a.x)) > 1);
+    assert.equal(await page.locator('.topology-legend-unknown').count(), 0);
+    const estimated = (await graph()).edges.find(e => e.id === 'egress:3').display_label;
+    assert(estimated.includes('Exit') && estimated.includes('estimated'));
+    assert(estimated.includes('Estimate based on egress AWG SSH address; not measured'));
+    assert(!estimated.includes('NAT method'));
     assert((await graph()).moving.some(e => e.kind === 'endpoint_target'));
     assert((await graph()).moving.every(e => e.kind !== 'placement' && e.kind !== 'endpoint_candidate'));
     assert(initial.nodes.filter(n => n.kind === 'physical' && n.globally_unassigned).length === 2);
@@ -221,6 +245,10 @@ fs.mkdirSync(evidence, { recursive: true });
     const nojs = await browser.newContext({ javaScriptEnabled: false, storageState: await admin.storageState(), viewport: { width: 320, height: 1000 } });
     const fallback = await nojs.newPage(); await fallback.goto(base + '/ui/');
     for (const name of ['Mock-Atlantic', 'Mock-Boreal', 'Mock-Coastal']) assert((await fallback.locator('[data-topology-fallback]').innerText()).includes(name));
+    const fallbackText = await fallback.locator('[data-topology-fallback]').innerText();
+    assert(fallbackText.includes('192.0.2.12 (estimated)'));
+    assert(fallbackText.includes('Estimate based on egress AWG SSH address; not measured'));
+    assert(!fallbackText.includes('NAT method'));
     assert.equal(await fallback.locator('canvas').count(), 0);
     await fallback.screenshot({ path: `${evidence}/320-nojs.png`, fullPage: true });
     assert.deepEqual(errors, []);

@@ -57,7 +57,7 @@ def test_shared_roles_parallel_ingress_and_direct_path(session, topology):
         (f'node:{h2.id}', f'node:{shared.id}', a.id)}
     targets = data(result, 'endpoint_target')
     assert {(e['source'], e['target']) for e in targets} == {
-        (f'endpoint:{a.id}', f'node:{h1.id}'), (f'endpoint:{b.id}', f'node:{other.id}')}
+        (f'endpoint:{a.id}', f'node:{h1.id}'), (f'endpoint:{a.id}', f'node:{h2.id}'), (f'endpoint:{b.id}', f'node:{other.id}')}
     assert all(r['configuration']['ready'] for r in result['instances'][0]['ingress_routes'])
     assert all(r['probe']['state'] == 'unknown' for r in result['instances'][0]['ingress_routes'])
     assert json.loads(json.dumps(result)) == result
@@ -67,8 +67,9 @@ def test_shared_roles_parallel_ingress_and_direct_path(session, topology):
 def test_unresolved_endpoints_do_not_invent_routes(session, topology, endpoint):
     a, b, *_ = topology
     a.endpoint_host = b.endpoint_host = endpoint
-    assert not data(snapshot(session), 'endpoint_target')
-    assert all(i['endpoint_resolution'] == 'unknown' for i in snapshot(session)['instances'])
+    result = snapshot(session)
+    assert len(data(result, 'endpoint_target')) == 3
+    assert all(i['endpoint_resolution'] == 'configured' for i in result['instances'])
 
 
 @pytest.mark.parametrize('role', ['user', '', 'invalid'])
@@ -164,7 +165,7 @@ def test_no_secrets_client_data_or_html_interpretation(session, crypto, topology
     service.add_peer(session, a.id, 'private-client-name', owner='private-owner', crypto=crypto)
     result = snapshot(session)
     encoded = json.dumps(result)
-    for forbidden in ('192.0.2.10', '10.0.0.', 'secret-user', 'ssh_', 'token',
+    for forbidden in ('10.0.0.', 'secret-user', 'token',
                       'private_key', 'public_key', 'private-client-name', 'private-owner',
                       'allowed_ip', 'online', 'peer_id', 'rx_bytes', 'tx_bytes'):
         assert forbidden not in encoded
@@ -202,8 +203,8 @@ def test_direct_dns_without_mapping_is_unknown(session, topology):
     _, b, *_ = topology
     b.endpoint_host = 'direct.example'
     result = snapshot(session)
-    assert result['instances'][1]['endpoint_resolution'] == 'unknown'
-    assert not [e for e in data(result, 'endpoint_target') if e['instance_id'] == b.id]
+    assert result['instances'][1]['endpoint_resolution'] == 'configured'
+    assert len([e for e in data(result, 'endpoint_target') if e['instance_id'] == b.id]) == 1
     assert all(e['forwarding'] is False for e in data(result, 'placement'))
 
 
@@ -217,9 +218,9 @@ def test_configured_endpoint_exact_and_candidate_association(session, topology):
     assert data(result, 'endpoint')[0]['endpoint_address'] == a.endpoint_host
     assert result['instances'][0]['candidate_node_ids'] == [h1.id, h2.id]
     assert result['instances'][1]['candidate_node_ids'] == [other.id]
-    assert not data(result, 'endpoint_target')
-    assert all(e['association'] == 'unknown' and e['forwarding'] is False
-               for e in data(result, 'endpoint_candidate'))
+    assert len(data(result, 'endpoint_target')) == 3
+    assert all(e['association'] == 'configured_relation' for e in data(result, 'endpoint_target'))
+    assert not data(result, 'endpoint_candidate')
     assert result['instances'][1]['direct_ingress_address'] is None
 
 
@@ -238,6 +239,9 @@ def test_egress_precedence_and_unknown_dynamic_source(
     result = snapshot(session)
     row = result['instances'][0]
     assert row['egress'] == {
+        'exit_address': address or shared.ssh_host,
+        'exit_address_state': 'configured' if address else 'estimated',
+        'exit_address_source': ('node_snat' if source == 'node' else 'instance_snat') if address else 'egress_ssh',
         'method': method, 'source_ip': address, 'configuration_source': source,
         'address_state': 'configured' if address else 'unknown',
         'basis': 'configuration', 'public_ip_state': 'unknown',
@@ -269,7 +273,7 @@ def test_addresses_are_per_instance_allowlist_not_management_inventory(session, 
     assert hop_row['egress']['source_ip'] == shared.snat_ip
     assert direct_row['egress']['method'] == 'masquerade'
     encoded = json.dumps(result)
-    for value in ('management.private.test', 'management-other.private.test',
+    for value in ('management.private.test',
                   '198.51.100.99', '198.51.100.1', 'private-inventory'):
         assert value not in encoded
     assert all('ingress_address' not in n and 'source_ip' not in n for n in data(result, 'physical'))
@@ -297,7 +301,7 @@ def test_explicit_endpoint_port_preserved_and_invalid_value_omitted(session, top
     b.endpoint_host = '<script>'
     result = snapshot(session)
     assert result['instances'][0]['endpoint_address'] == a.endpoint_host
-    assert result['instances'][0]['endpoint_resolution'] == 'matched'
+    assert result['instances'][0]['endpoint_resolution'] == 'configured'
     assert result['instances'][1]['endpoint_address'] is None
 
 
@@ -330,7 +334,7 @@ def test_snapshot_never_resolves_dns_or_connects(session, topology, monkeypatch)
     monkeypatch.setattr(socket, 'create_connection', forbidden)
     a, b, *_ = topology
     a.endpoint_host = b.endpoint_host = 'unresolved.example'
-    assert all(row['endpoint_resolution'] == 'unknown' for row in snapshot(session)['instances'])
+    assert all(row['endpoint_resolution'] == 'configured' for row in snapshot(session)['instances'])
 
 
 def test_blank_endpoint_fallback_selection(session, topology):
@@ -346,16 +350,16 @@ def test_blank_endpoint_fallback_selection(session, topology):
         'placement_ssh', '[2001:db8::1]:12001')
     targets = data(result, 'endpoint_target')
     assert {(e['instance_id'], e['target'], e['association']) for e in targets} == {
-        (a.id, f'node:{h1.id}', 'selected_ssh_fallback'),
-        (b.id, f'node:{other.id}', 'selected_ssh_fallback')}
-    assert any(e['target'] == f'node:{h2.id}' for e in data(result, 'endpoint_candidate'))
+        (a.id, f'node:{h1.id}', 'configured_relation'),
+        (a.id, f'node:{h2.id}', 'configured_relation'),
+        (b.id, f'node:{other.id}', 'configured_relation')}
     assert 'second.example' not in json.dumps(result)
-    assert shared.ssh_host not in json.dumps(result)
+    assert result['instances'][0]['egress']['exit_address'] == shared.ssh_host
     assert all(e['basis'] == 'configuration' for e in targets)
 
 
 def test_invalid_fallback_and_standby_not_selected(session, topology):
-    a, b, shared, other, h1, h2 = topology
+    a, b, _, other, h1, h2 = topology
     a.endpoint_host = b.endpoint_host = ''
     h1.ssh_host, h2.ssh_host = 'invalid host', 'valid.example'
     other.ssh_host = '-'
@@ -364,7 +368,7 @@ def test_invalid_fallback_and_standby_not_selected(session, topology):
     assert result['instances'][1]['endpoint_source'] == 'unknown'
     session.execute(delete(Placement).where(Placement.instance_id == b.id, Placement.node_id == other.id))
     assert snapshot(session)['instances'][1]['endpoint_source'] == 'unknown'
-    assert shared.ssh_host not in json.dumps(snapshot(session))
+    assert snapshot(session)['instances'][1]['egress']['exit_address'] is None
 
 
 def test_unassigned_inventory_includes_unlinked_nodes(session, crypto, topology):
@@ -393,3 +397,52 @@ def test_configured_endpoint_display_and_source(session, topology, address, disp
     assert row['endpoint_address'] == address
     assert row['endpoint_display'] == display
     assert row['endpoint_source'] == 'configured'
+
+
+def test_shared_hop_relations_are_instance_scoped(session, crypto, topology):
+    a, b, _, other, h1, h2 = topology
+    a.endpoint_host = 'unrelated.example'
+    b.endpoint_host = '203.0.113.200'
+    service.create_hop_link(session, h1.id, b.id, crypto=crypto)
+    result = snapshot(session)
+    assert {(e['instance_id'], e['target']) for e in data(result, 'endpoint_target')} == {
+        (a.id, f'node:{h1.id}'), (a.id, f'node:{h2.id}'), (b.id, f'node:{h1.id}')}
+    assert not any(e['instance_id'] == b.id and e['target'] == f'node:{other.id}'
+                   for e in data(result, 'endpoint_target'))
+
+
+@pytest.mark.parametrize('host,expected', [
+    ('exit.example', 'exit.example'), ('2001:db8::10', '2001:db8::10'),
+    ('invalid host', None), ('-', None), ('example.com:22', None), ('', None),
+])
+def test_exit_estimate_validates_host_without_resolving(session, topology, host, expected):
+    a, _, shared, *_ = topology
+    a.snat_ip = shared.snat_ip = None
+    shared.ssh_host = host
+    egress = snapshot(session)['instances'][0]['egress']
+    assert egress['exit_address'] == expected
+    assert egress['exit_address_state'] == ('estimated' if expected else 'unknown')
+    assert egress['exit_address_source'] == ('egress_ssh' if expected else None)
+
+
+def test_invalid_node_snat_does_not_use_instance_override(session, topology):
+    a, _, shared, *_ = topology
+    shared.snat_ip, a.snat_ip, shared.ssh_host = 'invalid', '198.51.100.55', 'exit.example'
+    egress = snapshot(session)['instances'][0]['egress']
+    assert egress['exit_address'] == 'exit.example'
+    assert egress['exit_address_state'] == 'estimated'
+    assert egress['configuration_source'] == 'node'
+    assert egress['source_ip'] is None
+
+
+def test_missing_placement_and_links_have_unknown_association(session, topology):
+    from wgoctopus_orch.models import HopLink
+
+    a, *_ = topology
+    session.execute(delete(HopLink).where(HopLink.instance_id == a.id))
+    session.execute(delete(Placement).where(Placement.instance_id == a.id))
+    result = snapshot(session)
+    assert result['instances'][0]['endpoint_resolution'] == 'unknown'
+    assert result['instances'][0]['candidate_node_ids'] == []
+    assert not [e for e in data(result, 'endpoint_target') if e['instance_id'] == a.id]
+    assert not [e for e in data(result, 'endpoint_candidate') if e['instance_id'] == a.id]

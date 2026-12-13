@@ -63,7 +63,7 @@
       return [
         {selector:'node',style:{shape:'ellipse',width:68,height:68,label:'data(display_label)',color:ink,'background-opacity':0,'border-width':0,'border-color':accent,'font-family':'"Inter Variable", sans-serif','font-size':15,'text-valign':'bottom','text-margin-y':8,'text-wrap':'wrap','text-max-width':190,'background-image':image,'background-width':'100%','background-height':'100%','background-fit':'contain'}},
         {selector:'edge',style:{'curve-style':'bezier',width:1.6,'line-color':border,'target-arrow-color':border,'target-arrow-shape':'triangle',opacity:.72,label:'data(display_label)',color:ink,'font-size':13,'text-wrap':'wrap','text-max-width':280,'text-margin-y':-18,'text-background-color':surface,'text-background-opacity':1,'text-background-padding':4}},
-        {selector:'edge[kind = "placement"]',style:{'line-style':'dashed','line-dash-pattern':[18,8],'line-color':ink,opacity:1,width:2,'target-arrow-shape':'none','control-point-distances':-110,'control-point-weights':.5,'text-margin-y':-12}},
+        {selector:'edge[kind = "placement"]',style:{'line-style':'dashed','line-dash-pattern':[18,8],'curve-style':'unbundled-bezier','line-color':border,opacity:.8,width:2,'target-arrow-shape':'none','control-point-distances':-110,'control-point-weights':.5,'text-margin-y':-12}},
         {selector:'edge[kind = "conceptual"]',style:{'line-style':'dotted','target-arrow-shape':'none'}},
         {selector:'edge[kind = "endpoint_candidate"]',style:{'line-style':'dotted','target-arrow-shape':'none',color:ink,'font-size':13,'text-background-color':surface,'text-background-opacity':1,'text-background-padding':3}},
         {selector:'edge[kind = "endpoint_target"], edge[kind = "endpoint_candidate"]',style:{label:'','source-label':'data(display_label)','source-text-offset':125,'source-text-margin-y':-28,'font-size':13,opacity:1}},
@@ -71,6 +71,7 @@
         {selector:'edge.focused',style:{opacity:1,'line-color':accent,'target-arrow-color':accent,width:3}},
         {selector:'edge.route',style:{width:4}},
         {selector:'edge.moving',style:{'line-style':'dashed','line-dash-pattern':[5,3]}},
+        {selector:'edge[kind = "placement"]',style:{'line-style':'dashed','line-dash-pattern':[18,8],'line-color':border,'target-arrow-shape':'none',opacity:.8,width:2}},
         {selector:'node.member',style:{'outline-color':accent,'outline-width':3,'outline-offset':3,'outline-opacity':1}}
       ];
     }
@@ -169,7 +170,10 @@
             const row = instanceFor(d);
             const nat = model.elements.find(e => e.data.id === d.target)?.data || row.egress;
             d.target = row.internet_id;
-            d.display_label = 'SNAT\n' + (nat.source_ip || (nat.method === 'masquerade' ? 'MASQUERADE' : t('ip_unknown')));
+            const state = nat.exit_address_state;
+            d.display_label = t('exit') + ' · ' + (nat.exit_address || t('unknown')) +
+              (state === 'estimated' ? ' (' + t('estimated') + ')' : '') + '\n' +
+              t(nat.exit_address_source || 'unknown');
           } else if (d.source) d.display_label = '';
 
           if (!d.source) {
