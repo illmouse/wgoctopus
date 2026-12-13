@@ -83,7 +83,7 @@ async def docker(ctx):
 
 async def mgmt_user(ctx):
     name = ctx.options.get("mgmt_user", "wgoctopus")
-    if not name.replace("-", "").replace("_", "").isalnum() or len(name) > 32:
+    if name == "root" or not name.replace("-", "").replace("_", "").isalnum() or len(name) > 32:
         raise ProvisionError("invalid mgmt_user")
     private_key = (ctx.node.ssh_private_key_enc and
                    ctx.extra.get("ssh_private_key"))
@@ -167,17 +167,7 @@ async def harden(ctx):
         "MaxAuthTries 3\n"
         "LoginGraceTime 30\n"
     )
-    await ex.run("install -d -m 0755 /etc/ssh/sshd_config.d")
-    await ex.run("cp -p /etc/ssh/sshd_config /tmp/wgoctopus-sshd_config.bak")
-    await ex.run("cp -p /etc/ssh/sshd_config.d/99-wgoctopus-hardening.conf /tmp/wgoctopus-sshd.conf.bak 2>/dev/null || true")
-    await ex.run("tee /etc/ssh/sshd_config.d/99-wgoctopus-hardening.conf >/dev/null", stdin=config.encode())
-    if (await ex.run("grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config.d/\\*\\.conf' /etc/ssh/sshd_config",
-                     check=False)).rc:
-        await ex.run("printf '\\nInclude /etc/ssh/sshd_config.d/*.conf\\n' >> /etc/ssh/sshd_config")
-    if (await ex.run("sshd -t", check=False)).rc:
-        await ex.run("cp -p /tmp/wgoctopus-sshd_config.bak /etc/ssh/sshd_config; if [ -f /tmp/wgoctopus-sshd.conf.bak ]; then cp -p /tmp/wgoctopus-sshd.conf.bak /etc/ssh/sshd_config.d/99-wgoctopus-hardening.conf; else rm -f /etc/ssh/sshd_config.d/99-wgoctopus-hardening.conf; fi; rm -f /tmp/wgoctopus-sshd_config.bak /tmp/wgoctopus-sshd.conf.bak")
-        raise ProvisionError("sshd configuration validation failed")
-    await ex.run("rm -f /tmp/wgoctopus-sshd_config.bak /tmp/wgoctopus-sshd.conf.bak; systemctl reload ssh 2>/dev/null || systemctl reload sshd")
+    await _harden_sshd(ctx, user, config)
     await ex.run("DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban iptables-persistent libpam-pwquality")
     jail = fail2ban_jail(getattr(ctx.settings, "fail2ban_ignoreip", ()))
     await ex.run("install -d -m 0755 /etc/fail2ban/jail.d")
@@ -213,15 +203,84 @@ async def harden(ctx):
     await ex.run("tee /etc/security/pwquality.conf >/dev/null", stdin=b"minlen = 14\n")
     await ex.run("grep -q 'pam_wheel.so.*group=sudo' /etc/pam.d/su || "
                  "printf '\\nauth required pam_wheel.so use_uid group=sudo\\n' >> /etc/pam.d/su")
-    verifier = getattr(ex, "verify_management", None)
-    if verifier:
+    ctx.log("SSH, fail2ban, persistent firewall and PAM safeguards configured")
+
+
+async def _harden_sshd(ctx, user, config):
+    ex = ctx.executor
+    if user == "root" or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", user):
+        raise ProvisionError("invalid mgmt_user")
+    backup = (await ex.run(sh("umask 077; mktemp -d /tmp/wgoctopus-sshd.XXXXXXXXXX"))).out.strip()
+    if not re.fullmatch(r"/tmp/wgoctopus-sshd\.[A-Za-z0-9]+", backup):
+        raise ProvisionError("could not create SSH configuration backup")
+    policy = "/etc/ssh/wgoctopus-hardening.conf"
+    legacy = "/etc/ssh/sshd_config.d/99-wgoctopus-hardening.conf"
+    await ex.run(sh(f"cp -p /etc/ssh/sshd_config {backup}/main; "
+                    f"if [ -e {policy} ]; then cp -p {policy} {backup}/policy; fi; "
+                    f"if [ -e {legacy} ]; then cp -p {legacy} {backup}/legacy; fi"))
+    try:
+        script = r'''
+main=/etc/ssh/sshd_config
+tmp=$(mktemp /etc/ssh/.wgoctopus-config.XXXXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+printf '%s\n' 'Include /etc/ssh/wgoctopus-hardening.conf' > "$tmp"
+awk 'tolower($1) == "include" && $2 == "/etc/ssh/wgoctopus-hardening.conf" && NF == 2 { next } { print }' "$main" >> "$tmp"
+cat > /etc/ssh/wgoctopus-hardening.conf
+chmod 0644 /etc/ssh/wgoctopus-hardening.conf
+cat "$tmp" > "$main"
+rm -f /etc/ssh/sshd_config.d/99-wgoctopus-hardening.conf
+'''
+        await ex.run(sh(script), stdin=config.encode())
+        if (await ex.run("sshd -t", check=False)).rc:
+            raise ProvisionError("sshd configuration validation failed")
+        conn = getattr(ex, "conn", None)
+        if conn:
+            connection = (await conn.run("printf '%s' \"$SSH_CONNECTION\"", check=False)).stdout.split()
+        else:
+            connection = (await ex.run("printf '%s' \"$SSH_CONNECTION\"")).out.split()
+        if len(connection) != 4:
+            raise ProvisionError("cannot determine SSH connection context")
+        address, _, local_address, local_port = connection
+        context = f"user={user},host={address},addr={address},laddr={local_address},lport={local_port}"
+        result = await ex.run(f"sshd -T -C {shlex.quote(context)}", check=False)
+        effective = dict(line.split(None, 1) for line in result.out.splitlines() if len(line.split(None, 1)) == 2)
+        expected = {"permitrootlogin": "no", "passwordauthentication": "no",
+                    "kbdinteractiveauthentication": "no", "pubkeyauthentication": "yes",
+                    "allowtcpforwarding": "local", "x11forwarding": "no",
+                    "maxauthtries": "3", "logingracetime": "30"}
+        if result.rc or any(effective.get(key) != value for key, value in expected.items()):
+            raise ProvisionError("sshd effective configuration does not match hardening policy")
+        allowusers = [entry for line in result.out.splitlines()
+                      if line.startswith("allowusers ") for entry in line.split()[1:]]
+        if set(allowusers) != {user}:
+            raise ProvisionError("sshd effective AllowUsers differs from management user")
+        root_context = context.replace(f"user={user},", "user=root,", 1)
+        root_result = await ex.run(f"sshd -T -C {shlex.quote(root_context)}", check=False)
+        if root_result.rc or "permitrootlogin no" not in root_result.out.splitlines():
+            raise ProvisionError("sshd effective root login policy does not match")
+        await ex.run("systemctl reload ssh 2>/dev/null || systemctl reload sshd")
+        verifier = getattr(ex, "verify_management", None)
+        if verifier is None:
+            raise ProvisionError("management SSH verification unavailable")
         original_user = ctx.node.ssh_user
-        ctx.node.ssh_user = ctx.extra.get("new_ssh_user", user)
+        ctx.node.ssh_user = user
         try:
             await verifier(ctx.node, ctx.settings)
         finally:
             ctx.node.ssh_user = original_user
-    ctx.log("SSH, fail2ban, persistent firewall and PAM safeguards configured")
+    except BaseException:
+        rollback = (f"cp -p {backup}/main /etc/ssh/sshd_config; "
+                    f"if [ -f {backup}/policy ]; then cp -p {backup}/policy {policy}; "
+                    f"else rm -f {policy}; fi; "
+                    f"if [ -f {backup}/legacy ]; then cp -p {backup}/legacy {legacy}; "
+                    f"else rm -f {legacy}; fi; "
+                    "systemctl reload ssh 2>/dev/null || systemctl reload sshd")
+        try:
+            await asyncio.shield(ex.run(sh(rollback)))
+        except Exception as error:
+            raise ProvisionError(f"SSH rollback failed; backup retained at {backup}: {error}") from error
+        raise
+    await ex.run(sh(f"rm -f {backup}/main {backup}/policy {backup}/legacy; rmdir {backup}"))
 
 
 async def _install_user(ctx, name, line):

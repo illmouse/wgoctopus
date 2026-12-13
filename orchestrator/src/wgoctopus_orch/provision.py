@@ -73,7 +73,8 @@ class SshExecutor:
     async def verify_management(self, node, settings):
         key = asyncssh.import_private_key(self.crypto.decrypt(node.ssh_private_key_enc))
         conn = await asyncssh.connect(node.ssh_host, port=node.ssh_port,
-            username=node.ssh_user, client_keys=[key], known_hosts=(),
+            username=node.ssh_user, client_keys=[key], agent_path=None,
+            preferred_auth="publickey", known_hosts=(),
             client_factory=host_key_client(node, settings),
             connect_timeout=settings.ssh_connect_timeout)
         try:
