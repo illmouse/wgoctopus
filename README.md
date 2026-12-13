@@ -9,7 +9,7 @@
 
 An orchestrator for fleets of AmneziaWG (AWG 3.1) nodes and UDP hop forwarders. It keeps the desired configuration centrally, renders and reconciles node state, monitors liveness, and fails instances over to standby nodes. Nodes are stateless: a fresh node receives its complete desired state from the orchestrator.
 
-**Status: pre-production.** Feature-complete for local and staging use; no production deployment is supported yet.
+**Status: pre-production.** Local and staging use have been exercised; production readiness has not been established. Deployment is subject to an explicit operational decision.
 
 ## Components
 
