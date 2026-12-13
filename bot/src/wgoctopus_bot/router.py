@@ -619,6 +619,8 @@ async def handle_input(
                 type="limit",
                 tg_id=actor.tg_id,
                 username=actor.username,
+                first_name=None,
+                last_name=None,
                 requested_limit=requested,
             )
             return Toast(t(actor.lang, "request_sent"))

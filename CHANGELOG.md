@@ -4,6 +4,12 @@ Notable changes are documented using [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-13
+
+### Fixed
+
+- Fix Telegram bot limit requests by including required nullable name fields, with regression test coverage.
+
 ## [0.1.1] - 2026-12-13
 
 ### Fixed

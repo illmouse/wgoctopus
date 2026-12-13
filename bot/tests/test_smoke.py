@@ -89,3 +89,38 @@ async def test_approval_notification_delivery_closes_blocked_recipient():
     assert await deliver_once(api, bot) == 1
     assert bot.sent == [(2, True)]
     assert api.acks == [(1, 1, False, True), (2, 1, True, False)]
+
+
+@pytest.mark.asyncio
+async def test_limit_request_sends_required_nullable_names():
+    import json
+
+    import httpx
+
+    from wgoctopus_bot.api import OrchApi
+    from wgoctopus_bot.i18n import t
+    from wgoctopus_bot.router import Toast, handle_input
+
+    requests = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"config_limit": 2})
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if not {"first_name", "last_name"} <= payload.keys():
+            return httpx.Response(422, json={"detail": "missing names"})
+        return httpx.Response(200, json={"id": 1})
+
+    async with httpx.AsyncClient(
+        base_url="http://orchestrator", transport=httpx.MockTransport(respond)
+    ) as client:
+        api = OrchApi("http://orchestrator", "token", client)
+        result = await handle_input("limit_req", {}, Actor("alice", 1, "user"), api, "5", CFG)
+
+    assert isinstance(result, Toast)
+    assert result.text == t("en", "request_sent")
+    assert requests == [{
+        "type": "limit", "tg_id": 1, "username": "alice",
+        "first_name": None, "last_name": None, "requested_limit": 5,
+    }]
