@@ -50,6 +50,8 @@ with sessions.begin() as s:
         node.snat_ip = f'203.0.113.{40+i}'
     # Independent ingress nodes share a configured demo VIP, not a hop chain.
     hops = [service.create_node(s, f'Mock ingress {i}', f'192.0.2.{20+i}', 'mock', kind='hop', hop_ip='192.0.2.20', wan_interface='eth0', crypto=crypto) for i in range(2)]
+    service.create_node(s, 'Unplaced AWG', '192.0.2.90', 'mock', crypto=crypto)
+    service.create_node(s, 'Unplaced hop', '192.0.2.91', 'mock', kind='hop', hop_ip='192.0.2.91', wan_interface='eth0', crypto=crypto)
     for i, name in enumerate(('Mock-Atlantic', 'Mock-Boreal', 'Mock-Coastal')):
         instance = service.create_instance(s, f'wg{i}', 12000+i, f'10.10.{i}.1/24', crypto=crypto)
         instance.snat_ip = f'203.0.113.{50+i}'

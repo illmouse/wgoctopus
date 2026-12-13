@@ -3,12 +3,14 @@
 {% call card(t('topology.graph')) %}
   <div class="topology-controls btn-list mb-2">
     <div><label class="form-label" for="topology-instance">{{ t('topology.focus') }}</label><select class="form-select" id="topology-instance" disabled>{% for instance in snapshot.instances %}<option value="{{ instance.id }}">{{ instance.label }}</option>{% endfor %}</select></div>
-    <div><label class="form-label" for="topology-layout">{{ t('topology.layout') }}</label><select class="form-select" id="topology-layout" data-topology-layout disabled><option value="readable">{{ t('topology.layout_readable') }}</option><option value="elk">{{ t('topology.layout_elk') }}</option></select></div>
     {% for action in ['refresh', 'zoom_in', 'zoom_out', 'fit', 'pause'] %}<button type="button" class="btn" data-topology-action="{{ action }}" aria-label="{{ t('topology.' ~ action) }}"{% if action == 'pause' %} aria-pressed="false"{% endif %} disabled>{% if action == 'zoom_in' %}+{% elif action == 'zoom_out' %}-{% else %}{{ t('topology.' ~ action) }}{% endif %}</button>{% endfor %}
   </div>
   <p class="text-secondary mb-2" data-topology-status role="status" aria-live="polite">{{ t('topology.current' if snapshot.instances else 'topology.empty') }}</p>
   <div data-topology-canvas class="topology-canvas" role="img" aria-label="{{ t('topology.canvas') }}"></div>
-  <p class="text-secondary small mt-2 mb-1">{{ t('topology.legend') }}</p>
+  <div class="topology-legend text-secondary mt-2 mb-1">
+    <div class="topology-legend-group">{% for kind in ['clients', 'hop', 'awg', 'internet'] %}<span><img src="/static/topology-icon-{{ kind }}.svg" alt=""> {{ t('topology.' ~ kind) }}</span>{% endfor %}</div>
+    <div class="topology-legend-group"><span class="topology-legend-active">{{ t('topology.selected_route') }}</span><span class="topology-legend-standby">{{ t('topology.standby') }}</span><span class="topology-legend-unknown">{{ t('topology.association_unknown') }}</span></div>
+  </div>
   <p class="text-secondary small mb-0">{{ t('topology.motion_help') }}</p>
   <div data-topology-fallback class="mt-2">
     <p>{{ t('topology.nojs') }}</p>

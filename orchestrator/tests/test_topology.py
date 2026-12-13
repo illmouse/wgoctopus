@@ -63,7 +63,7 @@ def test_shared_roles_parallel_ingress_and_direct_path(session, topology):
     assert json.loads(json.dumps(result)) == result
 
 
-@pytest.mark.parametrize('endpoint', [None, 'external.example', '192.0.2.1:12345', '<script>'])
+@pytest.mark.parametrize('endpoint', ['external.example', '192.0.2.1:12345', '<script>'])
 def test_unresolved_endpoints_do_not_invent_routes(session, topology, endpoint):
     a, b, *_ = topology
     a.endpoint_host = b.endpoint_host = endpoint
@@ -121,7 +121,9 @@ def test_removal_empty_and_no_dangling_edges(session, topology):
     from wgoctopus_orch.models import Instance
 
     session.execute(delete(Instance))
-    assert snapshot(session)['elements'] == snapshot(session)['instances'] == []
+    result = snapshot(session)
+    assert result['instances'] == []
+    assert len(data(result, 'physical')) == 2
 
 
 @pytest.mark.parametrize('state,seconds,expected,freshness', [
@@ -329,3 +331,65 @@ def test_snapshot_never_resolves_dns_or_connects(session, topology, monkeypatch)
     a, b, *_ = topology
     a.endpoint_host = b.endpoint_host = 'unresolved.example'
     assert all(row['endpoint_resolution'] == 'unknown' for row in snapshot(session)['instances'])
+
+
+def test_blank_endpoint_fallback_selection(session, topology):
+    a, b, shared, other, h1, h2 = topology
+    a.endpoint_host = b.endpoint_host = None
+    h1.ssh_host, h2.ssh_host = 'first.example', 'second.example'
+    other.ssh_host = '2001:db8::1'
+    result = snapshot(session)
+    hop, direct = result['instances']
+    assert (hop['endpoint_source'], hop['endpoint_address'], hop['endpoint_display']) == (
+        'hop_ssh', 'first.example', 'first.example:12000')
+    assert (direct['endpoint_source'], direct['endpoint_display']) == (
+        'placement_ssh', '[2001:db8::1]:12001')
+    targets = data(result, 'endpoint_target')
+    assert {(e['instance_id'], e['target'], e['association']) for e in targets} == {
+        (a.id, f'node:{h1.id}', 'selected_ssh_fallback'),
+        (b.id, f'node:{other.id}', 'selected_ssh_fallback')}
+    assert any(e['target'] == f'node:{h2.id}' for e in data(result, 'endpoint_candidate'))
+    assert 'second.example' not in json.dumps(result)
+    assert shared.ssh_host not in json.dumps(result)
+    assert all(e['basis'] == 'configuration' for e in targets)
+
+
+def test_invalid_fallback_and_standby_not_selected(session, topology):
+    a, b, shared, other, h1, h2 = topology
+    a.endpoint_host = b.endpoint_host = ''
+    h1.ssh_host, h2.ssh_host = 'invalid host', 'valid.example'
+    other.ssh_host = '-'
+    result = snapshot(session)
+    assert result['instances'][0]['endpoint_address'] == 'valid.example'
+    assert result['instances'][1]['endpoint_source'] == 'unknown'
+    session.execute(delete(Placement).where(Placement.instance_id == b.id, Placement.node_id == other.id))
+    assert snapshot(session)['instances'][1]['endpoint_source'] == 'unknown'
+    assert shared.ssh_host not in json.dumps(snapshot(session))
+
+
+def test_unassigned_inventory_includes_unlinked_nodes(session, crypto, topology):
+    _, _, shared, other, h1, h2 = topology
+    unused = service.create_node(session, 'unused', 'secret.unused.example', 'root', crypto=crypto)
+    unused_hop = service.create_node(session, 'unused-hop', 'secret.hop.example', 'root',
+                                     kind='hop', crypto=crypto)
+    result = snapshot(session)
+    physical = {n['node_id']: n for n in data(result, 'physical')}
+    assert physical[unused.id]['globally_unassigned']
+    assert physical[unused_hop.id]['globally_unassigned']
+    assert all(not physical[n.id]['globally_unassigned'] for n in (shared, other, h1, h2))
+    assert 'secret.unused.example' not in json.dumps(result)
+    assert 'secret.hop.example' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('address,display', [
+    ('vpn.example', 'vpn.example:12000'),
+    ('vpn.example:444', 'vpn.example:444'),
+    ('2001:db8::1', '[2001:db8::1]:12000'),
+])
+def test_configured_endpoint_display_and_source(session, topology, address, display):
+    a, *_ = topology
+    a.endpoint_host = address
+    row = snapshot(session)['instances'][0]
+    assert row['endpoint_address'] == address
+    assert row['endpoint_display'] == display
+    assert row['endpoint_source'] == 'configured'

@@ -20,7 +20,7 @@ database without network probes, secret decryption or client inventory.
 
 Visible entities are circles: conceptual clients/groups, physical ingress hops
 and AWG nodes, and conceptual Internet. Clients show the instance name, physical
-nodes show their name, kind and configured ingress/backend addresses, and Internet
+nodes show their name and configured ingress/backend addresses, and Internet
 is labelled Internet. Original duotone icons have light/dark variants; they are
 project drawings rather than official AmneziaWG branding. See
 `orchestrator/src/wgoctopus_orch/static/TOPOLOGY-ICONS.md` for origin and hashes.
@@ -35,19 +35,9 @@ edge IDs reconnect after active-node switches using Cytoscape `move`.
 ## Interaction and layouts
 
 The card uses Tabler 1.7.5, shared typography, theme tokens and translated text.
-The 44px controls select an instance or layout, refresh, zoom, fit and pause.
+The 44px controls select an instance, refresh, zoom, fit and pause.
 Selection highlights configured routes without hiding other instances. Nodes
-can be dragged; the background supports pan and wheel zoom. Readable flow is
-the default; ELK layered offers rightward placement of the identical graph.
-Neither layout creates compound ownership or serial forwarding. Explicit layout
-changes fit the graph; selection and unchanged polling preserve positions.
-Mobile exposes a pannable slice rather than shrinking labels to fit.
-
-ELK errors and the ten-second watchdog restore readable flow with a translated
-announcement and allow retry. Generation guards and the vendored adapter's
-cancellation patch suppress stale writes after toggles, refresh or disposal.
-The engine uses an in-process shim; cancellation cannot preempt synchronous CPU
-work. Large-inventory performance requires separate assessment.
+can be dragged; the background supports pan and wheel zoom. Readable flow places independent routes in columns. Selection and unchanged polling preserve positions. Mobile exposes a pannable slice rather than shrinking labels to fit.
 
 The graph is outside the dashboard's ten-second status fragment. Fragment swaps
 preserve graph state. The paired status focus guard uses the external HTMX
@@ -87,7 +77,6 @@ loopback URL as the dedicated fixture and put evidence outside the checkout:
 
 ```sh
 TOPOLOGY_BASE_URL=http://127.0.0.1:18876 TOPOLOGY_EVIDENCE_DIR=/tmp/topology-browser PLAYWRIGHT_MODULE=/path/to/playwright node tests/topology_browser.cjs
-TOPOLOGY_BASE_URL=http://127.0.0.1:18876 TOPOLOGY_EVIDENCE_DIR=/tmp/topology-elk PLAYWRIGHT_MODULE=/path/to/playwright node tests/topology_elk_browser.cjs
 PYTHONPATH=src python -m pytest -q
 ruff check src tests dev/topology_fixture.py
 ```
@@ -96,17 +85,11 @@ The main browser harness mutates only synthetic records and checks real
 create/delete/refresh, active switches, selection, configured motion, pause and
 reduced motion, status-fragment isolation, pan/zoom, cleanup/remount, polling,
 backoff, timeout, logout, denial and disposal. It captures desktop/mobile,
-light/dark and no-JavaScript views. The ELK harness freezes a seeded snapshot
-for same-data layout comparisons and checks icon decoding, rightward edges,
-unchanged refresh, cancellation, failure fallback, watchdog and retry. Both
-require actual application assets and translated fresh-process labels.
+light/dark and no-JavaScript views.
 
 Visibility and persisted restoration checks simulate browser events; they do
 not prove OS backgrounding or real back/forward-cache admission. These tests
 do not establish real infrastructure health, screen-reader usability,
 Firefox/WebKit compatibility or production readiness. Evidence is not packaged.
 
-Cytoscape 3.34.2 (MIT), cytoscape-elk 2.3.0 (MIT, lifecycle patch) and elkjs
-0.9.3 (EPL-2.0, unmodified) are vendored with notices, pinned source URLs and
-hashes in `static/vendor/cytoscape/PROVENANCE.md`. Package data includes graph
-partials, translations, JS/CSS, eight SVGs and vendor files.
+Cytoscape 3.34.2 (MIT) is vendored with notices and hashes in `static/vendor/cytoscape/PROVENANCE.md`.

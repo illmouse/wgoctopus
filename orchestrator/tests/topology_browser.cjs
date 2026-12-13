@@ -2,9 +2,10 @@
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const base = process.env.TOPOLOGY_BASE_URL || 'http://127.0.0.1:18766';
+const base = process.env.TOPOLOGY_BASE_URL;
+assert(base, 'Set TOPOLOGY_BASE_URL to the disposable fixture');
 assert(new URL(base).hostname === '127.0.0.1' && new URL(base).protocol === 'http:', 'Use a disposable loopback fixture');
-const evidence = process.env.TOPOLOGY_EVIDENCE_DIR || 'dev/topology-evidence/readable-flow';
+const evidence = process.env.TOPOLOGY_EVIDENCE_DIR || '/tmp/topology-browser';
 fs.mkdirSync(evidence, { recursive: true });
 (async () => {
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
@@ -31,7 +32,7 @@ fs.mkdirSync(evidence, { recursive: true });
       return { nodes:c.nodes().map(n => ({...n.data(), x:n.position('x')})), edges:c.edges().map(e => e.data()) };
     });
     assert(!initial.nodes.some(n => n.kind === 'endpoint'));
-    assert.equal(initial.nodes.filter(n => n.kind === 'physical').length, 5);
+    assert.equal(initial.nodes.filter(n => n.kind === 'physical').length, 7);
     for (const n of initial.nodes) assert(n.icon.startsWith('/static/topology-icon-'));
     for (const e of initial.edges) {
       const source = initial.nodes.find(n => n.id === e.source), target = initial.nodes.find(n => n.id === e.target);
@@ -56,9 +57,13 @@ fs.mkdirSync(evidence, { recursive: true });
     assert.equal(await page.locator('[data-topology-fallback]').isVisible(), false);
     assert.equal(await page.locator('#status [data-topology]').count(), 0);
     assert.equal(await page.locator('a[href="/ui/topology"]').count(), 0);
-    assert.equal((await graph()).nodes, 11); assert.equal((await graph()).canvases, 3);
+    assert.equal((await graph()).nodes, 13); assert.equal((await graph()).canvases, 3);
     assert((await graph()).moving.every(e => e.instance_id === 1 && (e.kind === 'endpoint_target' || e.forwarding === true || e.kind === 'internet')));
-    assert((await graph()).edges.filter(e => e.kind === 'placement').every(e => e.forwarding === false));
+    assert((await graph()).edges.some(e => e.kind === 'placement' && e.display_label.startsWith('Standby ') && e.forwarding === false));
+    assert((await graph()).moving.some(e => e.kind === 'endpoint_target'));
+    assert((await graph()).moving.every(e => e.kind !== 'placement' && e.kind !== 'endpoint_candidate'));
+    assert(initial.nodes.filter(n => n.kind === 'physical' && n.globally_unassigned).length === 2);
+    assert(initial.nodes.filter(n => n.kind === 'physical').every(n => !n.display_label.includes('Ingress hop') && !n.display_label.includes('AWG node')));
     const first = (await graph()).offset; await page.waitForTimeout(300); assert.notEqual((await graph()).offset, first);
     await page.locator('[data-topology-action=pause]').click(); assert.equal((await graph()).moving.length, 0);
     await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -129,11 +134,11 @@ fs.mkdirSync(evidence, { recursive: true });
     assert.equal(created.status(), 303);
     const id = created.headers().location.split('/').pop();
     await refresh(); await page.selectOption('#topology-instance', id);
-    assert.equal((await graph()).nodes, 12);
+    assert.equal((await graph()).nodes, 14);
     assert.equal((await admin.request.post(base + `/ui/instances/${id}/delete`, { headers, form: { confirm: 'yes' }, maxRedirects: 0 })).status(), 303);
     await page.evaluate(() => document.querySelector('[data-topology-action=refresh]').click());
     await page.waitForFunction(() => !document.querySelector('[data-topology-status]').textContent.includes('Refreshing snapshot.'));
-    assert.equal(await page.locator('#topology-instance').inputValue(), '1'); assert.equal((await graph()).nodes, 11);
+    assert.equal(await page.locator('#topology-instance').inputValue(), '1'); assert.equal((await graph()).nodes, 13);
     // HTMX swap lifecycle: real HTMX cleanup/load, repeat without adding scripts or globals.
     for (let n = 0; n < 3; n++) {
       await page.evaluate(async () => { await htmx.ajax('GET', '/ui/instances', { target: 'main', select: 'main > *', swap: 'innerHTML' }); });

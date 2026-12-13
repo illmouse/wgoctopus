@@ -72,9 +72,7 @@ def test_topology_model_snapshot_and_safe_rendering(topology_ui, role):
     assert "&lt;script&gt;alert(2)&lt;/script&gt;" in page.text
     assert 'href="/ui/topology"' not in page.text
     assert 'aria-current="page"' in page.text
-    assert 'id="topology-layout"' in page.text
-    assert '<option value="readable">Readable flow</option>' in page.text
-    assert '<option value="elk">ELK layered</option>' in page.text
+    assert 'id="topology-layout"' not in page.text
     assert "data-topology-inspector" not in page.text
     assert "data-topology-details" not in page.text
     assert "data-topology-nodes" not in page.text
@@ -128,7 +126,8 @@ def test_topology_refresh_removal_and_empty(topology_ui):
         for instance in s.query(Instance):
             s.delete(instance)
     snapshot = client.get("/ui/topology/snapshot").json()
-    assert snapshot["instances"] == [] and snapshot["elements"] == []
+    assert snapshot["instances"] == []
+    assert all(e["data"]["kind"] == "physical" and e["data"]["globally_unassigned"] for e in snapshot["elements"])
     page = client.get("/ui/")
     assert page.status_code == 200
     assert "No instances configured." in page.text
@@ -142,10 +141,6 @@ def test_topology_assets_and_packaging(topology_ui):
         "topology.js",
         "vendor/cytoscape/cytoscape-3.34.2.min.js",
         "vendor/cytoscape/LICENSE",
-        "vendor/cytoscape/cytoscape-elk-2.3.0.js",
-        "vendor/cytoscape/elk-0.9.3.bundled.js",
-        "vendor/cytoscape/ELK-LICENSE.md",
-        "vendor/cytoscape/CYTOSCAPE-ELK-LICENSE",
     ):
         assert client.get("/static/" + path).status_code == 200
 

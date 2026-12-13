@@ -2,7 +2,7 @@
 
 Pass only a role obtained from server-side authentication. Labels are plain text:
 use Jinja autoescape / DOM textContent, never innerHTML. Only configured endpoint, explicit ingress
-and effective SNAT addresses are allowed; never export management fallbacks.
+and effective SNAT addresses are allowed, plus the selected SSH endpoint fallback.
 """
 
 from collections.abc import Mapping
@@ -64,6 +64,29 @@ def _configured_endpoint(instance):
     return instance.endpoint_host
 
 
+def _ssh_endpoint(node):
+    value = node.ssh_host
+    try:
+        validated = validate_endpoint_host(value)
+    except ValueError:
+        return None
+    if not validated or (value.count(':') == 1 and value.rsplit(':', 1)[1].isdigit()):
+        return None
+    return value
+
+
+def _endpoint_display(address, port):
+    if not address:
+        return None
+    try:
+        ip = ip_address(address)
+    except ValueError:
+        if address.count(':') == 1 and address.rsplit(':', 1)[1].isdigit():
+            return address
+        return f'{address}:{port}'
+    return f'[{address}]:{port}' if ip.version == 6 else f'{address}:{port}'
+
+
 def _egress(instance, backend):
     if backend is None or backend.kind != 'awg':
         return {"method": "unknown", "source_ip": None, "configuration_source": None,
@@ -95,7 +118,10 @@ def build_topology_snapshot(
     health is unknown unless a timestamped probe evaluation is fresh. This helper
     performs no network access, decryption, mutation, or peer inventory queries.
 
-    Address contract: endpoint_address is the validated stored value, unchanged;
+    Address contract: endpoint_address is the validated stored value, unchanged,
+    or the selected SSH host when the stored endpoint is blank. Linked hops are
+    considered in HopLink id order; direct fallback uses selected active placement.
+    An invalid nonempty stored endpoint remains unknown and never falls back;
     ingress_routes[].ingress_address is hop_ip; backend_address is explicit
     backend_ip only (the renderer may privately fall back to SSH IPv4). Direct
     ingress uses explicit backend_ip, or an endpoint IP already matched to the
@@ -122,7 +148,8 @@ def build_topology_snapshot(
     revisions = {r.node_id: r for r in session.scalars(select(NodeRevision))}
     probes = {(p.hop_id, p.instance_id): p for p in session.scalars(select(Probe))}
     observations = probe_observations or {}
-    elements, rows, used_nodes = [], [], set()
+    elements, rows = [], []
+    assigned_nodes = {p.node_id for p in placements} | {link.hop_id for link in links}
 
     def add_edge(identity, source, target, instance_id, kind, **fields):
         elements.append({"data": {"id": identity, "source": source, "target": target,
@@ -136,21 +163,34 @@ def build_topology_snapshot(
         ingress = [link for link in links if link.instance_id == iid
                    and link.hop_id in nodes and nodes[link.hop_id].kind == "hop"]
         endpoint_address = _configured_endpoint(instance)
+        endpoint_source = 'configured' if endpoint_address else 'unknown'
+        fallback_target = None
+        if not instance.endpoint_host:
+            candidates = [nodes[link.hop_id] for link in ingress] if ingress else (
+                [backend] if backend and backend.kind == 'awg' else [])
+            for candidate in candidates:
+                address = _ssh_endpoint(candidate)
+                if address:
+                    endpoint_address = address
+                    endpoint_source = 'hop_ssh' if ingress else 'placement_ssh'
+                    fallback_target = candidate.id
+                    break
+        endpoint_display = _endpoint_display(endpoint_address, instance.listen_port)
         clients_id, endpoint_id = f"clients:{iid}", f"endpoint:{iid}"
         elements.extend([
             {"data": {"id": clients_id, "kind": "clients", "instance_id": iid,
                       "label": "Clients", "conceptual": True}},
             {"data": {"id": endpoint_id, "kind": "endpoint", "instance_id": iid,
                       "label": "Endpoint", "configured": bool(instance.endpoint_host),
-                      'endpoint_address': endpoint_address, 'listen_port': instance.listen_port}},
+                      'endpoint_address': endpoint_address, 'endpoint_source': endpoint_source,
+                      'endpoint_display': endpoint_display, 'listen_port': instance.listen_port}},
         ])
         add_edge(f"clients-endpoint:{iid}", clients_id, endpoint_id, iid, "conceptual")
         host = _endpoint_host(instance)
-        endpoint_targets = []
+        endpoint_targets = [fallback_target] if fallback_target is not None else []
         routes = []
         for link in ingress:
             hop = nodes[link.hop_id]
-            used_nodes.add(hop.id)
             reason = "no_active_placement" if backend is None else backend_reason(backend, hop)
             if reason is None and backend.kind != "awg":
                 reason = "invalid_backend_kind"
@@ -176,7 +216,7 @@ def build_topology_snapshot(
                 add_edge(f"ingress:{link.id}", f"node:{hop.id}", f"node:{backend.id}",
                          iid, "ingress", configuration_ready=reason is None,
                          basis='configuration', forwarding=reason is None)
-            if host and host == hop.hop_ip:
+            if endpoint_source == 'configured' and host and host == hop.hop_ip:
                 endpoint_targets.append(hop.id)
         # A no-hop deployment alone does not establish where its endpoint resolves.
         if (not ingress and backend and backend.kind == "awg" and host
@@ -192,11 +232,12 @@ def build_topology_snapshot(
                          basis='configuration')
         for target in endpoint_targets:
             add_edge(f"endpoint-target:{iid}:{target}", endpoint_id, f"node:{target}",
-                     iid, 'endpoint_target', association='configured_address_match',
+                     iid, 'endpoint_target',
+                     association=('selected_ssh_fallback' if target == fallback_target
+                                  else 'configured_address_match'),
                      basis='configuration')
         memberships = []
         for placement in members:
-            used_nodes.add(placement.node_id)
             role = placement.role if placement.role in {"active", "standby"} else "unknown"
             memberships.append({"node_id": placement.node_id, "role": role,
                                 "selected_active": placement is active})
@@ -224,7 +265,8 @@ def build_topology_snapshot(
             if direct_address is None and backend.id in endpoint_targets:
                 direct_address = host
         rows.append({'id': iid, 'label': instance.name,
-                     'endpoint_address': endpoint_address, 'listen_port': instance.listen_port,
+                     'endpoint_address': endpoint_address, 'endpoint_source': endpoint_source,
+                     'endpoint_display': endpoint_display, 'listen_port': instance.listen_port,
                      'direct_ingress_address': direct_address,
                      'candidate_node_ids': candidate_targets,
                      'snat_id': snat_id, 'internet_id': internet_id, 'egress': egress,
@@ -232,7 +274,7 @@ def build_topology_snapshot(
                      "endpoint_resolution": "matched" if endpoint_targets else "unknown",
                      "active_node_id": backend.id if backend else None,
                      "placements": memberships, "ingress_routes": routes})
-    for node_id in sorted(used_nodes):
+    for node_id in sorted(nodes):
         node, obs, revision = nodes[node_id], observed.get(node_id), revisions.get(node_id)
         seen_at = obs.last_seen_at if obs else None
         fresh = _fresh(seen_at, now, max_observation_age_seconds)
@@ -245,6 +287,7 @@ def build_topology_snapshot(
                                          and obs.healthy) else "pending"
         elements.append({"data": {"id": f"node:{node_id}", "kind": "physical",
                                    "node_id": node_id, "label": node.name,
+                                   "globally_unassigned": node_id not in assigned_nodes,
                                    "node_kind": node.kind, "enabled": node.enabled,
                                    "configuration": {"state": convergence,
                                        "observed_at": _utc(seen_at).isoformat() if seen_at else None,
