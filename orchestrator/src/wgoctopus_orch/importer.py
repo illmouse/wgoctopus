@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from cryptography.fernet import Fernet
-from sqlalchemy import delete, select
+from sqlalchemy import select
 
 from . import service
 from .awgcps import validate_cps_chain
@@ -28,7 +28,7 @@ from .crypto import Crypto
 from .db import make_engine, make_session_factory, upgrade_to_head
 from .keys import derive_public, generate_keypair
 from .keystore import crypto_for_url
-from .models import Event, Instance, Node, Peer, Placement
+from .models import Instance, Node, Placement
 from .renderer import render_node_state
 
 
@@ -684,6 +684,9 @@ def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = Fals
                 factory = make_session_factory(engine)
                 try:
                     with factory() as session:
+                        if engine.dialect.name == "sqlite":
+                            # SQLite must start a transaction before service savepoints.
+                            session.connection().exec_driver_sql("BEGIN")
                         if session.scalar(select(Instance.id).where(
                                 (Instance.name == name) | (Instance.listen_port == parsed.listen_port))):
                             failure, result = "DUPLICATE_INSTANCE", "FAILED"
@@ -694,19 +697,11 @@ def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = Fals
                                 failure, result = "MASTER_KEY_MISSING", "FAILED"
                             if not failure:
                                 try:
-                                    instance = apply_parsed(session, parsed, name, real_crypto)
-                                except Exception as exc:  # noqa: BLE001 - every apply failure needs cleanup
+                                    apply_parsed(session, parsed, name, real_crypto)
+                                    session.commit()
+                                except Exception as exc:  # noqa: BLE001 - apply and commit need rollback
                                     session.rollback()
                                     failure, result = f"APPLY_FAILED:{type(exc).__name__}", "FAILED"
-                                    created = session.scalar(select(Instance).where(Instance.name == name))
-                                    if created:
-                                        peer_ids = session.scalars(select(Peer.id).where(
-                                            Peer.instance_id == created.id)).all()
-                                        subjects = [str(created.id), *(str(peer_id) for peer_id in peer_ids)]
-                                        session.execute(delete(Peer).where(Peer.instance_id == created.id))
-                                        session.delete(created)
-                                        session.execute(delete(Event).where(Event.subject.in_(subjects)))
-                                        session.commit()
                 finally:
                     engine.dispose()
     except ImportFailure as exc:

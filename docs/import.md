@@ -23,8 +23,9 @@ names, addresses and endpoint hosts) are redacted. Exit codes: `0` success,
 listen port (also argparse's usage-error code).
 
 Dry-run imports into a temporary SQLite database, renders and schema-validates
-the state, then discards it. This staging is necessary because service
-operations commit independently; rollback cannot safely simulate a run.
+the state, then discards it without opening the destination database. A real
+import commits the instance, peers, ownership records and events together in
+one destination transaction; an apply or commit failure rolls it back.
 `--verify-wg0` compares enabled source peers against IPv4 peer entries in a
 WireGuard config; IPv6 entries are ignored. Review the counts, warnings and
 checksum, verify the source backup independently, and run dry-run before

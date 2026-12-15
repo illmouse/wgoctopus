@@ -4,6 +4,26 @@ Notable changes are documented using [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.1.4-beta.1] - 2026-12-15
+
+### Added
+
+- Allow administrators to change node protection in the WebUI with CSRF validation, audit events, and an explanation of the protection boundaries.
+
+### Fixed
+
+- Show the administrator Check IP action even when the node address registry is empty.
+- Commit successful CLI legacy imports and roll back failed imports without deleting existing data.
+- Keep ordinary peers visible when the system account is missing, and safely restore the disabled system account during startup and probe creation or import.
+- Display and preserve an existing SNAT address outside the registry; distinguish omitted form values from an explicit switch to Auto without automatic network changes.
+
+### Upgrade
+
+- No database schema migration is introduced. Back up the database before production acceptance.
+- Startup refuses a conflicting existing identity named system rather than changing its privileges; resolve such a conflict before upgrading.
+- This prerelease does not include the unfinished provisioning and SSH-handoff changes or lossless Amnezia parser improvements. Existing provisioning behavior is unchanged.
+- Prerelease images do not update stable latest tags.
+
 ## [0.1.3] - 2026-12-13
 
 ### Added

@@ -32,6 +32,7 @@ from wgoctopus_orch.models import (
     User,
     UserRequest,
 )
+from wgoctopus_orch.provision import ProvisionRunner
 from wgoctopus_orch.push import PushOutcome, PushStatus
 from wgoctopus_orch.reconciler import Reconciler
 from wgoctopus_orch.transport import DirectHttpTransport
@@ -121,6 +122,38 @@ def add_peer(client, iid, name, owner=None):
 
 def csrf_of(client):
     return {"X-CSRF-Token": client.get("/auth/me").json()["csrf_token"]}
+
+
+def test_node_address_scan_empty_and_permissions(ui, monkeypatch):
+    client, sessions = ui
+    with sessions.begin() as s:
+        webauth.create_account(s, "viewer", PW, "viewer")
+    node_id = add_node(client)["id"]
+    scan_url = f"/ui/nodes/{node_id}/addresses/scan"
+    calls = []
+
+    async def scan_addresses(self, node_id):
+        calls.append(node_id)
+        return {"warnings": [], "unregistered": [{"address": "198.51.100.10",
+                "prefix_len": 24, "interface": "eth0", "mode": "static"}]}
+
+    monkeypatch.setattr(ProvisionRunner, "scan_addresses", scan_addresses)
+    assert login(client).status_code == 200
+    page = client.get(f"/ui/nodes/{node_id}")
+    assert page.status_code == 200 and scan_url in page.text
+    assert client.post(scan_url).status_code == 403
+    response = client.post(scan_url, headers=csrf_of(client))
+    assert response.status_code == 200
+    assert "198.51.100.10/24" in response.text
+    assert f"/ui/nodes/{node_id}/addresses/discovered" in response.text
+    assert calls == [node_id]
+
+    for role in ("ops", "viewer"):
+        assert login(client, role).status_code == 200
+        page = client.get(f"/ui/nodes/{node_id}")
+        assert page.status_code == 200 and scan_url not in page.text
+        assert client.post(scan_url, headers=csrf_of(client)).status_code == 403
+    assert calls == [node_id]
 
 
 def test_fresh_db_startup_readiness_and_auth(tmp_path, crypto, monkeypatch):

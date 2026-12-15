@@ -31,6 +31,21 @@ def _history(session, username):
     session.merge(AdminUsernameHistory(username=username))
 
 
+def ensure_system_user(session):
+    with service._transaction(session):
+        user = session.scalar(select(BotUser).where(BotUser.username == "system"))
+        if user is None:
+            user = BotUser(username="system", role="viewer", status="disabled",
+                           config_limit=0, web_enabled=False, source="local")
+            session.add(user)
+            session.flush()
+        elif (user.role != "viewer" or user.status != "disabled" or user.config_limit != 0
+              or user.web_enabled or user.source != "local" or user.password_hash is not None
+              or user.tg_id is not None or user.tg_username is not None or user.subject is not None):
+            raise UserError("conflict", "reserved system username belongs to a conflicting identity")
+        return user
+
+
 def ensure_user(session, username, *, role="user", config_limit=3, tg_id=None):
     username = normalize_username(username)
     if role not in {"admin", "user"} or config_limit < -1:

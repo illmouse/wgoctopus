@@ -19,8 +19,8 @@ from .models import (
     Peer,
     Probe,
     ProvisionJob,
-    User,
 )
+from .peer_visibility import ordinary_peer
 from .reconciler import NodeState
 from .renderer import active_placement, probe_iface_name
 
@@ -138,7 +138,7 @@ def render_metrics(session: Session, reconciler=None, version="0.1.0", now=None,
     family("wgoctopus_peers", "gauge", "Peers per instance.")
     family("wgoctopus_peers_enabled", "gauge", "Enabled peers per instance.")
     for instance in instances:
-        visible = Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery()
+        visible = ordinary_peer()
         for metric, query in (("wgoctopus_peers", select(func.count(Peer.id)).where(Peer.instance_id == instance.id, visible)),
                               ("wgoctopus_peers_enabled", select(func.count(Peer.id)).where(Peer.instance_id == instance.id, visible, Peer.enabled.is_(True)))):
             sample(metric, {"instance": instance.name}, session.scalar(query) or 0)
@@ -242,7 +242,7 @@ def render_metrics(session: Session, reconciler=None, version="0.1.0", now=None,
         sample("wgoctopus_node_scrape_timestamp_seconds", labels, scrape.at.timestamp())
         known = {(instance_name, peer.public_key): peer.name for peer, instance_name in
                  session.execute(select(Peer, Instance.name).join(Instance).where(
-                     Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery()
+                     ordinary_peer()
                  ).order_by(Peer.id)).all()}
         probe_interfaces = {probe_iface_name(probe.id) for probe in session.scalars(select(Probe)).all()}
         unknown = {}

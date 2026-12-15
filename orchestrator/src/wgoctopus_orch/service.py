@@ -581,7 +581,8 @@ def add_peer(session: Session, instance_id, name=None, *, owner=None, crypto=Non
         username = owner.strip().lstrip("@").lower() if owner and owner != PROBE_OWNER else owner
         owner_user = session.scalar(select(User).where(User.username == username)) if username and username != PROBE_OWNER else None
         if owner == PROBE_OWNER:
-            owner_user = session.scalar(select(User).where(User.username == "system"))
+            from .service_users import ensure_system_user
+            owner_user = ensure_system_user(session)
         elif owner and owner_user is None and re.fullmatch(r"[a-z0-9_]{1,64}", username):
             owner_user = User(username=username, role="user", config_limit=3, web_enabled=False)
             session.add(owner_user)
@@ -638,7 +639,8 @@ def import_peer(session: Session, instance_id, name, *, public_key=None, private
         username = owner.strip().lstrip("@").lower() if owner and owner != PROBE_OWNER else owner
         owner_user = session.scalar(select(User).where(User.username == username)) if username and username != PROBE_OWNER else None
         if owner == PROBE_OWNER:
-            owner_user = session.scalar(select(User).where(User.username == "system"))
+            from .service_users import ensure_system_user
+            owner_user = ensure_system_user(session)
         elif owner and owner_user is None and re.fullmatch(r"[a-z0-9_]{1,64}", username):
             owner_user = User(username=username, role="user", config_limit=3, web_enabled=False)
             session.add(owner_user)

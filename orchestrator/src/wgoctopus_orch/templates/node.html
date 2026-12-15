@@ -8,6 +8,15 @@
 {% endcall %}
 <p><a href="/ui/nodes">{{ t("nodes.title") }}</a> / {{ node.name }}</p>
 {% if node.protected %}{{ badge("protected", "warn") }}{% endif %}{% if not node.enabled %}{{ badge("disabled") }}{% endif %}
+<div class="card mb-3 mt-3"><div class="card-body">
+<h2 class="card-title">{{ t("node.protection_title") }}</h2>
+<p>{{ t("node.protection_hint") }}</p>
+{% if can_provision and node.protected %}<p class="text-warning">{{ t("node.unprotect_confirm") }}</p>{% endif %}
+{% if can_provision %}<form method="post" action="/ui/nodes/{{ node.id }}/protection"{% if node.protected %} data-confirm-form="{{ t('node.unprotect_confirm') }}"{% endif %}>
+<input type="hidden" name="_csrf" value="{{ info.csrf }}"><input type="hidden" name="protected" value="{{ 'false' if node.protected else 'true' }}">
+<button type="submit" class="btn {{ 'btn-warning' if node.protected else 'btn-primary' }}">{{ t("node.unprotect" if node.protected else "node.protect") }}</button>
+</form>{% endif %}
+</div></div>
 {% if node.pinned %}{{ badge(t("node.pinned"), "warn") }}{% if can_provision %}<form method="post" action="/ui/nodes/{{ node.id }}/unpin" class="d-inline"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn">{{ t("node.unpin") }}</button></form>{% endif %}{% endif %}
 {% if can_provision %}
 {% call modal("edit-node", t("node.edit_title", name=node.name)) %}
@@ -66,8 +75,10 @@
 </tr>
 {% else %}<tr><td colspan="7" class="text-secondary">{{ t("node.address_none") }}</td></tr>{% endfor %}
 {% endcall %}
+{% set snat_unregistered = node.snat_ip and node.snat_ip not in (node.addresses|map(attribute="address")|list) %}
+{% if snat_unregistered %}<p class="text-warning" id="snat-warning">{{ t("node.snat_unregistered") }}</p>{% endif %}
 {% if node.addresses and node.addresses|selectattr("mode", "equalto", "dynamic")|list %}<p class="text-warning">{{ t("node.address_dynamic_warning") }}</p>{% endif %}
-{% if can_provision and node.addresses %}
+{% if can_provision %}
 <form method="post" action="/ui/nodes/{{ node.id }}/addresses/scan" class="mb-3"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn">{{ t("node.address_scan") }}</button> {{ help_tip(t("node.address_scan_help")) }}</form>
 {% endif %}
 {% if scan %}
@@ -90,14 +101,13 @@
   <div class="col-6 col-md"><label class="form-label" for="addr-gateway">{{ t("node.address_gateway") }} {{ help_tip(t('node.address_gateway_help'), label=t('node.address_gateway')) }}</label><input class="form-control" id="addr-gateway" name="gateway"></div>
   <div class="col-12 col-md-auto"><button class="btn btn-primary" type="submit" title="{{ t('node.address_add') }}">{{ t("node.address_add") }}</button></div>
 </form>
-{% if node.addresses %}
 <form method="post" action="/ui/nodes/{{ node.id }}/snat" class="row g-2 align-items-end mt-2">
   <input type="hidden" name="_csrf" value="{{ info.csrf }}">
   <div class="col-12 col-md-4"><label class="form-label" for="snat-ip">{{ t("node.snat_ip") }}</label>
-    <select class="form-select" id="snat-ip" name="snat_ip"><option value="">{{ t("node.snat_auto") }}</option>{% for a in node.addresses %}<option value="{{ a.address }}" {% if node.snat_ip == a.address %}selected{% endif %}>{{ a.address }}</option>{% endfor %}</select></div>
+    <select class="form-select" id="snat-ip" name="snat_ip" aria-describedby="snat-hint{% if snat_unregistered %} snat-warning{% endif %}"><option value="" {% if not node.snat_ip %}selected{% endif %}>{{ t("node.snat_auto") }}</option>{% if snat_unregistered %}<option value="{{ node.snat_ip }}" selected>{{ node.snat_ip }}</option>{% endif %}{% for a in node.addresses %}<option value="{{ a.address }}" {% if node.snat_ip == a.address %}selected{% endif %}>{{ a.address }}</option>{% endfor %}</select></div>
   <div class="col-12 col-md-auto"><button class="btn btn-primary" type="submit">{{ t("node.snat_save") }}</button></div>
 </form>
-{% endif %}
+<p class="form-hint" id="snat-hint">{{ t("node.snat_hint") }}</p>
 </div></div>
 {% endif %}
 <h2 class="mb-3">{{ t("node.revisions") }}</h2>

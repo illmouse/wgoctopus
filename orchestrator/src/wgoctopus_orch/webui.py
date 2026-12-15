@@ -59,11 +59,11 @@ from .models import (
     Placement,
     Probe,
     SshKey,
-    User,
     UserInstanceAccess,
     UserRequest,
     WebAccount,
 )
+from .peer_visibility import ordinary_peer
 from .provision import ProvisionError, validate_options
 from .settings_registry import RANGES
 from .topology import build_topology_snapshot
@@ -669,7 +669,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return message(request, info, 403, t("py.role_cannot_open_page", role=info.role))
         with sessions() as s:
             query = select(Peer, Instance.name).join(Instance, Peer.instance_id == Instance.id).where(
-                Peer.user_id != select(WebAccount.id).where(WebAccount.username == "system").scalar_subquery()
+                ordinary_peer()
             )
             if info.role == "user":
                 user = service_users.get_user(s, info.username)
@@ -1184,6 +1184,28 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return message(request, info, 404, t("node.revision_missing"))
         return RedirectResponse(f"/ui/nodes/{node_id}", status_code=303, headers=SECURITY_HEADERS)
 
+    @app.post("/ui/nodes/{node_id}/protection", include_in_schema=False)
+    async def node_protection(node_id: int, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        value = form.get("protected")
+        if value not in ("true", "false"):
+            return Response(status_code=422, headers=SECURITY_HEADERS)
+        with sessions.begin() as s:
+            node = s.get(Node, node_id)
+            if node is None:
+                return Response(status_code=404, headers=SECURITY_HEADERS)
+            protected = value == "true"
+            if node.protected != protected:
+                node.protected = protected
+                service._event(s, "web.node_protection", info.username,
+                               {"node_id": node_id, "protected": protected})
+        return RedirectResponse(f"/ui/nodes/{node_id}", status_code=303, headers=SECURITY_HEADERS)
+
     @app.post("/ui/nodes/{node_id}/unpin", include_in_schema=False)
     async def node_unpin(node_id: int, request: Request):
         info, denied = check(request, "admin", page=False)
@@ -1220,11 +1242,12 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return message(request, info, 409, error)
         return RedirectResponse(f"/ui/nodes/{node_id}", status_code=303, headers=SECURITY_HEADERS)
 
-    async def node_address_action(request, node_id, action):
+    async def node_address_action(request, node_id, action, *, keep_blank_values=False):
         info, denied = check(request, "admin", page=False)
         if denied:
             return denied, None, None
-        form = await form_data(request)
+        form = {key: values[0] for key, values in parse_qs(
+            (await request.body()).decode("utf-8", "replace"), keep_blank_values=keep_blank_values).items()}
         if not valid_csrf(request, info, form):
             return Response(status_code=403, headers=SECURITY_HEADERS), None, None
         try:
@@ -1255,10 +1278,15 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
     @app.post("/ui/nodes/{node_id}/snat", include_in_schema=False)
     async def node_snat_set(node_id: int, request: Request):
         def do(s, actor, form):
-            snat = str(form.get("snat_ip", "")).strip() or None
             node = s.get(Node, node_id)
             if node is None:
                 raise ValueError("unknown node")
+            # Missing preserves the override; blank explicitly selects Auto.
+            if "snat_ip" not in form:
+                return
+            snat = str(form["snat_ip"]).strip() or None
+            if snat == node.snat_ip:
+                return
             if snat:
                 snat = str(ipaddress.ip_address(snat))
                 service.check_node_snat(s, node_id, snat)
@@ -1267,7 +1295,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 s.flush()
                 service.bump_revision(s, node_id, crypto, actor=actor, reason="snat_ip")
                 if kick: kick([node_id])
-        return (await node_address_action(request, node_id, do))[0]
+        return (await node_address_action(request, node_id, do, keep_blank_values=True))[0]
 
     @app.post("/ui/nodes/{node_id}/edit", include_in_schema=False)
     async def node_edit(node_id: int, request: Request):
@@ -2008,30 +2036,39 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         info, denied = check(request, "admin", page=False)
         if denied:
             return denied
-        form = {key: values[0] for key, values in parse_qs((await request.body()).decode("utf-8", "replace")).items()}
+        form = {key: values[0] for key, values in parse_qs(
+            (await request.body()).decode("utf-8", "replace"), keep_blank_values=True).items()}
         if not webauth.check_csrf(info, request.headers.get("x-csrf-token") or form.get("_csrf")):
             return Response(status_code=403, headers=SECURITY_HEADERS)
         try:
-            egress = str(form.get("egress_interface", "")).strip() or None
-            snat = str(form.get("snat_ip", "")).strip() or None
-            dns = service.validate_client_dns(str(form.get("client_dns", "")).strip()) if str(form.get("client_dns", "")).strip() else None
-            if egress and len(egress) > 15:
-                raise ValueError("egress_interface must be at most 15 characters")
             with sessions.begin() as s:
                 instance = s.get(Instance, instance_id)
                 if instance is None:
                     raise ValueError("unknown instance")
-                if snat:
+                # Missing fields preserve their values; explicit blanks clear them.
+                egress = (str(form["egress_interface"]).strip() or None
+                          if "egress_interface" in form else instance.egress_interface)
+                snat = (str(form["snat_ip"]).strip() or None
+                        if "snat_ip" in form else instance.snat_ip)
+                dns = instance.client_dns
+                if "client_dns" in form:
+                    dns_value = str(form["client_dns"]).strip()
+                    dns = service.validate_client_dns(dns_value) if dns_value else None
+                if egress and len(egress) > 15:
+                    raise ValueError("egress_interface must be at most 15 characters")
+                if snat and snat != instance.snat_ip:
+                    ipaddress.ip_address(snat)
                     service.check_instance_snat(s, instance_id, snat)
-                old_egress, old_snat = instance.egress_interface, instance.snat_ip
-                instance.egress_interface = egress
-                instance.snat_ip = snat
-                instance.client_dns = dns
-                node_ids = s.scalars(select(Placement.node_id).where(Placement.instance_id == instance_id)).all()
-                if (old_egress, old_snat) != (egress, snat):
-                    for node_id in node_ids:
-                        service.bump_revision(s, node_id, crypto)
-                service._event(s, "instance.network.updated", str(instance_id), {"egress_interface": egress, "snat_ip": snat, "client_dns": dns})
+                old_values = (instance.egress_interface, instance.snat_ip, instance.client_dns)
+                new_values = (egress, snat, dns)
+                node_ids = []
+                if old_values != new_values:
+                    instance.egress_interface, instance.snat_ip, instance.client_dns = new_values
+                    node_ids = s.scalars(select(Placement.node_id).where(Placement.instance_id == instance_id)).all()
+                    if old_values[:2] != new_values[:2]:
+                        for node_id in node_ids:
+                            service.bump_revision(s, node_id, crypto)
+                    service._event(s, "instance.network.updated", str(instance_id), {"egress_interface": egress, "snat_ip": snat, "client_dns": dns})
             if kick and node_ids:
                 kick(node_ids)
             return Response(status_code=303, headers={**SECURITY_HEADERS, "Location": f"/ui/instances/{instance_id}"})
@@ -2103,7 +2140,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         with sessions() as s:
             total_query = select(func.count(Peer.id)).where(
                 Peer.instance_id == instance_id,
-                Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery(),
+                ordinary_peer(),
             )
             if info.role == "user":
                 user = service_users.get_user(s, info.username)

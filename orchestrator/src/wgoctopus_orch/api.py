@@ -85,6 +85,7 @@ from .models import (
     UserRequest,
     WebAccount,
 )
+from .peer_visibility import ordinary_peer
 from .provision import ProvisionError, ProvisionRunner, validate_options
 from .pull_server import PullServer
 from .reconciler import build_reconciler
@@ -518,6 +519,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 except Exception:
                     log.exception("Database migration failed")
                     raise
+            with sessions.begin() as session:
+                users.ensure_system_user(session)
             if defer_crypto:
                 cipher.bind(load_crypto(sessions, data_dir_for(database_url())))
                 app.state.key_info = cipher.info
@@ -1181,8 +1184,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         return session.scalars(select(Placement.node_id).where(Placement.instance_id == instance_id)).all()
 
     def inst(i, session):
-        system_id = select(User.id).where(User.username == "system").scalar_subquery()
-        peers = session.scalar(select(func.count(Peer.id)).where(Peer.instance_id == i.id, Peer.user_id != system_id))
+        peers = session.scalar(select(func.count(Peer.id)).where(Peer.instance_id == i.id, ordinary_peer()))
         placements = session.scalars(select(Placement).where(Placement.instance_id == i.id)).all()
         return dict(id=i.id, name=i.name, listen_port=i.listen_port, address=i.address, public_key=i.public_key,
                     obfuscation={**{k:v for k,v in i.obfuscation.items() if k != "header_protection_key"},
@@ -1901,8 +1903,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @app.get("/v1/instances/{ident}/peers",dependencies=[Depends(auth)])
     def list_peers(ident:int,owner:str|None=None,enabled:bool|None=None,limit:int=Query(100,ge=1,le=1000),offset:int=Query(0,ge=0),s:Session=Depends(db)):
-        system_id = select(User.id).where(User.username == "system").scalar_subquery()
-        q=select(Peer).where(Peer.instance_id==ident, Peer.user_id != system_id)
+        q=select(Peer).where(Peer.instance_id==ident, ordinary_peer())
         if owner is not None:
             user = s.scalar(select(User).where(User.username == users.normalize_username(owner)))
             q = q.where(Peer.user_id == user.id) if user else q.where(False)
@@ -2096,7 +2097,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             states[state if state in states else "UNKNOWN"] += 1
         return {"nodes_by_state":states,"nodes_unhealthy":s.scalar(select(func.count(NodeObserved.node_id)).where(NodeObserved.healthy.is_(False))),
                 "nodes_online":s.scalar(select(func.count(NodeObserved.node_id)).where(NodeObserved.healthy.is_(True))),
-                "instances":s.scalar(select(func.count(Instance.id))),"peers":s.scalar(select(func.count(Peer.id)).where(Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery()))}
+                "instances":s.scalar(select(func.count(Instance.id))),"peers":s.scalar(select(func.count(Peer.id)).where(ordinary_peer()))}
 
     # Registered unconditionally: the web gate (web_enabled) is checked per request, so it can change live.
     def node_view(s, ident):
@@ -2157,7 +2158,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     def peers_page(s, ident, limit, offset, username=None, q=None, status=None, online=None, sort="name", direction="asc"):
         scope = select(Peer).where(
             Peer.instance_id == ident,
-            Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery(),
+            ordinary_peer(),
         )
         if username is not None:
             owner_user = users.get_user(s, username)
@@ -2444,7 +2445,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     def list_devices(owner: str | None = None, enabled: bool | None = None, active: bool | None = None,
                      limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0),
                      s: Session = Depends(db)):
-        query = select(Peer).where(Peer.user_id != select(User.id).where(User.username == "system").scalar_subquery()).order_by(Peer.id)
+        query = select(Peer).where(ordinary_peer()).order_by(Peer.id)
         if owner is not None:
             user = users.get_user(s, owner)
             query = query.where(Peer.user_id == user.id) if user else query.where(False)
