@@ -45,7 +45,7 @@ def test_invalid_account(state, name):
         pass
 
 
-def test_symlinks_hardlinks_and_permissions(state, tmp_path):
+def test_symlinks_hardlinks_and_permissions(state):
     with journal.open_journal(state, "alice") as entry:
         entry.store({"a": 1})
         path = state / "alice.json"
@@ -53,7 +53,7 @@ def test_symlinks_hardlinks_and_permissions(state, tmp_path):
         with pytest.raises(PermissionError):
             entry.load()
         path.chmod(0o600)
-        link = tmp_path / "link"
+        link = state.parent / "link"
         os.link(path, link)
         with pytest.raises(PermissionError):
             entry.load()
