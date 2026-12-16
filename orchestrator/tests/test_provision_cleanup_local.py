@@ -18,6 +18,8 @@ def fixture(monkeypatch):
         if info.st_uid == os.getuid():
             values[4] = 0
             values[5] = 0
+            if Path(os.readlink(f'/proc/self/fd/{fd}')) in Path.home().parents:
+                values[0] &= ~0o022
         return os.stat_result(values)
 
     monkeypatch.setattr(os, 'fstat', fstat)
@@ -287,6 +289,8 @@ def fstat(fd):
     values = list(info)
     if info.st_uid == os.getuid():
         values[4] = values[5] = 0
+        if os.readlink(f'/proc/self/fd/{fd}') in os.environ['FIXTURE_ANCESTORS'].split(os.pathsep):
+            values[0] &= ~0o022
     return os.stat_result(values)
 os.fstat = fstat
 import json
@@ -300,7 +304,8 @@ assert core._run('rollback', sys.argv[2], 'alice', sys.argv[3], identities) == '
 assert not any(name == 'asyncssh' or name.startswith('asyncssh.') for name in sys.modules)
 '''
     subprocess.run([sys.executable, '-I', '-S', '-c', code, source, str(fixture[0]),
-                    str(fixture[2])], check=True)
+                    str(fixture[2])], check=True,
+                   env={**os.environ, 'FIXTURE_ANCESTORS': os.pathsep.join(map(str, Path.home().parents))})
 
 
 def test_legacy_journal_upgrade_before_apply(fixture):

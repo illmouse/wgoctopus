@@ -18,6 +18,8 @@ def state(monkeypatch):
         values = list(info)
         if info.st_uid == os.getuid():
             values[4] = 0
+            if Path(os.readlink(f'/proc/self/fd/{fd}')) in Path.home().parents:
+                values[0] &= ~0o022
         return os.stat_result(values)
 
     monkeypatch.setattr(journal.os, "fstat", fstat)
@@ -89,6 +91,8 @@ def _wait_for_lock(state, ready, acquired):
         values = list(info)
         if info.st_uid == os.getuid():
             values[4] = 0
+            if Path(os.readlink(f'/proc/self/fd/{fd}')) in Path.home().parents:
+                values[0] &= ~0o022
         return os.stat_result(values)
 
     journal.os.fstat = fstat

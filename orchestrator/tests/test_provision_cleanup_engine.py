@@ -54,7 +54,9 @@ def run_bundled_operations(tmp_path, *, simulate_owner):
             " def test_fstat(fd):\n"
             "  info=original_fstat(fd)\n"
             "  if info.st_uid==os.getuid():\n"
-            "   values=list(info); values[4]=0; values[5]=0; return os.stat_result(values)\n"
+            "   values=list(info); values[4]=0; values[5]=0\n"
+            f"   if os.readlink('/proc/self/fd/'+str(fd)) in {[str(p) for p in Path.home().parents]!r}: values[0] &= ~0o022\n"
+            "   return os.stat_result(values)\n"
             "  return info\n"
             " os.fstat=test_fstat\n"
             " result=module.dispatch(envelope['request'])",
