@@ -2616,12 +2616,16 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
 
     @app.post("/ui/peers/{peer_id}/rename", include_in_schema=False)
     async def peer_rename(peer_id: int, request: Request):
-        info, denied = peer_permission(request, peer_id, write=True)
+        info, denied = peer_permission(request, peer_id)
         if denied:
             return denied
         if not webauth.has_role(info.role, "operator") and info.role != "user":
             return Response(status_code=403, headers=SECURITY_HEADERS)
-        form = {k: v[0] for k, v in parse_qs((await request.body()).decode()).items()}
+        try:
+            body = (await request.body()).decode()
+        except UnicodeDecodeError:
+            return Response(status_code=400, headers=SECURITY_HEADERS)
+        form = {k: v[0] for k, v in parse_qs(body).items()}
         if not webauth.check_csrf(info, request.headers.get("x-csrf-token") or form.get("_csrf")):
             return Response(status_code=403, headers=SECURITY_HEADERS)
         try:

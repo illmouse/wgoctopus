@@ -4,6 +4,13 @@ Notable changes are documented using [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.1.4-beta.5] - 2026-12-16
+
+### Fixed
+
+- Preserve the hidden CSRF token when submitting the peer rename form.
+- Return a controlled HTTP 400 response for malformed UTF-8 form data.
+
 ## [0.1.4-beta.4] - 2026-12-16
 
 ### Fixed
