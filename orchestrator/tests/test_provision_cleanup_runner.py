@@ -585,3 +585,22 @@ def test_api_identity_patch_rejected_after_completed_validation(setup, crypto, m
     with factory() as s:
         assert s.get(ProvisionJob, job).state == 'succeeded'
         assert s.get(Node, node_id).ssh_host == 'host'
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_fail2ban_registered_step_runs_after_handoff(setup, enabled):
+    from wgoctopus_orch.provision_steps import STEPS, fail2ban
+
+    factory, runner, ssh, node_id = setup
+
+    async def distro(ctx):
+        ctx.extra['distro'] = 'debian'
+
+    runner.steps = [Step('detect', distro),
+                    *(step for step in STEPS if step.fn in (mgmt_user, harden, fail2ban))]
+    job = run(runner, node_id, enabled)
+    with factory() as s:
+        assert s.get(ProvisionJob, job).state == 'succeeded'
+        rows = s.query(ProvisionStep).filter_by(job_id=job).order_by(ProvisionStep.seq).all()
+        assert rows[-1].state == ('ok' if enabled else 'skipped')
+    assert any('install -y fail2ban' in cmd for cmd in ssh.commands) is enabled

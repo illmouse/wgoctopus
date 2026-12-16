@@ -4,6 +4,16 @@ Notable changes are documented using [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.1.4-beta.6] - 2026-12-16
+
+### Added
+
+- Provision Fail2ban for SSH only when hardening is explicitly enabled, after management access is bound. Refresh apt indexes before installing its dependencies, bound startup readiness retries, and verify the actual SSH jail after reload.
+
+### Upgrade
+
+- Existing provisioning handoff and SSH cleanup requirements remain in effect. Prerelease images do not update stable latest tags.
+
 ## [0.1.4-beta.5] - 2026-12-16
 
 ### Fixed

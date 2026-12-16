@@ -131,7 +131,8 @@ check 'bootstrap key cannot log in as management user' bash -c "! ssh $SSH_OPTS 
 check 'root SSH login is disabled' bash -c "! ssh $SSH_OPTS -o BatchMode=yes -o ConnectTimeout=5 root@$HOSTADDR true"
 remote 'useradd -m -s /bin/bash wgoctopus-outsider 2>/dev/null || true'
 check 'user outside AllowUsers is rejected' bash -c "! ssh $SSH_OPTS -o BatchMode=yes -o ConnectTimeout=5 wgoctopus-outsider@$HOSTADDR true"
-check 'fail2ban is active' remote 'systemctl is-active --quiet fail2ban'
+# Hardening is not enabled for this job; an existing jail proves nothing about provisioning.
+check 'fail2ban hardening skipped without opt-in' bash -c "curl -fsS -H 'Authorization: Bearer $TOKEN' http://127.0.0.1:$API/v1/provision/jobs/$J1 | jq -e '[.steps[] | select(.name==\"fail2ban\" and .state==\"skipped\")] | length == 1'"
 check 'WGOCTOPUS-INPUT firewall chain is installed' remote 'iptables -S WGOCTOPUS-INPUT >/dev/null'
 check 'ip_forward enabled' remote '[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ]'
 check 'node ssh_user switched to management user' bash -c "curl -fsS -H 'Authorization: Bearer $TOKEN' http://127.0.0.1:$API/v1/nodes/$NID | jq -e '.ssh_user==\"$MGMT\"'"

@@ -117,6 +117,38 @@ def fail2ban_jail(extra_ignoreip=()):
             f"ignoreip = {' '.join(entries)}\n")
 
 
+async def fail2ban(ctx):
+    if ctx.options.get("harden") is not True:
+        ctx.log("fail2ban hardening disabled")
+        return "skipped"
+    if ctx.extra.get("distro") not in {"debian", "ubuntu"}:
+        ctx.log("fail2ban hardening skipped: unsupported distribution")
+        return "skipped"
+    ex = ctx.executor
+    await ex.run("DEBIAN_FRONTEND=noninteractive apt-get update", timeout=600)
+    await ex.run("DEBIAN_FRONTEND=noninteractive apt-get install -y python3-systemd", timeout=600)
+    await ex.run("DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban", timeout=600)
+    jail = fail2ban_jail(getattr(ctx.settings, "fail2ban_ignoreip", ()))
+    await ex.run("install -d -m 0755 /etc/fail2ban/jail.d")
+    await ex.run("tee /etc/fail2ban/jail.d/wgoctopus.conf >/dev/null", stdin=jail.encode())
+    await ex.run("fail2ban-client -t")
+    await ex.run("systemctl enable --now fail2ban")
+    ready = await ex.run(sh("for attempt in 1 2 3 4 5; do "
+        "if timeout 3 fail2ban-client ping; then exit 0; fi; "
+        "if [ $attempt -lt 5 ]; then sleep 1; fi; done; "
+        "echo 'fail2ban server did not become ready for reload' >&2; exit 1"), check=False, timeout=30)
+    if ready.rc:
+        raise ProvisionError(f"fail2ban startup failed: {(ready.err or ready.out)[-500:]}")
+    await ex.run("systemctl reload fail2ban", timeout=30)
+    result = await ex.run(sh("for attempt in 1 2 3 4 5; do "
+        "if systemctl is-active --quiet fail2ban && fail2ban-client status sshd; then exit 0; fi; "
+        "if [ $attempt -lt 5 ]; then sleep 1; fi; done; "
+        "echo 'fail2ban sshd jail not ready after reload' >&2; exit 1"), check=False, timeout=30)
+    if result.rc:
+        raise ProvisionError(f"fail2ban sshd jail verification failed: {(result.err or result.out)[-500:]}")
+    ctx.log("fail2ban sshd jail active")
+
+
 async def harden(ctx):
     """Retire a confirmed bootstrap key or fail closed without a transport."""
     if ctx.options.get("harden") is not True:
@@ -426,6 +458,6 @@ async def wait_healthy(ctx):
 
 
 STEPS = [Step("detect", detect), Step("addresses", addresses), Step("hop network", hop_network), Step("packages", packages), Step("docker", docker),
-         Step("management user", mgmt_user), Step("host security", harden),
+         Step("management user", mgmt_user), Step("host security", harden), Step("fail2ban", fail2ban),
          Step("agent token", token), Step("node key", pull_key),
          Step("agent image", image), Step("agent container", run_agent), Step("health check", wait_healthy)]
