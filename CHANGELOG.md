@@ -4,6 +4,30 @@ Notable changes are documented using [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.1.4-beta.3] - 2026-12-16
+
+### Fixed
+
+- Repair release-test fixtures for group-writable CI workspace ancestors and separate container filesystems without weakening production trust checks. Preserve Docker test exit status and upload failure logs.
+
+- Preserve existing administrator accounts, authorized keys and sudoers files during provisioning; refuse unproven account or filesystem collisions.
+- Verify independent management SSH and sudo access and commit the handoff before bootstrap key retirement. Reuse committed credentials and durable recovery state after partial failures without repeating a confirmed key removal.
+- Keep bootstrap access with harden disabled; fail closed on ambiguous authentication, unsupported policies, target drift and unknown cleanup outcomes.
+- Include pending provisioning keys and encrypted cleanup recovery payloads in data-key rotation.
+
+### Added
+
+- Guarded root public-key-only bootstrap retirement with encrypted durable intent, bounded SSH transport and a target-side recovery journal.
+- SQLite multiprocess claim and bundled-engine AsyncSSH loopback regression coverage; provisioning tests in the Python 3.12 release gate.
+
+### Upgrade
+
+- Back up the database and retain its encryption key before migration 0032_provision_handoff. Downgrading drops pending candidates, handoffs and cleanup recovery state; resolve pending operations first.
+- harden true now means only supported exact bootstrap-key retirement, not global SSH, firewall, PAM or fail2ban hardening. It requires explicit bootstrap_auth_policy keyonly and supported root-owned paths and effective sshd policy. Other cases fail closed.
+- Process crashes can leave a running claim requiring operator investigation. Do not erase intents to force retries. See docs/provisioning-access.md for recovery and trust boundaries.
+- PostgreSQL, live target provisioning and disposable-root permission scenarios have not been verified. Remaining fail2ban, rename-form, Amnezia parser and multi-IP reply-source issues are not included.
+- Prerelease images do not update stable latest tags. Bot and agent publication does not automatically update deployed workloads.
+
 ## [0.1.4-beta.2] - 2026-12-16
 
 ### Fixed
