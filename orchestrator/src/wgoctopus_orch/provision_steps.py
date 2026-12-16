@@ -5,9 +5,6 @@ import re
 import shlex
 from pathlib import Path
 
-import asyncssh
-
-from . import ssh_keys
 from .provision import ProvisionError, Step
 from .provision_addresses import addresses, hop_network
 
@@ -85,48 +82,23 @@ async def mgmt_user(ctx):
     name = ctx.options.get("mgmt_user", "wgoctopus")
     if name == "root" or not name.replace("-", "").replace("_", "").isalnum() or len(name) > 32:
         raise ProvisionError("invalid mgmt_user")
-    private_key = (ctx.node.ssh_private_key_enc and
-                   ctx.extra.get("ssh_private_key"))
-    if not private_key:
-        key = asyncssh.generate_private_key("ssh-ed25519")
-        private_key = key.export_private_key().decode()
-        pub = key.export_public_key().decode().strip()
-        if ctx.save_ssh_key:
-            ctx.save_ssh_key(private_key, pub)
-        ctx.extra["ssh_private_key"] = private_key
-        ctx.secrets.append(private_key)
-        ctx.node.ssh_public_key = pub
-    else:
-        pub = getattr(ctx.node, "ssh_public_key", None)
-        if not pub:
-            raise ProvisionError("stored management SSH key has no public key")
+    candidate_keys = ctx.extra.get("pending_candidate")
+    if not candidate_keys:
+        raise ProvisionError("durable pending management identity is required")
+    private_key, pub = candidate_keys
+    ctx.secrets.append(private_key)
     await _install_user(ctx, name, restricted_authorized_keys(pub, ctx.node.agent_port))
     verifier = getattr(ctx.executor, "verify_management", None)
-    if verifier:
-        original_user = ctx.node.ssh_user
-        ctx.node.ssh_user = name
-        try:
-            await verifier(ctx.node, ctx.settings)
-        finally:
-            ctx.node.ssh_user = original_user
-    ctx.extra["new_ssh_user"] = name
-    # Keep bootstrap access until the per-node key has been proven usable.
-    loader = ctx.global_key_loader or (lambda: ssh_keys.resolve_global_key(ctx.settings))
-    bootstrap = loader()
-    if bootstrap is not None:
-        bootstrap_key = bootstrap.key
-        keypart = bootstrap_key.export_public_key().decode().split()[1]
-        user = shlex.quote(ctx.node.ssh_user)
-        key = shlex.quote(keypart)
-        await ctx.executor.run(sh(
-            "home=$(getent passwd " + user + " | cut -d: -f6); "
-            "[ -n \"$home\" ] && [ -f \"$home/.ssh/authorized_keys\" ] || exit 0; "
-            "tmp=$(mktemp); "
-            "awk -v key=" + key + " '{for (i=1;i<=NF;i++) if ($i==key) next; print}' "
-            "\"$home/.ssh/authorized_keys\" > \"$tmp\"; "
-            "cat \"$tmp\" > \"$home/.ssh/authorized_keys\"; rm -f \"$tmp\""
-        ))
-    ctx.log(f"management user {name} ready")
+    if not callable(verifier) or not callable(ctx.commit_handoff) or not callable(ctx.crypto_encrypt):
+        raise ProvisionError("management SSH verification and durable handoff are required")
+    from types import SimpleNamespace
+    candidate = SimpleNamespace(**vars(ctx.node))
+    candidate.ssh_user = name
+    candidate.ssh_private_key_enc = ctx.crypto_encrypt(private_key)
+    await verifier(candidate, ctx.settings)
+    ctx.commit_handoff(name, private_key, pub)
+    ctx.extra["ssh_private_key"] = private_key
+    ctx.log(f"management user {name} verified; bootstrap cleanup pending")
 
 
 def restricted_authorized_keys(pub, agent_port):
@@ -146,10 +118,25 @@ def fail2ban_jail(extra_ignoreip=()):
 
 
 async def harden(ctx):
-    """Apply idempotent baseline SSH, brute-force, firewall and PAM safeguards."""
-    if ctx.options.get("harden", True) is False:
+    """Retire a confirmed bootstrap key or fail closed without a transport."""
+    if ctx.options.get("harden") is not True:
         ctx.log("security hardening disabled")
         return "skipped"
+    transport = getattr(ctx, "cleanup_transport", None)
+    if transport is not None:
+        from .provision_cleanup_transaction import retire_bootstrap_key
+        await retire_bootstrap_key(transport, ctx.node.id, harden=True)
+        ctx.log("bootstrap key retirement completed")
+        return
+    bootstrap_user = getattr(ctx.executor, "bootstrap_user", None)
+    if bootstrap_user:
+        helper = Path(__file__).with_name("provision_cleanup_inspect.py").read_text()
+        try:
+            await ctx.executor.run(f"python3 -c {shlex.quote(helper)} {shlex.quote(bootstrap_user)}")
+        except Exception as exc:
+            raise ProvisionError("bootstrap authorized_keys inspection refused; manual action required") from exc
+        ctx.log("bootstrap authorized_keys inspected; automatic retirement remains unavailable")
+    raise ProvisionError("bootstrap cleanup pending; safe journaled retirement is not yet available")
     if ctx.extra.get("distro") not in {"debian", "ubuntu"}:
         ctx.log("security hardening skipped: unsupported distribution")
         return "skipped"
@@ -286,11 +273,22 @@ rm -f /etc/ssh/sshd_config.d/99-wgoctopus-hardening.conf
 async def _install_user(ctx, name, line):
     ex = ctx.executor
     q = shlex.quote(name)
-    await ex.run(sh(f"id {q} >/dev/null 2>&1 || useradd -m -s /bin/bash {q}; usermod -s /bin/bash {q}; "
-                    f"install -d -m 0700 -o {q} -g {q} /home/{q}/.ssh"))
-    await ex.run(f"tee /home/{q}/.ssh/authorized_keys >/dev/null", stdin=line.encode())
-    await ex.run(f"chown {q}:{q} /home/{q}/.ssh/authorized_keys; chmod 0600 /home/{q}/.ssh/authorized_keys")
-    await ex.run(f"printf '%s\\n' '{name} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/{q}; chmod 0440 /etc/sudoers.d/{q}; visudo -cf /etc/sudoers.d/{q}")
+    helper = Path(__file__).with_name("provision_key_install.py").read_text()
+    await ex.run(f"python3 -c {shlex.quote(helper)} {q}", stdin=line.encode())
+    await ex.run(sh(_sudoers_install_script(name)))
+
+
+def _sudoers_install_script(name, directory="/etc/sudoers.d"):
+    """Validate a temporary policy before publishing without replacing a collision."""
+    destination = shlex.quote(f"{directory}/wgoctopus-{name}")
+    template = shlex.quote(f"{directory}/.wgoctopus-XXXXXX")
+    policy = shlex.quote(f"{name} ALL=(ALL) NOPASSWD:ALL")
+    return (
+        f"tmp=$(mktemp {template}); trap 'rm -f -- \"$tmp\"' EXIT HUP INT TERM; "
+        f"printf '%s\n' {policy} > \"$tmp\"; chmod 0440 \"$tmp\"; "
+        f"visudo -cf \"$tmp\"; ln -T -- \"$tmp\" {destination} || "
+        "{ echo 'sudoers collision; inspect the existing policy and resolve it manually' >&2; exit 1; }"
+    )
 
 
 async def token(ctx):

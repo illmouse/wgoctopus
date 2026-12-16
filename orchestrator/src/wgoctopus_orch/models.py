@@ -81,6 +81,44 @@ class Node(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
     addresses: Mapped[list["NodeAddress"]] = relationship(cascade="all, delete-orphan", passive_deletes=True, order_by="NodeAddress.id")
 
+class ProvisionHandoff(Base):
+    __tablename__ = "provision_handoffs"
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True)
+    bootstrap_user: Mapped[str] = mapped_column(String, nullable=False)
+    bootstrap_public_key: Mapped[str | None] = mapped_column(Text)
+    bootstrap_auth_method: Mapped[str] = mapped_column(String, default="unknown", server_default="unknown", nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    original_host: Mapped[str | None] = mapped_column(String)
+    original_port: Mapped[int | None] = mapped_column(Integer)
+    harden_opt_in: Mapped[bool | None] = mapped_column(Boolean)
+
+
+class ProvisionCleanupIntent(Base):
+    __tablename__ = "provision_cleanup_intents"
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True)
+    intent_key: Mapped[str] = mapped_column(String, nullable=False)
+    original_host: Mapped[str] = mapped_column(String, nullable=False)
+    original_port: Mapped[int] = mapped_column(Integer, nullable=False)
+    bootstrap_user: Mapped[str] = mapped_column(String, nullable=False)
+    bootstrap_fingerprint: Mapped[str] = mapped_column(String, nullable=False)
+    management_user: Mapped[str] = mapped_column(String, nullable=False)
+    management_fingerprint: Mapped[str] = mapped_column(String, nullable=False)
+    preimage_digest: Mapped[str] = mapped_column(String, nullable=False)
+    postimage_digest: Mapped[str] = mapped_column(String, nullable=False)
+    recovery_payload_enc: Mapped[str | None] = mapped_column(Text)
+
+
+class ProvisionCandidate(Base):
+    __tablename__ = "provision_candidates"
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True)
+    bootstrap_auth_policy: Mapped[str] = mapped_column(String, nullable=False, default="mixed", server_default="mixed")
+    bootstrap_public_key: Mapped[str | None] = mapped_column(Text)
+    context_hash: Mapped[str] = mapped_column(String, nullable=False)
+    public_key: Mapped[str] = mapped_column(Text, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String, nullable=False)
+    private_key_enc: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class NodeAddress(Base):
     """An IP address registered on a node (manual or discovered); egress snat_ip must be one of them when any exist."""
     __tablename__ = "node_addresses"

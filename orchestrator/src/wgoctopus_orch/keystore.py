@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import select, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.engine import make_url
 
 from .crypto import Crypto, set_default_crypto
@@ -38,6 +38,8 @@ ENCRYPTED_COLUMNS = (
     ("peers", "private_key_enc"),
     ("peers", "preshared_key_enc"),
     ("node_revision_history", "encrypted_state"),
+    ("provision_candidates", "private_key_enc"),
+    ("provision_cleanup_intents", "recovery_payload_enc"),
 )
 
 # Secrets re-encrypted by rotate_data_key but that must still be rotated at their source.
@@ -50,11 +52,15 @@ MANUAL_DB_COLUMNS = (
     ("peers.private_key_enc", "peers", "private_key_enc"),
     ("peers.preshared_key_enc", "peers", "preshared_key_enc"),
     ("node_revision_history.encrypted_state", "node_revision_history", "encrypted_state"),
+    ("provision_candidates.private_key_enc", "provision_candidates", "private_key_enc"),
+    ("provision_cleanup_intents.recovery_payload_enc", "provision_cleanup_intents", "recovery_payload_enc"),
 )
 
-# Historical copies: advisory only, not a live credential.
+# Extra guidance for stored historical or pending material.
 MANUAL_DB_NOTES = {
     "node_revision_history.encrypted_state": "advisory: historical secrets; truncate after a real compromise",
+    "provision_candidates.private_key_enc": "advisory: pending management keys require investigation after compromise",
+    "provision_cleanup_intents.recovery_payload_enc": "advisory: recovery images may contain authorized keys",
 }
 
 
@@ -155,15 +161,22 @@ _MISMATCH = ("master key does not match the database (wrapped data key or canary
              "master.key from backup; a new key is never auto-generated over existing data")
 
 
+def _encrypted_columns(session):
+    tables = set(inspect(session.connection()).get_table_names())
+    optional = {'provision_candidates', 'provision_cleanup_intents'}
+    return ((table, column) for table, column in ENCRYPTED_COLUMNS
+            if table not in optional or table in tables)
+
+
 def _db_has_encrypted_data(session) -> bool:
-    for table, column in ENCRYPTED_COLUMNS:
+    for table, column in _encrypted_columns(session):
         if session.execute(text(f"SELECT 1 FROM {table} WHERE {column} IS NOT NULL AND {column} != '' LIMIT 1")).first():
             return True
     return False
 
 
 def _sample_encrypted(session) -> str | None:
-    for table, column in ENCRYPTED_COLUMNS:
+    for table, column in _encrypted_columns(session):
         row = session.execute(text(f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL AND {column} != '' LIMIT 1")).first()
         if row:
             return row[0]
@@ -323,14 +336,15 @@ def rotate_data_key(session_factory, data_dir: Path | None) -> dict:
         old_crypto = Crypto(old_dek)
         new_crypto = Crypto(new_dek)
         try:
-            for table, column in ENCRYPTED_COLUMNS:
+            for table, column in _encrypted_columns(session):
+                primary_key = "node_id" if table in {"provision_candidates", "provision_cleanup_intents"} else "id"
                 rows = session.execute(text(
-                    f"SELECT id, {column} FROM {table} "
+                    f"SELECT {primary_key}, {column} FROM {table} "
                     f"WHERE {column} IS NOT NULL AND {column} != ''"
                 )).all()
                 for row_id, value in rows:
                     session.execute(
-                        text(f"UPDATE {table} SET {column} = :value WHERE id = :id"),
+                        text(f"UPDATE {table} SET {column} = :value WHERE {primary_key} = :id"),
                         {"value": new_crypto.encrypt(old_crypto.decrypt(value)), "id": row_id},
                     )
                 if rows:
@@ -358,7 +372,10 @@ def rotation_report(session_factory) -> dict:
     with session_factory() as session:
         node_keys = _count_where(session, "nodes", "ssh_private_key_enc")
         manual_db = {}
+        available = set(_encrypted_columns(session))
         for label, table, column in MANUAL_DB_COLUMNS:
+            if (table, column) not in available:
+                continue
             count = _count_where(session, table, column)
             if count:
                 manual_db[label] = count

@@ -1,5 +1,7 @@
 """Persisted, restart-safe host provisioning jobs."""
 import asyncio
+import hashlib
+import json
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -7,10 +9,18 @@ from pathlib import Path
 from typing import Protocol
 
 import asyncssh
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from . import ssh_keys
-from .models import Event, Node, ProvisionJob, ProvisionStep, now_utc
+from .models import (
+    Event,
+    Node,
+    ProvisionCandidate,
+    ProvisionHandoff,
+    ProvisionJob,
+    ProvisionStep,
+    now_utc,
+)
 from .transport import host_key_client
 
 
@@ -36,6 +46,13 @@ def _text(data):
     if isinstance(data, bytes):
         return data.decode("utf-8", "replace")
     return data or ""
+
+
+def _keyonly_options():
+    return {"config": None, "client_certs": [], "agent_path": None, "pkcs11_provider": None,
+                  "password_auth": False, "kbdint_auth": False, "host_based_auth": False,
+                  "gss_auth": False, "public_key_auth": True, "preferred_auth": "publickey",
+                  "disable_trivial_auth": True}
 
 
 class SshExecutor:
@@ -73,10 +90,9 @@ class SshExecutor:
     async def verify_management(self, node, settings):
         key = asyncssh.import_private_key(self.crypto.decrypt(node.ssh_private_key_enc))
         conn = await asyncssh.connect(node.ssh_host, port=node.ssh_port,
-            username=node.ssh_user, client_keys=[key], agent_path=None,
-            preferred_auth="publickey", known_hosts=(),
+            username=node.ssh_user, client_keys=[key], known_hosts=(),
             client_factory=host_key_client(node, settings),
-            connect_timeout=settings.ssh_connect_timeout)
+            connect_timeout=settings.ssh_connect_timeout, **_keyonly_options())
         try:
             result = await conn.run("sudo -n true", check=False)
             if result.exit_status:
@@ -86,7 +102,7 @@ class SshExecutor:
             await conn.wait_closed()
 
 
-async def open_executor(node, settings, crypto=None, session_factory=None):
+async def open_executor(node, settings, crypto=None, session_factory=None, *, bootstrap_auth_policy="mixed"):
     password_enc = getattr(node, "ssh_password_enc", None)
     if (getattr(node, "ssh_private_key_enc", None) or password_enc or session_factory is not None) and crypto is None:
         from .crypto import Crypto
@@ -95,11 +111,23 @@ async def open_executor(node, settings, crypto=None, session_factory=None):
     client_keys = [resolved.key] if resolved else None
     if not client_keys and not password_enc:
         raise ProvisionError("node SSH credentials are required")
+    if bootstrap_auth_policy not in {"mixed", "keyonly"}:
+        raise ProvisionError("invalid bootstrap authentication policy")
+    if bootstrap_auth_policy == "keyonly" and not resolved:
+        raise ProvisionError("key-only bootstrap requires a resolved private key")
+    kwargs = {}
+    if bootstrap_auth_policy == "keyonly":
+        kwargs = _keyonly_options()
     conn = await asyncssh.connect(node.ssh_host, port=node.ssh_port, username=node.ssh_user,
-        client_keys=client_keys, password=(crypto.decrypt(password_enc) if password_enc else None),
-        known_hosts=(),
-        client_factory=host_key_client(node, settings), connect_timeout=settings.ssh_connect_timeout)
-    return SshExecutor(conn, node.ssh_user != "root", crypto)
+        client_keys=client_keys, password=(crypto.decrypt(password_enc) if password_enc and not kwargs else None),
+        known_hosts=(), client_factory=host_key_client(node, settings),
+        connect_timeout=settings.ssh_connect_timeout, **kwargs)
+    executor = SshExecutor(conn, node.ssh_user != "root", crypto)
+    executor.bootstrap_user = node.ssh_user
+    executor.bootstrap_auth_policy = bootstrap_auth_policy
+    executor.bootstrap_auth_method = "publickey" if bootstrap_auth_policy == "keyonly" else "unknown"
+    executor.bootstrap_public_key = resolved.key.export_public_key().decode().strip() if resolved else None
+    return executor
 
 
 @dataclass
@@ -109,12 +137,14 @@ class StepContext:
     executor: Executor
     options: dict
     token: str = field(repr=False, default="")
-    secrets: list[str] = field(default_factory=list)
-    extra: dict = field(default_factory=dict)
+    secrets: list[str] = field(default_factory=list, repr=False)
+    extra: dict = field(default_factory=dict, repr=False)
     _lines: list[str] = field(default_factory=list, repr=False)
-    save_ssh_key: object | None = field(default=None, repr=False)
-    global_key_loader: object | None = field(default=None, repr=False)
+    commit_handoff: object | None = field(default=None, repr=False)
+    prepare_candidate: object | None = field(default=None, repr=False)
+    crypto_encrypt: object | None = field(default=None, repr=False)
     session_factory: object | None = field(default=None, repr=False)
+    cleanup_transport: object | None = field(default=None, repr=False)
 
     def log(self, msg):
         self._lines.append(redact(str(msg), self.secrets))
@@ -136,7 +166,7 @@ def redact(text, secrets):
 OPTION_TYPES = {"mgmt_user": str, "image": str, "image_archive": str, "force_image": bool, "pull_server": str,
                 "pull_host_key": str, "health_attempts": int, "health_interval": (int, float), "auto": bool,
                 "login_user": str, "harden": bool, "delivery_mode": str, "agent_image_id": str,
-                "image_digest": str, "expected_image_id": str, "agent_version": str}
+                "image_digest": str, "expected_image_id": str, "agent_version": str, "bootstrap_auth_policy": str}
 
 
 def validate_options(options):
@@ -151,6 +181,8 @@ def validate_options(options):
             raise ProvisionError(f"unknown option: {key}")
         if not isinstance(value, types) or (types is int and isinstance(value, bool)):
             raise ProvisionError(f"invalid option type: {key}")
+    if options.get("bootstrap_auth_policy") not in {None, "mixed", "keyonly"}:
+        raise ProvisionError("bootstrap_auth_policy must be mixed or keyonly")
     if options.get("delivery_mode") not in {None, "pull", "push"}:
         raise ProvisionError("delivery_mode must be pull or push")
     if options.get("image_digest") and not re.fullmatch(
@@ -158,6 +190,15 @@ def validate_options(options):
     ):
         raise ProvisionError("image_digest must be repository@sha256:<64 lowercase hex>")
     return dict(options)
+
+
+def candidate_context(node, username, executor):
+    fields = (node.id, node.ssh_host, node.ssh_port, node.ssh_user, node.ssh_key_id,
+              node.ssh_private_key_enc, node.ssh_public_key, node.ssh_password_enc,
+              username, executor.bootstrap_user, executor.bootstrap_public_key)
+    if getattr(executor, "bootstrap_auth_policy", "mixed") != "mixed":
+        fields += (executor.bootstrap_auth_policy,)
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
 class ProvisionRunner:
@@ -170,9 +211,61 @@ class ProvisionRunner:
         self.is_protected = lambda node: bool(getattr(node, "protected", False))
         self._tasks = {}
 
+    def prepare_candidate(self, node_id, username, executor, expected_node=None):
+        if not hasattr(executor, "bootstrap_user") or not hasattr(executor, "bootstrap_public_key"):
+            raise ProvisionError("bootstrap connection identity unavailable; handoff cannot be saved")
+        with self.session_factory.begin() as s:
+            if s.bind.dialect.name == "sqlite":
+                s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            node = s.scalar(select(Node).where(Node.id == node_id).with_for_update())
+            context_hash = candidate_context(node, username, executor)
+            if expected_node is not None and context_hash != candidate_context(expected_node, username, executor):
+                raise ProvisionError("node identity changed during provisioning; retry after resolving drift")
+            pending = s.get(ProvisionCandidate, node_id)
+            if pending is None:
+                stored_key = (asyncssh.import_private_key(self.crypto.decrypt(node.ssh_private_key_enc))
+                              if node.ssh_private_key_enc else None)
+                bootstrap_is_stored = bool(stored_key and
+                    getattr(executor, "bootstrap_auth_method", None) == "publickey" and
+                    executor.bootstrap_public_key and stored_key.export_public_key().decode().split()[:2]
+                    == executor.bootstrap_public_key.split()[:2])
+                if node.ssh_private_key_enc and not bootstrap_is_stored:
+                    private_key = self.crypto.decrypt(node.ssh_private_key_enc)
+                else:
+                    private_key = asyncssh.generate_private_key("ssh-ed25519").export_private_key().decode()
+                key = asyncssh.import_private_key(private_key)
+                public_key = key.export_public_key().decode().strip()
+                if node.ssh_private_key_enc and not bootstrap_is_stored and (not node.ssh_public_key or
+                        node.ssh_public_key.split()[:2] != public_key.split()[:2]):
+                    raise ProvisionError("stored management SSH identity differs; resolve identity drift")
+                pending = ProvisionCandidate(node_id=node_id, context_hash=context_hash,
+                    public_key=public_key, fingerprint=key.get_fingerprint(),
+                    private_key_enc=self.crypto.encrypt(private_key),
+                    bootstrap_auth_policy=getattr(executor, "bootstrap_auth_policy", "mixed"),
+                    bootstrap_public_key=(executor.bootstrap_public_key if
+                        getattr(executor, "bootstrap_auth_method", "unknown") == "publickey" else None))
+                s.add(pending)
+                s.flush()
+            else:
+                expected_policy = getattr(executor, "bootstrap_auth_policy", "mixed")
+                expected_bootstrap_key = (executor.bootstrap_public_key if
+                    getattr(executor, "bootstrap_auth_method", "unknown") == "publickey" else None)
+                if (pending.context_hash != context_hash or pending.bootstrap_auth_policy != expected_policy or
+                        pending.bootstrap_public_key != expected_bootstrap_key):
+                    raise ProvisionError("pending management identity context changed; resolve pending handoff before retry")
+                private_key = self.crypto.decrypt(pending.private_key_enc)
+                key = asyncssh.import_private_key(private_key)
+                if (key.get_fingerprint() != pending.fingerprint or
+                        key.export_public_key().decode().split()[:2] != pending.public_key.split()[:2]):
+                    raise ProvisionError("pending management identity is inconsistent; resolve pending handoff before retry")
+                public_key = pending.public_key
+            return private_key, public_key
+
     def create_job(self, node_id, options=None, confirm_protected=False):
         with self.session_factory.begin() as s:
-            node = s.get(Node, node_id)
+            if s.bind.dialect.name == "sqlite":
+                s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            node = s.scalar(select(Node).where(Node.id == node_id).with_for_update())
             if node is None:
                 raise ProvisionError("node not found")
             if self.is_protected(node) and not confirm_protected:
@@ -191,14 +284,29 @@ class ProvisionRunner:
     async def run_job(self, job_id):
         executor, token = None, ""
         with self.session_factory.begin() as s:
-            job = s.get(ProvisionJob, job_id)
-            if not job or job.state != "queued":
+            if s.bind.dialect.name == "sqlite":
+                s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            node_id = s.scalar(select(ProvisionJob.node_id).where(ProvisionJob.id == job_id))
+            if node_id is None:
                 return
+            s.scalar(select(Node).where(Node.id == node_id).with_for_update())
+            active = s.scalar(select(ProvisionJob.id).where(ProvisionJob.node_id == node_id,
+                ProvisionJob.id != job_id, ProvisionJob.state == "running").limit(1))
+            if active:
+                return
+            claimed = s.execute(update(ProvisionJob).where(ProvisionJob.id == job_id,
+                ProvisionJob.state == "queued").values(state="running", started_at=now_utc()))
+            if claimed.rowcount != 1:
+                return
+            job = s.get(ProvisionJob, job_id)
             node = s.get(Node, job.node_id)
             snapshot = {k: getattr(node, k) for k in ("id", "name", "kind", "ssh_host", "ssh_port", "ssh_user", "mgmt_mode", "agent_port", "agent_token_enc", "ssh_private_key_enc", "ssh_public_key", "wan_interface", "hop_ip", "ssh_password_enc", "ssh_key_id")}
-            job.state, job.started_at = "running", now_utc()
             options = dict(job.options or {})
+            checkpoint = s.get(ProvisionHandoff, node.id)
+            recovering = bool(checkpoint and checkpoint.status == "pending")
+            completed_handoff = bool(checkpoint and checkpoint.status == "completed")
             node_po = dict(node.provision_options or {})
+            stored_ssh_user = node.ssh_user
             login = None if node.ssh_private_key_enc else (options.get("login_user") or node_po.get("login_user"))
             if login:
                 snapshot["ssh_user"] = login
@@ -208,21 +316,66 @@ class ProvisionRunner:
             snapshot["agent_token_enc"] = None
             from types import SimpleNamespace
             node_obj = SimpleNamespace(**snapshot)
+            expected_node = SimpleNamespace(**{**snapshot, "ssh_user": stored_ssh_user})
             with self.session_factory() as s:
                 token = self.crypto.decrypt(s.get(Node, snapshot["id"]).agent_token_enc)
-            executor = (self.executor_factory(node_obj, self.settings, self.crypto, self.session_factory)
+            connection = (self.executor_factory(node_obj, self.settings, self.crypto, self.session_factory,
+                            bootstrap_auth_policy=options.get("bootstrap_auth_policy", "mixed"))
                         if self.executor_factory is open_executor
                         else self.executor_factory(node_obj, self.settings))
-            if asyncio.iscoroutine(executor) or isinstance(executor, asyncio.Future):
-                executor = await executor
-            def save_ssh_key(private_key, public_key):
+            if asyncio.iscoroutine(connection) or isinstance(connection, asyncio.Future):
+                executor = await connection
+            else:
+                executor = connection
+            def commit_handoff(username, private_key, public_key):
                 encrypted = self.crypto.encrypt(private_key)
                 with self.session_factory.begin() as s:
-                    row = s.get(Node, snapshot["id"])
+                    if s.bind.dialect.name == "sqlite":
+                        s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                    row = s.scalar(select(Node).where(Node.id == snapshot["id"]).with_for_update())
+                    pending = s.get(ProvisionCandidate, row.id)
+                    if (pending is None or pending.context_hash != candidate_context(row, username, executor) or
+                            self.crypto.decrypt(pending.private_key_enc) != private_key or
+                            pending.public_key != public_key):
+                        raise ProvisionError("pending management identity changed before handoff")
+                    checkpoint = s.get(ProvisionHandoff, row.id)
+                    if checkpoint is None:
+                        if not hasattr(executor, "bootstrap_user") or not hasattr(executor, "bootstrap_public_key"):
+                            raise ProvisionError("bootstrap connection identity unavailable; handoff cannot be saved")
+                        auth_method = getattr(executor, "bootstrap_auth_method", "unknown")
+                        if auth_method not in {"publickey", "password"}:
+                            auth_method = "unknown"
+                        bootstrap_key = pending.bootstrap_public_key if auth_method == "publickey" else None
+                        if (auth_method == "publickey" and
+                                (pending.bootstrap_auth_policy != "keyonly" or
+                                 bootstrap_key != executor.bootstrap_public_key)):
+                            raise ProvisionError("bootstrap identity changed before handoff")
+                        if auth_method == "publickey" and not bootstrap_key:
+                            auth_method = "unknown"
+                        shared_key = bootstrap_key and bootstrap_key.split()[:2] == public_key.split()[:2]
+                        if executor.bootstrap_user == username or shared_key:
+                            status = "protected"
+                        elif options.get("harden", True) is False:
+                            status = "deferred"
+                        elif auth_method != "publickey":
+                            status = "manual_action"
+                        else:
+                            status = "pending"
+                        checkpoint = ProvisionHandoff(node_id=row.id, bootstrap_user=executor.bootstrap_user,
+                            bootstrap_public_key=bootstrap_key, bootstrap_auth_method=auth_method, status=status,
+                            original_host=snapshot["ssh_host"], original_port=snapshot["ssh_port"],
+                            harden_opt_in=options.get("harden") is True)
+                        s.add(checkpoint)
+                    row.ssh_user = username
                     row.ssh_private_key_enc = encrypted
                     row.ssh_public_key = public_key
+                    row.ssh_password_enc = None
+                    s.delete(pending)
+                node_obj.ssh_user = username
                 node_obj.ssh_private_key_enc = encrypted
                 node_obj.ssh_public_key = public_key
+                node_obj.ssh_password_enc = None
+
             extra = {}
             if snapshot.get("ssh_private_key_enc"):
                 extra["ssh_private_key"] = self.crypto.decrypt(snapshot["ssh_private_key_enc"])
@@ -230,16 +383,31 @@ class ProvisionRunner:
                 extra["ssh_password"] = self.crypto.decrypt(snapshot["ssh_password_enc"])
             ctx = StepContext(node_obj, self.settings, executor, options, token,
                               [token, extra.get("ssh_private_key", ""), extra.get("ssh_password", "")], extra,
-                              save_ssh_key=save_ssh_key, session_factory=self.session_factory,
-                              global_key_loader=lambda: ssh_keys.resolve_client_key(
-                                  SimpleNamespace(ssh_key_id=snapshot.get("ssh_key_id"), ssh_private_key_enc=None),
-                                  self.settings, self.crypto, self.session_factory))
+                              commit_handoff=commit_handoff, crypto_encrypt=self.crypto.encrypt,
+                              prepare_candidate=lambda name: self.prepare_candidate(snapshot["id"], name, executor, expected_node),
+                              session_factory=self.session_factory)
+            if options.get("harden") is True:
+                from .provision_cleanup_transport import CleanupTransport
+                ctx.cleanup_transport = CleanupTransport(self.session_factory, self.crypto,
+                                                         self.settings, executor, job_id)
+            from .provision_steps import harden, mgmt_user
+            if recovering and options.get("harden") is not True:
+                raise ProvisionError("pending cleanup requires explicit harden opt-in")
+            if not recovering and not completed_handoff and any(step.fn is mgmt_user for step in self.steps):
+                name = options.get("mgmt_user", "wgoctopus")
+                if name == "root" or not name.replace("-", "").replace("_", "").isalnum() or len(name) > 32:
+                    raise ProvisionError("invalid mgmt_user")
+                private, public = ctx.prepare_candidate(name)
+                ctx.extra["pending_candidate"] = (private, public)
+                ctx.secrets.append(private)
             for seq, step in enumerate(self.steps):
                 with self.session_factory.begin() as s:
                     row = s.scalar(select(ProvisionStep).where(ProvisionStep.job_id == job_id, ProvisionStep.seq == seq))
                     row.state, row.started_at, row.log = "running", now_utc(), ""
                 try:
-                    outcome = await step.fn(ctx)
+                    skip = ((recovering and step.fn is not harden) or
+                            (completed_handoff and step.fn in (mgmt_user, harden)))
+                    outcome = "skipped" if skip else await step.fn(ctx)
                     state = "skipped" if outcome == "skipped" else "ok"
                 except asyncio.CancelledError:
                     ctx.log("cancelled")
@@ -265,9 +433,6 @@ class ProvisionRunner:
                 job.state, job.finished_at = "succeeded", now_utc()
                 node_row = s.get(Node, snapshot["id"])
                 if node_row is not None:
-                    if ctx.extra.get("new_ssh_user"):
-                        node_row.ssh_user = ctx.extra["new_ssh_user"]
-                        node_row.ssh_password_enc = None
                     if ctx.extra.get("pull_public_key"):
                         node_row.pull_public_key = ctx.extra["pull_public_key"]
                     if ctx.extra.get("agent_image_id"):
