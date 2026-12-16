@@ -79,6 +79,7 @@ from .models import (
     PeerStats,
     Placement,
     Probe,
+    ProvisionJob,
     SshKey,
     User,
     UserInstanceAccess,
@@ -1775,8 +1776,20 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         return apply_node_patch(ident,body.model_dump(exclude_unset=True),s)
 
     def apply_node_patch(ident,body,s):
-        n=s.get(Node,ident)
+        identity_fields = {"ssh_host", "ssh_port", "ssh_user", "ssh_key_id",
+                           "ssh_private_key", "ssh_public_key", "ssh_password", "mgmt_mode"}
+        if identity_fields & body.keys():
+            if s.bind.dialect.name == "sqlite":
+                s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            n = s.scalar(select(Node).where(Node.id == ident).with_for_update())
+        else:
+            n = s.get(Node, ident)
         if not n: raise HTTPException(404,"unknown node")
+        changed = any(key in body and (key in {"ssh_private_key", "ssh_password"}
+                      or body[key] != getattr(n, key)) for key in identity_fields)
+        if changed and s.scalar(select(ProvisionJob.id).where(ProvisionJob.node_id == ident,
+                ProvisionJob.state.in_(("queued", "running"))).limit(1)):
+            raise HTTPException(409, "node identity cannot change while provisioning is active")
         proposed = {"kind": n.kind, "wan_interface": n.wan_interface, "hop_ip": n.hop_ip, **body}
         mode = body.get("mgmt_mode", n.mgmt_mode)
         if mode != "pull" and (not body.get("ssh_host", n.ssh_host) or not body.get("ssh_user", n.ssh_user)):

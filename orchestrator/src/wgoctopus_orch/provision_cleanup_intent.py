@@ -36,13 +36,13 @@ class _CleanupSnapshot:
     handoff: tuple
 
 
-def _snapshot(session, crypto, node_id, content):
+def _snapshot(session, crypto, node_id, content, *, status='pending'):
     node = session.scalar(select(Node).where(Node.id == node_id).with_for_update())
     handoff = session.scalar(select(ProvisionHandoff).where(
         ProvisionHandoff.node_id == node_id).with_for_update())
     if (node is None or handoff is None or handoff.harden_opt_in is not True or
             not handoff.original_host or not handoff.original_port or not handoff.bootstrap_user or
-            handoff.status != 'pending' or handoff.bootstrap_auth_method != 'publickey' or
+            handoff.status != status or handoff.bootstrap_auth_method != 'publickey' or
             not handoff.bootstrap_public_key):
         raise CleanupRefused('handoff lacks explicit consent or confirmed bootstrap context')
     if ((node.ssh_host, node.ssh_port) != (handoff.original_host, handoff.original_port) or
@@ -157,7 +157,7 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
 
-def _recovery_plan(session, crypto, intent, payload):
+def _recovery_plan(session, crypto, intent, payload, *, status='pending'):
     import base64
     import binascii
     import json
@@ -180,7 +180,7 @@ def _recovery_plan(session, crypto, intent, payload):
                 or base64.b64encode(pre).decode('ascii') != data['preimage']
                 or base64.b64encode(post).decode('ascii') != data['postimage']):
             raise ValueError
-        node, handoff, _, bootstrap_fp, management_fp = _snapshot(session, crypto, intent.node_id, pre)
+        node, handoff, _, bootstrap_fp, management_fp = _snapshot(session, crypto, intent.node_id, pre, status=status)
         expected_post, _ = plan_key_removal(pre, handoff.bootstrap_public_key, node.ssh_public_key)
         keys = [sha256(b' '.join(key_identity(key))).hexdigest()
                 for key in (handoff.bootstrap_public_key, node.ssh_public_key)]

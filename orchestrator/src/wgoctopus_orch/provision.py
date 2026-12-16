@@ -16,6 +16,7 @@ from .models import (
     Event,
     Node,
     ProvisionCandidate,
+    ProvisionCleanupIntent,
     ProvisionHandoff,
     ProvisionJob,
     ProvisionStep,
@@ -201,6 +202,24 @@ def candidate_context(node, username, executor):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
+def validate_completed_handoff(session, node_id, snapshot, crypto):
+    from .provision_bootstrap_cleanup import CleanupRefused
+    from .provision_cleanup_intent import _recovery_plan
+
+    node = session.scalar(select(Node).where(Node.id == node_id).with_for_update())
+    if node is None or any(getattr(node, field) != snapshot[field] for field in (
+            "ssh_host", "ssh_port", "ssh_user", "ssh_private_key_enc", "ssh_public_key",
+            "ssh_key_id", "ssh_password_enc", "mgmt_mode")):
+        raise ProvisionError("node identity changed during provisioning; retry after resolving drift")
+    intent = session.get(ProvisionCleanupIntent, node_id)
+    try:
+        if intent is None or not intent.recovery_payload_enc or len(intent.recovery_payload_enc) > 220000:
+            raise ValueError
+        _recovery_plan(session, crypto, intent, crypto.decrypt(intent.recovery_payload_enc), status="completed")
+    except (ValueError, TypeError, RuntimeError, CleanupRefused) as exc:
+        raise ProvisionError("completed handoff identity cannot be verified; manual reconciliation required") from exc
+
+
 class ProvisionRunner:
     def __init__(self, session_factory, crypto, settings, executor_factory=open_executor, steps=None):
         self.session_factory, self.crypto, self.settings = session_factory, crypto, settings
@@ -313,6 +332,11 @@ class ProvisionRunner:
         subject = snapshot["name"]
         self._event("provision.started", subject, {"job_id": job_id})
         try:
+            if completed_handoff:
+                with self.session_factory.begin() as s:
+                    if s.bind.dialect.name == "sqlite":
+                        s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                    validate_completed_handoff(s, node_id, snapshot, self.crypto)
             snapshot["agent_token_enc"] = None
             from types import SimpleNamespace
             node_obj = SimpleNamespace(**snapshot)
@@ -401,6 +425,11 @@ class ProvisionRunner:
                 ctx.extra["pending_candidate"] = (private, public)
                 ctx.secrets.append(private)
             for seq, step in enumerate(self.steps):
+                if completed_handoff:
+                    with self.session_factory.begin() as s:
+                        if s.bind.dialect.name == "sqlite":
+                            s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                        validate_completed_handoff(s, node_id, snapshot, self.crypto)
                 with self.session_factory.begin() as s:
                     row = s.scalar(select(ProvisionStep).where(ProvisionStep.job_id == job_id, ProvisionStep.seq == seq))
                     row.state, row.started_at, row.log = "running", now_utc(), ""
@@ -429,6 +458,10 @@ class ProvisionRunner:
                     row = s.scalar(select(ProvisionStep).where(ProvisionStep.job_id == job_id, ProvisionStep.seq == seq))
                     row.state, row.log, row.finished_at = state, "\n".join(ctx._lines), now_utc()
             with self.session_factory.begin() as s:
+                if completed_handoff:
+                    if s.bind.dialect.name == "sqlite":
+                        s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                    validate_completed_handoff(s, node_id, snapshot, self.crypto)
                 job = s.get(ProvisionJob, job_id)
                 job.state, job.finished_at = "succeeded", now_utc()
                 node_row = s.get(Node, snapshot["id"])

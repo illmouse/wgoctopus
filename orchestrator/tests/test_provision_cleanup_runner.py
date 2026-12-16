@@ -436,3 +436,152 @@ def test_data_key_rotation_before_migration_0032(session, tmp_path, monkeypatch)
     with factory() as s:
         assert rotated.decrypt(s.get(Node, node_id).agent_token_enc) == 'old-token'
     assert 'provision_candidates.private_key_enc' not in rotation_report(factory)['manual_db']
+
+
+@pytest.mark.parametrize('drift', [
+    'host', 'port', 'user', 'private', 'public', 'intent_host', 'intent_user',
+    'intent_fingerprint', 'intent_payload', 'missing_intent',
+])
+def test_completed_handoff_refuses_drift_before_connect(setup, crypto, drift):
+    factory, runner, _ssh, node_id = setup
+    run(runner, node_id, True)
+    other = asyncssh.generate_private_key('ssh-ed25519')
+    with factory.begin() as s:
+        node = s.get(Node, node_id)
+        intent = s.get(ProvisionCleanupIntent, node_id)
+        if drift == 'host':
+            node.ssh_host = 'changed-host'
+        elif drift == 'port':
+            node.ssh_port = 2222
+        elif drift == 'user':
+            node.ssh_user = 'changed-user'
+        elif drift == 'private':
+            node.ssh_private_key_enc = crypto.encrypt(other.export_private_key().decode())
+        elif drift == 'public':
+            node.ssh_public_key = other.export_public_key().decode().strip()
+        elif drift == 'intent_host':
+            intent.original_host = 'changed-host'
+        elif drift == 'intent_user':
+            intent.management_user = 'changed-user'
+        elif drift == 'intent_fingerprint':
+            intent.management_fingerprint = other.get_fingerprint()
+        elif drift == 'intent_payload':
+            intent.recovery_payload_enc = crypto.encrypt('{}')
+        else:
+            s.delete(intent)
+    calls = []
+    runner.executor_factory = lambda *_: calls.append('connected')
+    async def later(ctx):
+        calls.append('later')
+    runner.steps.append(Step('later', later))
+    job = run(runner, node_id, False)
+    with factory() as s:
+        result = s.get(ProvisionJob, job)
+        assert result.state == 'failed'
+        assert 'manual reconciliation required' in result.error
+    assert calls == []
+
+
+def test_completed_handoff_retry_accepts_hardening_disabled(setup):
+    factory, runner, ssh, node_id = setup
+    run(runner, node_id, True)
+    retry = run(runner, node_id, False)
+    with factory() as s:
+        assert s.get(ProvisionJob, retry).state == 'succeeded'
+    assert ssh.applies == 1
+
+
+@pytest.mark.parametrize('damage', ['account', 'policy', 'preimage'])
+def test_completed_handoff_rejects_tampered_recovery_payload(setup, crypto, damage):
+    import base64
+    import hashlib
+    import json
+
+    factory, runner, _ssh, node_id = setup
+    run(runner, node_id, True)
+    with factory.begin() as s:
+        intent = s.get(ProvisionCleanupIntent, node_id)
+        payload = json.loads(crypto.decrypt(intent.recovery_payload_enc))
+        if damage in ('account', 'policy'):
+            del payload['context'][damage]
+        else:
+            payload['preimage'] = base64.b64encode(b'tampered').decode()
+        identity = {key: payload[key] for key in ('context', 'keys', 'pre', 'post')}
+        identity['intent_id'] = payload['intent_id']
+        def canonical(obj):
+            return json.dumps(obj, sort_keys=True, separators=(',', ':'), allow_nan=False)
+        payload['intent_digest'] = hashlib.sha256(canonical(identity).encode()).hexdigest()
+        intent.recovery_payload_enc = crypto.encrypt(canonical(payload))
+    calls = []
+    runner.executor_factory = lambda *_: calls.append('connected')
+    job = run(runner, node_id, False)
+    with factory() as s:
+        result = s.get(ProvisionJob, job)
+        assert result.state == 'failed'
+        assert 'manual reconciliation required' in result.error
+    assert calls == []
+
+
+def test_completed_handoff_direct_drift_before_finish_fails(setup):
+    factory, runner, _ssh, node_id = setup
+    run(runner, node_id, True)
+    async def drift(_ctx):
+        with factory.begin() as s:
+            s.get(Node, node_id).ssh_host = 'changed-during-job'
+    runner.steps.append(Step('drift', drift))
+    job = run(runner, node_id, False)
+    with factory() as s:
+        result = s.get(ProvisionJob, job)
+        assert result.state == 'failed'
+        assert 'identity changed' in result.error
+
+
+@pytest.mark.parametrize('field', [
+    'ssh_host', 'ssh_port', 'ssh_user', 'ssh_private_key', 'ssh_public_key', 'ssh_password',
+])
+@pytest.mark.parametrize('state', ['queued', 'running'])
+def test_api_rejects_identity_patch_during_job(tmp_path, crypto, monkeypatch, field, state):
+    from fastapi.testclient import TestClient
+    from test_smoke import BEARER, build
+
+    from wgoctopus_orch import service
+
+    app, factory, engine = build(tmp_path, crypto, monkeypatch)
+    key = asyncssh.generate_private_key('ssh-ed25519')
+    values = {'ssh_host': 'other-host', 'ssh_port': 2222, 'ssh_user': 'other-user',
+              'ssh_private_key': key.export_private_key().decode(),
+              'ssh_public_key': key.export_public_key().decode().strip(), 'ssh_password': 'other-password'}
+    with TestClient(app) as client:
+        with factory.begin() as s:
+            node = service.create_node(s, 'guarded', 'host', 'root', crypto=crypto)
+            node_id = node.id
+            s.add(ProvisionJob(node_id=node_id, state=state, options={}))
+        response = client.patch(f'/v1/nodes/{node_id}', json={field: values[field]}, headers=BEARER)
+        assert response.status_code == 409, response.text
+        unchanged = client.patch(f'/v1/nodes/{node_id}', json={'ssh_host': 'host'}, headers=BEARER)
+        assert unchanged.status_code == 200, unchanged.text
+    engine.dispose()
+
+
+def test_api_identity_patch_rejected_after_completed_validation(setup, crypto, monkeypatch):
+    from fastapi.testclient import TestClient
+    from test_smoke import BEARER, RecordingReconciler
+
+    from wgoctopus_orch.api import create_app
+
+    factory, runner, _ssh, node_id = setup
+    run(runner, node_id, True)
+    monkeypatch.setenv('WGOCTOPUS_API_TOKEN', 'test-admin-token')
+    app = create_app(session_factory=factory, reconciler=RecordingReconciler(), crypto=crypto, migrate=False)
+    async def patch_during_step(_ctx):
+        key = asyncssh.generate_private_key('ssh-ed25519')
+        for change in ({'ssh_host': 'changed'}, {'ssh_user': 'changed'},
+                       {'ssh_private_key': key.export_private_key().decode()}):
+            response = client.patch(f'/v1/nodes/{node_id}', json=change, headers=BEARER)
+            assert response.status_code == 409, response.text
+    runner.steps.append(Step('patch_attempt', patch_during_step))
+    with TestClient(app) as client:
+        job = run(runner, node_id, False)
+    with factory() as s:
+        assert s.get(ProvisionJob, job).state == 'succeeded'
+        assert s.get(Node, node_id).ssh_host == 'host'

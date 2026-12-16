@@ -4,6 +4,17 @@ Notable changes are documented using [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.1.4-beta.4] - 2026-12-16
+
+### Fixed
+
+- Prevent changes to node SSH identity or management mode while provisioning is queued or running. Revalidate completed handoff identity and its encrypted cleanup recovery evidence before provisioning, before each step, and before reporting success, failing closed on drift or unverifiable evidence.
+
+### Upgrade
+
+- Completed legacy handoffs without a valid cleanup intent or recovery payload require manual reconciliation before reprovisioning. Authorized management key rotation also invalidates the recorded handoff evidence and requires manual reconciliation; do not erase cleanup intents to force retries. See `docs/provisioning-access.md` for recovery and trust boundaries.
+- The migration 0032 backup, downgrade, bootstrap policy and operational limitations documented for 0.1.4-beta.3 still apply. Prerelease images do not update stable latest tags.
+
 ## [0.1.4-beta.3] - 2026-12-16
 
 ### Fixed
