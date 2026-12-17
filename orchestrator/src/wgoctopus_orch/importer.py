@@ -192,6 +192,21 @@ def parse_amnezia(source_dir: str | Path) -> ParsedInstance:
                           peers=peers)
 
 
+def _host_route(value: str) -> str:
+    try:
+        parts = value.split(",")
+        if len(parts) != 1:
+            raise _failure("UNSUPPORTED_PEER_ALLOWED_IPS_USE_ONE_HOST_ROUTE")
+        route = ipaddress.ip_interface(parts[0].strip())
+        if route.network.prefixlen != route.max_prefixlen:
+            raise _failure("UNSUPPORTED_PEER_ALLOWED_IPS_USE_ONE_HOST_ROUTE")
+        return str(route.ip)
+    except ImportFailure:
+        raise
+    except ValueError:
+        raise _failure("UNSUPPORTED_PEER_ALLOWED_IPS_USE_ONE_HOST_ROUTE") from None
+
+
 def parse_server_conf(text: str) -> ParsedInstance:
     """Parse a server-side WireGuard/Amnezia .conf file without retaining client secrets."""
     sections: list[tuple[str, dict[str, str]]] = []
@@ -211,7 +226,12 @@ def parse_server_conf(text: str) -> ParsedInstance:
             sections.append(current)
         elif current and "=" in line:
             key, value = line.split("=", 1)
-            current[1][key.strip().lower()] = value.strip()
+            key = key.strip().lower()
+            if key in current[1]:
+                raise _failure("DUPLICATE_PARAMETER")
+            current[1][key] = value.strip()
+        else:
+            raise _failure("BAD_STRUCTURE")
     interfaces = [values for kind, values in sections if kind == "interface"]
     if len(interfaces) != 1:
         raise _failure("BAD_STRUCTURE")
@@ -223,7 +243,7 @@ def parse_server_conf(text: str) -> ParsedInstance:
             private, public = generate_keypair()
         else:
             public = derive_public(private)
-        address = interface["address"].split(",", 1)[0].strip()
+        address = interface["address"].strip()
         port = int(interface["listenport"])
         ipaddress.ip_interface(address)
     except (KeyError, ValueError, TypeError):
@@ -236,10 +256,12 @@ def parse_server_conf(text: str) -> ParsedInstance:
             if values.get("privatekey"):
                 raise _failure("PEER_PRIVATE_KEY_UNSUPPORTED")
             key = values["publickey"]
-            allowed = values["allowedips"].split(",", 1)[0].strip()
+            allowed = _host_route(values["allowedips"])
             peers.append(ParsedPeer(peer_names.get(index) or values.get("name", f"peer-{len(peers)+1}"),
                                     key, None, values.get("presharedkey"),
-                                    str(ipaddress.ip_interface(allowed).ip), True, None))
+                                    allowed, True, None))
+    except ImportFailure:
+        raise
     except (KeyError, ValueError):
         raise _failure("BAD_STRUCTURE") from None
     _unique_peers(peers)
@@ -255,6 +277,10 @@ def parse_server_conf(text: str) -> ParsedInstance:
               "maxhandshakeattempts": "max_handshake_attempts",
               "randomtrailers": "random_trailers", "disablecookies": "disable_cookies"}
     for kind, values in sections:
+        allowed = (set(fields) | {"privatekey", "address", "listenport", "mtu", "endpoint", "dns"}
+                   if kind == "interface" else {"publickey", "presharedkey", "allowedips", "name"})
+        if kind not in {"interface", "peer"} or set(values) - allowed:
+            raise _failure("UNSUPPORTED_SERVER_PARAMETER")
         if kind == "interface":
             obfuscation.update({target: values[source] for source, target in fields.items()
                                 if source in values})
@@ -263,7 +289,7 @@ def parse_server_conf(text: str) -> ParsedInstance:
     if "disable_cookies" in obfuscation:
         obfuscation["disable_cookies"] = _bool(obfuscation["disable_cookies"])
     version = _detect_awg_version(obfuscation)
-    mtu = _int_or_none(interface.get("mtu"))
+    mtu = _import_mtu(interface.get("mtu"))
     parsed = ParsedInstance(
         "conf", port, address, private, public, obfuscation, mtu=mtu,
         endpoint_host=interface.get("endpoint"),
@@ -272,6 +298,17 @@ def parse_server_conf(text: str) -> ParsedInstance:
     if generated:
         parsed.warnings.append(Warning("PRIVATE_KEY_GENERATED", 1))
     return parsed
+
+
+def _import_mtu(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not re.fullmatch(r"[0-9]+", str(value)):
+        raise _failure("INVALID_MTU")
+    mtu = int(value)
+    if not 68 <= mtu <= 65535:
+        raise _failure("INVALID_MTU")
+    return mtu
 
 
 def _int_or_none(value: Any) -> int | None:

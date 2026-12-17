@@ -1649,10 +1649,14 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 return message(request, info, 413, t("py.configuration_file_exceeds_256_kib"))
             from .importer import ImportFailure, _count_warnings, parse_server_conf, validate_parsed
             parsed = parse_server_conf(raw.decode("utf-8"))
-            if validate_parsed(parsed):
-                raise ImportFailure("INVALID_CONFIG")
+            problems = validate_parsed(parsed)
+            if problems:
+                return JSONResponse(status_code=422, content={"detail": [
+                    {"code": problem.code, "field": problem.field} for problem in problems
+                ]}, headers=SECURITY_HEADERS)
             parsed.obfuscation = service.complete_import_obfuscation(parsed.obfuscation, parsed.mtu, parsed.awg_version)
             with sessions.begin() as s:
+                _begin_sqlite_outer_transaction(s)
                 instance = service.create_instance(
                     s, str(form.get("name", "")).strip(), parsed.listen_port, parsed.address,
                     private_key=parsed.private_key, obfuscation=parsed.obfuscation or None,
@@ -1670,6 +1674,9 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 ident = instance.id
             warnings = ", ".join(f"{w.code} ({w.count})" for w in _count_warnings(parsed.warnings)) or "none"
             return message(request, info, 201, t("py.imported_instance", link=f'<a href="/ui/instances/{ident}">{ident}</a>', warnings=warnings))
+        except ImportFailure as error:
+            return JSONResponse(status_code=422, content={"detail": [{"code": error.code}]},
+                                headers=SECURITY_HEADERS)
         except (ValueError, TypeError, UnicodeDecodeError, IntegrityError):
             return message(request, info, 422, t("py.invalid_server_configuration_or_conflicting"))
 
