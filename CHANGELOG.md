@@ -4,6 +4,16 @@ Notable changes are documented using [Keep a Changelog](https://keepachangelog.c
 
 ## [Unreleased]
 
+## [0.1.4-beta.7] - 2026-12-17
+
+### Fixed
+
+- Import a single classic AWG 1.0 or 2.0 SERVER.conf through the WebUI, preserving supported server and peer keys, preshared keys, client parameters, MTU and peer host routes. Imports reject unrepresentable configurations without partial writes.
+
+### Upgrade
+
+- Plain WireGuard configurations are excluded from this import; support is deferred to a separate change. Prerelease images do not update stable latest tags.
+
 ## [0.1.4-beta.6] - 2026-12-16
 
 ### Added
