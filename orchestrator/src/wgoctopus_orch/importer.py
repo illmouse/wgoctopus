@@ -227,10 +227,10 @@ def parse_server_conf(text: str, *, strict: bool = False) -> ParsedInstance:
         elif current and "=" in line:
             key, value = line.split("=", 1)
             key = key.strip().lower()
-            if key in current[1]:
+            if strict and key in current[1]:
                 raise _failure("DUPLICATE_PARAMETER")
             current[1][key] = value.strip()
-        else:
+        elif strict:
             raise _failure("BAD_STRUCTURE")
     interfaces = [values for kind, values in sections if kind == "interface"]
     if len(interfaces) != 1:
@@ -243,7 +243,7 @@ def parse_server_conf(text: str, *, strict: bool = False) -> ParsedInstance:
             private, public = generate_keypair()
         else:
             public = derive_public(private)
-        address = interface["address"].strip()
+        address = interface["address"].strip() if strict else interface["address"].split(",", 1)[0].strip()
         port = int(interface["listenport"])
         ipaddress.ip_interface(address)
     except (KeyError, ValueError, TypeError):
@@ -256,7 +256,8 @@ def parse_server_conf(text: str, *, strict: bool = False) -> ParsedInstance:
             if values.get("privatekey"):
                 raise _failure("PEER_PRIVATE_KEY_UNSUPPORTED")
             key = values["publickey"]
-            allowed = _host_route(values["allowedips"])
+            allowed = (_host_route(values["allowedips"]) if strict else
+                       str(ipaddress.ip_interface(values["allowedips"].split(",", 1)[0].strip()).ip))
             peers.append(ParsedPeer(peer_names.get(index) or values.get("name", f"peer-{len(peers)+1}"),
                                     key, None, values.get("presharedkey"),
                                     allowed, True, None))
@@ -279,7 +280,7 @@ def parse_server_conf(text: str, *, strict: bool = False) -> ParsedInstance:
     for kind, values in sections:
         allowed = (set(fields) | {"privatekey", "address", "listenport", "mtu", "endpoint", "dns"}
                    if kind == "interface" else {"publickey", "presharedkey", "allowedips", "name"})
-        if kind not in {"interface", "peer"} or set(values) - allowed:
+        if strict and (kind not in {"interface", "peer"} or set(values) - allowed):
             raise _failure("UNSUPPORTED_SERVER_PARAMETER")
         if kind == "interface":
             obfuscation.update({target: values[source] for source, target in fields.items()
@@ -288,17 +289,25 @@ def parse_server_conf(text: str, *, strict: bool = False) -> ParsedInstance:
         for key in ("random_trailers", "disable_cookies"):
             if key in obfuscation and obfuscation[key].lower() not in ("1", "0", "on", "off", "true", "false"):
                 raise _failure("INVALID_BOOLEAN")
-        if _detect_awg_version(obfuscation) != "2.0":
+        version = _detect_awg_version(obfuscation)
+        if version == "2.0" and not any(key in obfuscation for key in ("s3", "s4", "i1", "i2", "i3", "i4", "i5")):
+            version = "1.0"
+        if version == "3.1":
             raise _failure("UNSUPPORTED_AWG_VERSION")
-        required = {"jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4"}
+        required = {"s1", "s2", "h1", "h2", "h3", "h4"}
+        if version == "2.0":
+            required |= {"jc", "jmin", "jmax", "s3", "s4"}
         if not required <= obfuscation.keys() or any(not obfuscation[key] for key in required):
             raise _failure("INCOMPLETE_OBFUSCATION")
+        if version == "1.0":
+            for key in ("jc", "jmin", "jmax", "s3", "s4"):
+                obfuscation.setdefault(key, "0")
     if "random_trailers" in obfuscation:
         obfuscation["random_trailers"] = _bool(obfuscation["random_trailers"])
     if "disable_cookies" in obfuscation:
         obfuscation["disable_cookies"] = _bool(obfuscation["disable_cookies"])
-    version = _detect_awg_version(obfuscation)
-    mtu = _import_mtu(interface.get("mtu"))
+    version = version if strict else _detect_awg_version(obfuscation)
+    mtu = _import_mtu(interface.get("mtu")) if strict else _int_or_none(interface.get("mtu"))
     parsed = ParsedInstance(
         "conf", port, address, private, public, obfuscation, mtu=mtu,
         endpoint_host=interface.get("endpoint"),

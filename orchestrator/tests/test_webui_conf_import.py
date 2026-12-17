@@ -248,3 +248,31 @@ def test_classic_parameters_and_keys_render_after_reload(ui, crypto, config):
         expected = {'jc': 4, 'jmin': 40, 'jmax': 80, 's1': 10, 's2': 20, 's3': 30, 's4': 40,
                     'h1': '10', 'h2': '20', 'h3': '30', 'h4': '40', **cps}
         assert interface['obfuscation'] == expected
+        assert session.scalar(select(Instance).where(Instance.name == 'imported')).awg_version == '2.0'
+
+
+@pytest.mark.parametrize('omit_junk', [False, True])
+def test_native_1_0_renders_after_reload(ui, crypto, config, omit_junk):
+    from wgoctopus_orch.models import Node
+    from wgoctopus_orch.renderer import render_node_state
+
+    client, sessions = ui
+    text = config[0].replace('S3 = 30\nS4 = 40\n', '')
+    if omit_junk:
+        text = text.replace('Jc = 4\nJmin = 40\nJmax = 80\n', '')
+    login(client)
+    response = upload(client, text, csrf(client))
+    assert response.status_code == 201, response.text
+    with sessions.begin() as session:
+        instance = session.scalar(select(Instance).where(Instance.name == 'imported'))
+        assert instance.awg_version == '1.0'
+        node = Node(name='rendernode', ssh_host='host', ssh_user='root', mgmt_mode='push', agent_token_enc=crypto.encrypt('token'))
+        session.add(node)
+        session.flush()
+        session.add(Placement(instance_id=instance.id, node_id=node.id, role='active'))
+        node_id = node.id
+    with sessions() as session:
+        obf = render_node_state(session, node_id, crypto)['interfaces'][0]['obfuscation']
+        assert obf == {'jc': 0 if omit_junk else 4, 'jmin': 0 if omit_junk else 40,
+                       'jmax': 0 if omit_junk else 80, 's1': 10, 's2': 20, 's3': 0, 's4': 0,
+                       'h1': '10', 'h2': '20', 'h3': '30', 'h4': '40'}

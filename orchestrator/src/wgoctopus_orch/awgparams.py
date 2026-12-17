@@ -158,7 +158,9 @@ def validate_obfuscation(obf: dict, *, mtu: int = 1500, version: str = "2.0") ->
     if not required <= obf.keys() or invalid_numeric:
         return errors
     if not (0 <= obf["jc"] <= 15): errors.append("jc must be between 0 and 15")
-    if not (obf["jmin"] < obf["jmax"] <= mtu): errors.append("invalid Jmin/Jmax/MTU")
+    if not (obf["jmin"] < obf["jmax"] <= mtu) and not (
+        version == "1.0" and obf["jc"] == obf["jmin"] == obf["jmax"] == 0
+    ): errors.append("invalid Jmin/Jmax/MTU")
     s = [obf[f"s{i}"] for i in range(1, 5)]
     if s[1] == s[0] + 56 or s[2] in (s[0] + 84, s[1] + 28): errors.append("S collision")
     padded = [s[0] + 148, s[1] + 92, s[2] + 64, s[3] + 32]

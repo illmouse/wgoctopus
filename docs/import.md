@@ -184,4 +184,4 @@ back. Exit codes are `0` success and `1` failure (`2` for usage errors).
 
 ### WebUI server configuration uploads
 
-The WebUI accepts classic AWG server configurations with all Jc, Jmin, Jmax, S1-S4, and H1-H4 values supplied, plus optional I1-I5 CPS values. Incomplete configurations, plain WireGuard configurations without these parameters, AWG 3.x fields, unknown or duplicate parameters, multiple interface addresses, and peer routes other than one host route are rejected. A missing server private key is generated and reported as a warning. The offline CLI import behavior is unchanged.
+The WebUI accepts classic AWG 1.0 configurations with S1, S2, and H1-H4, and AWG 2.0 configurations with Jc, Jmin, Jmax, S1-S4, and H1-H4, plus optional I1-I5 CPS values. Missing AWG 1.0 J values and S3/S4 default to zero. Incomplete configurations, plain WireGuard configurations without these parameters, AWG 3.x fields, unknown or duplicate parameters, multiple interface addresses, and peer routes other than one host route are rejected. A missing server private key is generated and reported as a warning. The offline CLI import behavior is unchanged.
