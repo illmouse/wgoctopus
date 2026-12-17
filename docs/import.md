@@ -40,6 +40,26 @@ per-client overrides are not imported and are reported as warnings. Existing
 imports must be recreated from the backup to recover lost client overrides.
 Import users before peers when using the legacy bot database.
 
+## Amnezia directory imports
+
+The source contains `config/config.json` and may include client profiles at
+`config/server_peers/peer*.conf`. The JSON may have server and peers at the
+root or in one container alongside unrelated metadata. Duplicate JSON keys are
+rejected recursively. Unknown server, server-key, or junk parameters are
+rejected; unknown client configuration parameters and duplicate `.conf`
+parameters are rejected. Symbolic links in the source paths are rejected.
+
+Each server peer must have one host route; multiple routes or subnet routes are
+refused. Client profiles are matched by the public key derived from their
+private key, and their server key, address and pre-shared key must agree.
+Client address prefixes, DNS, MTU, allowed routes, endpoint, keepalive and
+supported AWG parameters are retained. Multiple client interface addresses are
+refused. Explicit client S/H fields must match values specified by the server;
+client junk and CPS may differ. If a peer has no client private key, import
+reports `PEER_NO_PRIVATE_KEY`; no replacement identity is generated and client
+configuration cannot be rendered for that peer. Reports redact keys, passwords
+and other sensitive imported values.
+
 ## Import a wg-easy database in the web UI
 
 Administrators can import a `wg-easy.db` file from the **Instances** page
@@ -181,3 +201,17 @@ Users, requests, and admin username history are imported transactionally and
 idempotently. The key/value report contains counts only; invalid usernames or
 Telegram ID conflicts abort the whole import. Dry-run validates then rolls
 back. Exit codes are `0` success and `1` failure (`2` for usage errors).
+
+### Native Amnezia server configuration
+
+Amnezia import also accepts an explicit server `.conf` file or a directory containing
+`awg0.conf` or `opt/amnezia/awg/awg0.conf` (relative to that directory), as produced
+by the upstream server generator. A directory containing multiple recognized server
+sources is rejected as ambiguous; select the server file explicitly when necessary.
+Client profiles named `peer*.conf` are read from the source directory or its
+`config/server_peers` directory and matched by derived public key. Server-only peers
+retain their public identity but cannot provide a client private key.
+
+This supports the upstream runtime server format, not every Amnezia application export.
+Unknown settings, including runtime `PostUp`/`PostDown` hooks and client template
+fields that cannot be represented, are rejected rather than silently discarded.

@@ -119,16 +119,65 @@ def _unique_peers(peers: list[ParsedPeer]) -> None:
         keys.add(peer.public_key)
 
 
-def _wg_conf(directory: Path) -> dict[str, str]:
-    for path in sorted((directory / "server_peers").glob("peer*.conf")):
-        values: dict[str, str] = {}
-        for line in path.read_text().splitlines():
-            key, sep, value = line.partition("=")
-            if sep:
-                values[key.strip()] = value.strip()
-        if values:
-            return values
-    return {}
+def _host_route(value: str) -> str:
+    try:
+        parts = value.split(",")
+        if len(parts) != 1:
+            raise _failure("UNSUPPORTED_PEER_ALLOWED_IPS_USE_ONE_HOST_ROUTE")
+        route = ipaddress.ip_interface(parts[0].strip())
+        if route.network.prefixlen != route.max_prefixlen:
+            raise _failure("UNSUPPORTED_PEER_ALLOWED_IPS_USE_ONE_HOST_ROUTE")
+        return str(route.ip)
+    except ImportFailure:
+        raise
+    except ValueError:
+        raise _failure("UNSUPPORTED_PEER_ALLOWED_IPS_USE_ONE_HOST_ROUTE") from None
+
+
+def _safe_source_path(root: Path, path: Path) -> Path:
+    try:
+        current = root
+        if current.is_symlink():
+            raise _failure("UNSAFE_SOURCE_PATH")
+        for part in path.relative_to(root).parts:
+            current = current / part
+            if current.is_symlink():
+                raise _failure("UNSAFE_SOURCE_PATH")
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise _failure("UNSAFE_SOURCE_PATH")
+    except (OSError, ValueError):
+        raise _failure("UNSAFE_SOURCE_PATH") from None
+    return path
+
+
+def _client_confs(directory: Path):
+    peers_dir = _safe_source_path(directory, directory / "config" / "server_peers")
+    paths = sorted(peers_dir.glob("peer*.conf")) + sorted(directory.glob("peer*.conf"))
+    for path in paths:
+        _safe_source_path(directory, path)
+        sections = {}
+        current = None
+        try:
+            for raw in path.read_text().splitlines():
+                line = raw.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    name = line[1:-1].strip().lower()
+                    if name not in ("interface", "peer") or name in sections:
+                        raise _failure("UNSUPPORTED_CLIENT_SECTION")
+                    current = sections[name] = {}
+                elif current is not None and "=" in line:
+                    key, value = line.split("=", 1)
+                    key = key.strip().lower()
+                    if key in current:
+                        raise _failure("DUPLICATE_CLIENT_PARAMETER")
+                    current[key] = value.strip()
+                else:
+                    raise _failure("BAD_CLIENT_STRUCTURE")
+            yield sections["interface"], sections["peer"]
+        except (OSError, KeyError):
+            raise _failure("BAD_CLIENT_STRUCTURE") from None
 
 
 def _split_list(value: Any) -> list[str] | None:
@@ -149,47 +198,141 @@ def _split_list(value: Any) -> list[str] | None:
     return result or None
 
 
+def _strict_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise _failure("DUPLICATE_JSON_KEY")
+        result[key] = value
+    return result
+
+
 def parse_amnezia(source_dir: str | Path) -> ParsedInstance:
     """Parse an Amnezia config directory without modifying it."""
-    root = Path(source_dir)
-    path = root / "config" / "config.json"
-    if not path.is_file():
+    source = Path(source_dir)
+    if source.is_symlink():
+        raise _failure("UNSAFE_SOURCE_PATH")
+    if source.is_file():
+        root = source.parent
+        paths = [_safe_source_path(root, source)]
+    else:
+        root = source
+        candidates = [_safe_source_path(root, root / relative) for relative in (
+            "config/config.json", "awg0.conf", "opt/amnezia/awg/awg0.conf"
+        )]
+        paths = [candidate for candidate in candidates if candidate.is_file()]
+    if len(paths) > 1:
+        raise _failure("AMBIGUOUS_SOURCE")
+    if not paths:
         raise _failure("MISSING_FILE")
+    path = paths[0]
+    if path.name != "config.json":
+        try:
+            parsed = parse_server_conf(path.read_text())
+        except OSError:
+            raise _failure("BAD_STRUCTURE") from None
+        parsed.kind = "amnezia"
+        _apply_client_profiles(root, parsed.peers, parsed.public_key)
+        return parsed
     try:
-        data = json.loads(path.read_text())
-        if "server" not in data and len(data) == 1:
-            data = next(iter(data.values()))
+        data = json.loads(path.read_text(), object_pairs_hook=_strict_json_object)
+        if "server" not in data:
+            candidates = [value for value in data.values()
+                          if isinstance(value, dict) and "server" in value and "peers" in value]
+            if len(candidates) != 1:
+                raise _failure("BAD_STRUCTURE")
+            data = candidates[0]
         server, raw_peers = data["server"], data["peers"]
         keys = server["keys"]
+        supported_server = {"keys", "address", "port", "listen_port", "junk", "mtu", "endpoint"}
+        supported_junk = {"jc", "jmin", "jmax", *[f"{prefix}{i}"
+                          for prefix, count in (("s", 4), ("h", 4), ("i", 5))
+                          for i in range(1, count + 1)]}
+        if (set(server) - supported_server or set(keys) - {"private_key", "public_key"}
+                or set(server.get("junk", {})) - supported_junk):
+            raise _failure("UNSUPPORTED_SERVER_PARAMETER")
+        if "port" in server and "listen_port" in server:
+            raise _failure("AMBIGUOUS_SERVER_PORT")
         private, public = keys["private_key"], keys["public_key"]
         address = server["address"]
         port = int(server.get("port", server.get("listen_port")))
-    except (OSError, ValueError, TypeError, KeyError, StopIteration):
+    except ImportFailure:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, StopIteration, AttributeError):
         raise _failure("BAD_STRUCTURE") from None
     _verified_private(private, public)
     obfuscation = {key: server.get("junk", {}).get(key) for key in (
         "jc", "jmin", "jmax", "s1", "s2", "s3", "s4"
     ) if server.get("junk", {}).get(key) is not None}
     obfuscation.update({key: str(server.get("junk", {}).get(key)) for key in (
-        "h1", "h2", "h3", "h4"
+        "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5"
     ) if server.get("junk", {}).get(key) is not None})
     peers = []
     try:
         for key, peer in raw_peers.items():
-            ip = str(peer["ip"]).split("/", 1)[0]
+            ip = _host_route(str(peer["ip"]))
             peers.append(ParsedPeer(str(peer.get("name", key)), peer["public_key"],
                                     peer.get("private_key"), peer.get("preshared_key"),
                                     ip, True, None))
     except (AttributeError, KeyError, TypeError):
         raise _failure("BAD_STRUCTURE") from None
     _unique_peers(peers)
-    conf = _wg_conf(root)
+    _apply_client_profiles(root, peers, public)
     return ParsedInstance("amnezia", port, address, private, public, obfuscation,
-                          endpoint_host=server.get("endpoint"),
-                          client_dns=_split_list(conf.get("DNS")),
-                          client_keepalive=_int_or_none(conf.get("PersistentKeepalive")),
-                          client_allowed_ips=_split_list(conf.get("AllowedIPs")),
-                          peers=peers)
+                          mtu=_import_mtu(server.get("mtu")),
+                          endpoint_host=server.get("endpoint"), peers=peers)
+
+
+def _apply_client_profiles(root: Path, peers: list[ParsedPeer], public: str) -> None:
+    by_key = {peer.public_key: peer for peer in peers}
+    seen: set[str] = set()
+    for interface, client_peer in _client_confs(root):
+        numeric = {"jc", "jmin", "jmax", "mtu"}
+        awg = {f"{prefix}{i}" for prefix, count in (("s", 4), ("h", 4), ("i", 5))
+               for i in range(1, count + 1)}
+        if set(interface) - (numeric | awg | {"privatekey", "address", "dns"}) or (
+            set(client_peer) - {"publickey", "presharedkey", "allowedips",
+                                "endpoint", "persistentkeepalive"}
+        ):
+            raise _failure("UNSUPPORTED_CLIENT_PARAMETER")
+        try:
+            client_private = interface["privatekey"]
+            public_key = derive_public(client_private)
+            if public_key not in by_key:
+                raise _failure("CONFLICTING_CLIENT_IDENTITY")
+            peer = by_key[public_key]
+            if public_key in seen or (peer.private_key and peer.private_key != client_private):
+                raise _failure("CONFLICTING_CLIENT_IDENTITY")
+            seen.add(public_key)
+            client_address = interface["address"].strip()
+            if "," in client_address:
+                raise _failure("BAD_CLIENT_STRUCTURE")
+            client_ip = ipaddress.ip_interface(client_address).ip
+            if client_peer["publickey"] != public or str(client_ip) != peer.allowed_ip:
+                raise _failure("CONFLICTING_CLIENT_IDENTITY")
+            psk = client_peer.get("presharedkey")
+            server_psk = peer.preshared_key
+            for value in (server_psk, psk):
+                if value is not None and value != "" and not _valid_wg_key(value):
+                    raise _failure("PEER_PRESHARED_KEY_INVALID")
+            zero_psk = base64.b64encode(bytes(32)).decode("ascii")
+            if (server_psk or zero_psk) != (psk or zero_psk):
+                raise _failure("CONFLICTING_CLIENT_PRESHARED_KEY")
+            peer.private_key = client_private
+            overrides = {key: int(interface[key]) for key in numeric if key in interface}
+            overrides.update({key: interface[key] for key in awg if key in interface})
+            profile = {"version": 1, "address": client_address}
+            for key, source in (("dns", interface), ("allowedips", client_peer),
+                                ("endpoint", client_peer), ("persistentkeepalive", client_peer)):
+                if key in source:
+                    profile[key] = source[key]
+            overrides[service.IMPORTED_PROFILE_KEY] = profile
+            peer.client_overrides = overrides
+        except ImportFailure:
+            raise
+        except (KeyError, ValueError, TypeError):
+            raise _failure("BAD_CLIENT_STRUCTURE") from None
+
 
 
 def parse_server_conf(text: str) -> ParsedInstance:
@@ -211,7 +354,12 @@ def parse_server_conf(text: str) -> ParsedInstance:
             sections.append(current)
         elif current and "=" in line:
             key, value = line.split("=", 1)
-            current[1][key.strip().lower()] = value.strip()
+            key = key.strip().lower()
+            if key in current[1]:
+                raise _failure("DUPLICATE_PARAMETER")
+            current[1][key] = value.strip()
+        else:
+            raise _failure("BAD_STRUCTURE")
     interfaces = [values for kind, values in sections if kind == "interface"]
     if len(interfaces) != 1:
         raise _failure("BAD_STRUCTURE")
@@ -223,7 +371,7 @@ def parse_server_conf(text: str) -> ParsedInstance:
             private, public = generate_keypair()
         else:
             public = derive_public(private)
-        address = interface["address"].split(",", 1)[0].strip()
+        address = interface["address"].strip()
         port = int(interface["listenport"])
         ipaddress.ip_interface(address)
     except (KeyError, ValueError, TypeError):
@@ -236,10 +384,12 @@ def parse_server_conf(text: str) -> ParsedInstance:
             if values.get("privatekey"):
                 raise _failure("PEER_PRIVATE_KEY_UNSUPPORTED")
             key = values["publickey"]
-            allowed = values["allowedips"].split(",", 1)[0].strip()
+            allowed = _host_route(values["allowedips"])
             peers.append(ParsedPeer(peer_names.get(index) or values.get("name", f"peer-{len(peers)+1}"),
                                     key, None, values.get("presharedkey"),
-                                    str(ipaddress.ip_interface(allowed).ip), True, None))
+                                    allowed, True, None))
+    except ImportFailure:
+        raise
     except (KeyError, ValueError):
         raise _failure("BAD_STRUCTURE") from None
     _unique_peers(peers)
@@ -255,6 +405,10 @@ def parse_server_conf(text: str) -> ParsedInstance:
               "maxhandshakeattempts": "max_handshake_attempts",
               "randomtrailers": "random_trailers", "disablecookies": "disable_cookies"}
     for kind, values in sections:
+        allowed = (set(fields) | {"privatekey", "address", "listenport", "mtu", "endpoint", "dns"}
+                   if kind == "interface" else {"publickey", "presharedkey", "allowedips", "name"})
+        if kind not in {"interface", "peer"} or set(values) - allowed:
+            raise _failure("UNSUPPORTED_SERVER_PARAMETER")
         if kind == "interface":
             obfuscation.update({target: values[source] for source, target in fields.items()
                                 if source in values})
@@ -263,7 +417,7 @@ def parse_server_conf(text: str) -> ParsedInstance:
     if "disable_cookies" in obfuscation:
         obfuscation["disable_cookies"] = _bool(obfuscation["disable_cookies"])
     version = _detect_awg_version(obfuscation)
-    mtu = _int_or_none(interface.get("mtu"))
+    mtu = _import_mtu(interface.get("mtu"))
     parsed = ParsedInstance(
         "conf", port, address, private, public, obfuscation, mtu=mtu,
         endpoint_host=interface.get("endpoint"),
@@ -272,6 +426,17 @@ def parse_server_conf(text: str) -> ParsedInstance:
     if generated:
         parsed.warnings.append(Warning("PRIVATE_KEY_GENERATED", 1))
     return parsed
+
+
+def _import_mtu(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not re.fullmatch(r"[0-9]+", str(value)):
+        raise _failure("INVALID_MTU")
+    mtu = int(value)
+    if not 68 <= mtu <= 65535:
+        raise _failure("INVALID_MTU")
+    return mtu
 
 
 def _int_or_none(value: Any) -> int | None:
@@ -416,7 +581,7 @@ def parse_wgeasy_db(path: str | Path, bot_db: str | Path | None = None) -> Parse
         _unique_peers(peers)
         return ParsedInstance("wgeasy", int(interface["port"]), address,
                               interface["private_key"], interface["public_key"], obf,
-                              mtu=_int_or_none(interface.get("mtu")),
+                              mtu=_import_mtu(interface.get("mtu")),
                               endpoint_host=user.get("host"), client_dns=_split_list(user.get("default_dns")),
                               client_keepalive=_int_or_none(user.get("default_persistent_keepalive")),
                               client_allowed_ips=_split_list(user.get("default_allowed_ips")),
@@ -442,7 +607,16 @@ def _validate_client_parameters(parsed: ParsedInstance) -> list[Problem]:
             findings.append(Problem("INVALID_CLIENT_PARAMETERS", path))
             continue
         for key, value in values.items():
-            valid = key in _CLIENT_FIELDS.values()
+            if key == service.IMPORTED_PROFILE_KEY:
+                try:
+                    service.imported_profile(values)
+                except ValueError:
+                    findings.append(Problem("INVALID_CLIENT_PARAMETERS", path))
+                continue
+            valid = key in _CLIENT_FIELDS.values() or key in {
+                "dns", "allowedips", "endpoint", "persistentkeepalive",
+                *[f"s{i}" for i in range(1, 5)], *[f"h{i}" for i in range(1, 5)]
+            }
             if key in ("jc", "jmin", "jmax", "mtu"):
                 valid = valid and type(value) is int and 0 <= value <= 65535
                 if key == "mtu":
@@ -460,6 +634,12 @@ def _validate_client_parameters(parsed: ParsedInstance) -> list[Problem]:
     effective = [("client_defaults", defaults)]
     effective.extend((f"peers[{i}].client_overrides", {**defaults, **p.client_overrides})
                      for i, p in enumerate(parsed.peers))
+    for i, peer in enumerate(parsed.peers):
+        try:
+            service.validate_imported_transport(peer.client_overrides, parsed.obfuscation,
+                                                parsed.client_defaults, parsed.mtu, parsed.awg_version)
+        except ValueError:
+            findings.append(Problem("INVALID_CLIENT_PARAMETERS", f"peers[{i}].client_overrides"))
     for path, values in effective:
         cps = {f"i{i}": str(values.get(f"i{i}", "")) for i in range(1, 6)}
         if validate_cps_chain(cps) or any("<c>" in v for v in cps.values()):

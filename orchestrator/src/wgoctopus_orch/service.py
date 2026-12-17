@@ -717,6 +717,106 @@ def remove_peer(session: Session, peer_id, crypto=None):
     return True
 
 
+IMPORTED_PROFILE_KEY = "imported_profile"
+
+
+def imported_profile(overrides):
+    if IMPORTED_PROFILE_KEY not in overrides:
+        return {}
+    profile = overrides[IMPORTED_PROFILE_KEY]
+    fields = {"address", "dns", "allowedips", "endpoint", "persistentkeepalive"}
+    if (not isinstance(profile, dict) or type(profile.get("version")) is not int
+            or profile["version"] != 1 or set(profile) - (fields | {"version"})
+            or any(not isinstance(value, str) or any(ord(c) < 32 or ord(c) == 127 for c in value)
+                   for key, value in profile.items() if key != "version")):
+        raise ValueError("invalid imported profile overrides")
+    if "address" in profile:
+        try:
+            ipaddress.ip_interface(profile["address"])
+        except ValueError:
+            raise ValueError("invalid imported profile address") from None
+    for key in ("allowedips", "dns"):
+        if key not in profile:
+            continue
+        entries = profile[key].split(",")
+        try:
+            if any(not entry.strip() for entry in entries):
+                raise ValueError
+            for entry in entries:
+                value = entry.strip()
+                if key == "allowedips":
+                    if "/" not in value:
+                        raise ValueError
+                    ipaddress.ip_network(value, strict=False)
+                else:
+                    try:
+                        ipaddress.ip_address(value)
+                    except ValueError:
+                        if validate_endpoint_host(value) != value or ":" in value:
+                            raise ValueError
+        except ValueError:
+            raise ValueError(f"invalid imported profile {key}") from None
+    if "endpoint" in profile:
+        endpoint = profile["endpoint"]
+        try:
+            if endpoint.startswith("["):
+                match = re.fullmatch(r"\[([^]]+)\]:([0-9]+)", endpoint)
+                if not match or ipaddress.ip_address(match[1]).version != 6:
+                    raise ValueError
+                port = match[2]
+            else:
+                host, port = endpoint.rsplit(":", 1)
+                if ":" in host or validate_endpoint_host(host) != host:
+                    raise ValueError
+            if not re.fullmatch(r"[0-9]+", port) or not 1 <= int(port) <= 65535:
+                raise ValueError
+        except (ValueError, TypeError):
+            raise ValueError("invalid imported profile endpoint") from None
+    if "persistentkeepalive" in profile:
+        value = profile["persistentkeepalive"]
+        if not re.fullmatch(r"[0-9]+", value) or int(value) > 65535:
+            raise ValueError("invalid imported profile persistentkeepalive")
+    return profile
+
+
+def validate_imported_transport(overrides, server, defaults, mtu, version):
+    if IMPORTED_PROFILE_KEY not in overrides:
+        return
+    imported_profile(overrides)
+    effective = {**server, **(defaults or {}), **overrides}
+    if "mtu" in overrides and (type(overrides["mtu"]) is not int or not 68 <= overrides["mtu"] <= 65535):
+        raise ValueError("invalid imported profile mtu")
+    # S and H define the shared wire format; client-only junk and CPS may differ.
+    for key in (f"{prefix}{i}" for prefix in ("s", "h") for i in range(1, 5)):
+        if key in overrides and (key not in server or str(overrides[key]) != str(server[key])):
+            raise ValueError("imported profile transport mismatch")
+    for key in (f"s{i}" for i in range(1, 5)):
+        if key in effective:
+            value = effective[key]
+            if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+                effective[key] = int(value)
+    for key in ("jc", "jmin", "jmax"):
+        if key in effective and (type(effective[key]) is not int or not 0 <= effective[key] <= 65535):
+            raise ValueError("invalid imported profile transport")
+    if "jc" in effective and effective["jc"] > 15:
+        raise ValueError("invalid imported profile transport")
+    if "jmin" in effective and "jmax" in effective and effective["jmin"] >= effective["jmax"]:
+        raise ValueError("invalid imported profile transport")
+    cps = {f"i{i}": effective.get(f"i{i}", "") for i in range(1, 6)}
+    if any(not isinstance(value, str) for value in cps.values()):
+        raise ValueError("invalid imported profile CPS")
+    if validate_cps_chain(cps) or any("<c>" in value for value in cps.values()):
+        raise ValueError("invalid imported profile CPS")
+    required = {"jc", "jmin", "jmax", *[f"{prefix}{i}" for prefix in ("s", "h") for i in range(1, 5)]}
+    if required <= effective.keys():
+        try:
+            errors = validate_obfuscation(effective, mtu=effective.get("mtu", mtu) or 1500, version=version)
+        except (TypeError, ValueError):
+            errors = True
+        if errors:
+            raise ValueError("invalid imported profile transport")
+
+
 def render_client_config(session: Session, peer_id, endpoint_host=None, *, dns=None, crypto=None) -> str:
     peer = session.get(Peer, peer_id)
     if peer is None or not peer.enabled:
@@ -725,14 +825,22 @@ def render_client_config(session: Session, peer_id, endpoint_host=None, *, dns=N
         raise ValueError("peer has no stored private key")
     instance = session.get(Instance, peer.instance_id)
     endpoint_host = instance.endpoint_host or endpoint_host
-    if not endpoint_host:
-        raise ValueError("endpoint_host is required")
-    dns = instance.client_dns if dns is None else dns
     c = _crypto(crypto)
     o = {**instance.obfuscation, **(instance.client_defaults or {}),
          **(peer.client_overrides or {})}
+    profile = imported_profile(peer.client_overrides or {})
+    validate_imported_transport(peer.client_overrides or {}, instance.obfuscation,
+                                instance.client_defaults, instance.mtu, instance.awg_version)
+    if "address" in profile and str(ipaddress.ip_interface(profile["address"]).ip) != peer.allowed_ip:
+        raise ValueError("imported profile address does not match peer")
+    endpoint_host = profile.get("endpoint", endpoint_host)
+    if not endpoint_host:
+        raise ValueError("endpoint_host is required")
+    dns = profile.get("dns", instance.client_dns) if dns is None else dns
     lines = ["[Interface]", f"PrivateKey = {c.decrypt(peer.private_key_enc)}",
              f"Address = {peer.allowed_ip}/32" if ":" not in peer.allowed_ip else f"Address = {peer.allowed_ip}/128"]
+    if "address" in profile:
+        lines[2] = "Address = " + profile["address"]
     if dns:
         lines.append(f"DNS = {dns}")
     mtu = o.get("mtu", instance.mtu)
@@ -759,6 +867,6 @@ def render_client_config(session: Session, peer_id, endpoint_host=None, *, dns=N
         endpoint_host.count(":") == 1 or endpoint_host.startswith("[")
     )
     endpoint = endpoint_host if endpoint_has_port else f"{endpoint_host}:{instance.listen_port}"
-    lines.extend([f"AllowedIPs = {instance.client_allowed_ips or '0.0.0.0/0'}", f"Endpoint = {endpoint}",
-                  f"PersistentKeepalive = {instance.client_keepalive if instance.client_keepalive is not None else 25}", ""])
+    lines.extend([f"AllowedIPs = {profile.get('allowedips', instance.client_allowed_ips or '0.0.0.0/0')}", f"Endpoint = {endpoint}",
+                  f"PersistentKeepalive = {profile.get('persistentkeepalive', instance.client_keepalive if instance.client_keepalive is not None else 25)}", ""])
     return "\n".join(lines)
