@@ -181,3 +181,7 @@ Users, requests, and admin username history are imported transactionally and
 idempotently. The key/value report contains counts only; invalid usernames or
 Telegram ID conflicts abort the whole import. Dry-run validates then rolls
 back. Exit codes are `0` success and `1` failure (`2` for usage errors).
+
+### WebUI server configuration uploads
+
+The WebUI accepts classic AWG server configurations with all Jc, Jmin, Jmax, S1-S4, and H1-H4 values supplied, plus optional I1-I5 CPS values. Incomplete configurations, plain WireGuard configurations without these parameters, AWG 3.x fields, unknown or duplicate parameters, multiple interface addresses, and peer routes other than one host route are rejected. A missing server private key is generated and reported as a warning. The offline CLI import behavior is unchanged.

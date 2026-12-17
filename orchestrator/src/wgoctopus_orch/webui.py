@@ -1648,7 +1648,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             if len(raw) > 262_144:
                 return message(request, info, 413, t("py.configuration_file_exceeds_256_kib"))
             from .importer import ImportFailure, _count_warnings, parse_server_conf, validate_parsed
-            parsed = parse_server_conf(raw.decode("utf-8"))
+            parsed = parse_server_conf(raw.decode("utf-8"), strict=True)
             problems = validate_parsed(parsed)
             if problems:
                 return JSONResponse(status_code=422, content={"detail": [

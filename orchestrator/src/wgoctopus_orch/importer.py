@@ -207,7 +207,7 @@ def _host_route(value: str) -> str:
         raise _failure("UNSUPPORTED_PEER_ALLOWED_IPS_USE_ONE_HOST_ROUTE") from None
 
 
-def parse_server_conf(text: str) -> ParsedInstance:
+def parse_server_conf(text: str, *, strict: bool = False) -> ParsedInstance:
     """Parse a server-side WireGuard/Amnezia .conf file without retaining client secrets."""
     sections: list[tuple[str, dict[str, str]]] = []
     peer_names: dict[int, str] = {}
@@ -216,8 +216,8 @@ def parse_server_conf(text: str) -> ParsedInstance:
         comment = raw.strip()
         if current and current[0] == "peer" and comment.startswith("#"):
             name = re.fullmatch(r"#\s*_?Name(?:\s*=\s*|\s+)?(.*)", comment, re.IGNORECASE)
-            if name:
-                peer_names[len(sections) - 1] = (name[1] or name[2] or "").strip()
+            if name and name[1].strip():
+                peer_names[len(sections) - 1] = name[1].strip()
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
@@ -284,6 +284,15 @@ def parse_server_conf(text: str) -> ParsedInstance:
         if kind == "interface":
             obfuscation.update({target: values[source] for source, target in fields.items()
                                 if source in values})
+    if strict:
+        for key in ("random_trailers", "disable_cookies"):
+            if key in obfuscation and obfuscation[key].lower() not in ("1", "0", "on", "off", "true", "false"):
+                raise _failure("INVALID_BOOLEAN")
+        if _detect_awg_version(obfuscation) != "2.0":
+            raise _failure("UNSUPPORTED_AWG_VERSION")
+        required = {"jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4"}
+        if not required <= obfuscation.keys() or any(not obfuscation[key] for key in required):
+            raise _failure("INCOMPLETE_OBFUSCATION")
     if "random_trailers" in obfuscation:
         obfuscation["random_trailers"] = _bool(obfuscation["random_trailers"])
     if "disable_cookies" in obfuscation:
