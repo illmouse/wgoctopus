@@ -64,8 +64,25 @@
 <p>{{ node.status_labels.connection_help }} {{ t("SSH connection is blocked before SSH; this does not establish that the agent is unreachable.") }}</p>
 <p>{{ t("Address") }}: <code>{{ node.ssh_host }}:{{ node.ssh_port }}</code></p>
 {% if can_provision and node.identity_status.approved.fingerprint %}<p>{{ t("Approved fingerprint") }}: <code>{{ node.identity_status.approved.fingerprint }}</code></p>{% endif %}
-{% if can_provision and node.identity_status.candidate.fingerprint %}<p>{{ t("Observed fingerprint") }}: <code>{{ node.identity_status.candidate.fingerprint }}</code></p>{% endif %}
-<p>{{ t("Independently verify the host fingerprint before approval. An administrator can use the node identity probe and confirm API; these actions are not available on this page.") }}</p>
+{% if can_provision and node.identity_status.candidate.fingerprint %}<p>{{ t("Observed address") }}: <code>{{ node.identity_status.candidate.host }}:{{ node.identity_status.candidate.port }}</code></p><p>{{ t("Observed fingerprint") }}: <code>{{ node.identity_status.candidate.fingerprint }}</code></p><p>{{ t("SSH identity revision") }}: <code>{{ node.identity_status.revision }}</code></p>{% endif %}
+<p>{{ t("Approval trusts only the SSH host key; it does not override configuration safety checks.") }}</p>
+{% if can_provision %}
+<p>{{ t("Probe observes a host key but does not trust it.") }}</p>
+<form method="post" action="/ui/nodes/{{ node.id }}/identity/probe" class="mb-3">
+  <input type="hidden" name="_csrf" value="{{ info.csrf }}">
+  <button class="btn" type="submit">{{ t("Probe SSH host key") }}</button>
+</form>
+{% if node.identity_status.candidate.fingerprint %}
+<p>{{ t("Independently verify the observed fingerprint for this address before approval.") }}</p>
+<form method="post" action="/ui/nodes/{{ node.id }}/identity/confirm">
+  <input type="hidden" name="_csrf" value="{{ info.csrf }}">
+  <input type="hidden" name="revision" value="{{ node.identity_status.revision }}">
+  <input type="hidden" name="candidate_fingerprint" value="{{ node.identity_status.candidate.fingerprint }}">
+  <label class="form-check mb-3"><input class="form-check-input" type="checkbox" name="verified" required> <span class="form-check-label">{{ t("I independently verified this fingerprint.") }}</span></label>
+  <button class="btn btn-warning" type="submit">{{ t("Approve SSH host key") }}</button>
+</form>
+{% endif %}
+{% endif %}
 </div></div>
 {% endif %}
 {% if node.reconciler and node.reconciler.state == 'BLOCKED_DANGEROUS' %}<p class="text-warning">{{ t("Live change preview unavailable; dangerous apply is disabled.") }}</p>{% endif %}

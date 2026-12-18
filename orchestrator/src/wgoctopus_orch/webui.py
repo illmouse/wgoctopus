@@ -14,6 +14,7 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode
 
+import httpx
 import qrcode
 from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -1172,6 +1173,44 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             agent_images=images, agent_delivery_default=provision().settings.agent_delivery_mode,
             can_provision=webauth.has_role(info.role, "admin"), scan=scan,
         )
+
+    async def identity_action(node_id, request, action):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        payload = None
+        if action == "confirm":
+            if form.get("verified") != "on":
+                return message(request, info, 422, t("Independently verify the fingerprint before approval."))
+            try:
+                revision = int(form.get("revision", ""))
+                fingerprint = str(form.get("candidate_fingerprint", ""))
+                if revision < 0 or not fingerprint:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return message(request, info, 422, t("Invalid reviewed identity. Reload and verify again."))
+            payload = {"revision": revision, "candidate_fingerprint": fingerprint}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://internal") as client:
+            response = await client.post(
+                f"/v1/nodes/{node_id}/identity/{action}", json=payload,
+                headers={"cookie": request.headers.get("cookie", ""), "x-csrf-token": info.csrf},
+            )
+        if response.status_code == 409:
+            return message(request, info, 409, t("SSH identity changed. Reload the node page and independently verify the fingerprint again."))
+        if response.is_error:
+            return message(request, info, response.status_code, t("SSH identity action failed. Reload the node page and try again."))
+        return RedirectResponse(f"/ui/nodes/{node_id}", status_code=303, headers=SECURITY_HEADERS)
+
+    @app.post("/ui/nodes/{node_id}/identity/probe", include_in_schema=False)
+    async def node_identity_probe(node_id: int, request: Request):
+        return await identity_action(node_id, request, "probe")
+
+    @app.post("/ui/nodes/{node_id}/identity/confirm", include_in_schema=False)
+    async def node_identity_confirm(node_id: int, request: Request):
+        return await identity_action(node_id, request, "confirm")
 
     @app.post("/ui/nodes/{node_id}/addresses/scan", include_in_schema=False)
     async def node_address_scan(node_id: int, request: Request):
