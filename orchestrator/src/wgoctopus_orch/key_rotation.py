@@ -18,11 +18,11 @@ from types import SimpleNamespace
 import asyncssh
 from sqlalchemy import or_, select
 
+from . import ssh_identity
 from .models import Node, now_utc
 from .provision import ProvisionError, open_executor
 from .provision_steps import restricted_authorized_keys, sh
 from .service import _event
-from .transport import host_key_client
 
 log = logging.getLogger("wgoctopus.key_rotation")
 
@@ -86,15 +86,14 @@ def _remove_command(user: str, keypart: str) -> str:
     )
 
 
-async def _verify_new_key(snapshot, settings, private_text: str) -> None:
+async def _verify_new_key(snapshot, settings, private_text: str, session_factory, approval) -> None:
     """Prove the new key can log in, or raise ``verify_failed``."""
     try:
         key = asyncssh.import_private_key(private_text)
-        conn = await asyncssh.connect(
-            snapshot.ssh_host, port=snapshot.ssh_port, username=snapshot.ssh_user,
-            client_keys=[key], known_hosts=(), client_factory=host_key_client(snapshot, settings),
-            connect_timeout=settings.ssh_connect_timeout)
-    except (OSError, TimeoutError, asyncssh.Error) as exc:
+        conn = await ssh_identity.connect_approved(
+            session_factory, snapshot, approval, username=snapshot.ssh_user,
+            client_keys=[key], connect_timeout=settings.ssh_connect_timeout)
+    except (OSError, TimeoutError, asyncssh.Error, ValueError) as exc:
         raise KeyRotationError("verify_failed") from exc
     command = "id -u" if snapshot.ssh_user == "root" else "sudo -n true"
     try:
@@ -123,6 +122,10 @@ async def rotate_node_ssh_key(node_id: int, settings, crypto, session_factory, *
                               actor: str = "auto") -> dict:
     """Rotate one node's management key. Returns the public result; raises ``KeyRotationError``."""
     snapshot = await _snapshot(session_factory, node_id)
+    try:
+        approval = ssh_identity.load_approved_identity(session_factory, snapshot)
+    except ValueError as exc:
+        raise KeyRotationError("verify_failed") from exc
     try:  # the key actually used to connect is the only reliable source of the old public part
         old_key = asyncssh.import_private_key(crypto.decrypt(snapshot.ssh_private_key_enc))
         old_part = key_part(old_key.export_public_key().decode())
@@ -141,7 +144,7 @@ async def rotate_node_ssh_key(node_id: int, settings, crypto, session_factory, *
         except (ProvisionError, OSError, TimeoutError, asyncssh.Error) as exc:
             raise KeyRotationError("unreachable") from exc
         try:
-            await _verify_new_key(snapshot, settings, private_text)
+            await _verify_new_key(snapshot, settings, private_text, session_factory, approval)
         except KeyRotationError:
             try:  # the old key still works; drop the unproven new line and leave the database alone
                 await executor.run(_remove_command(snapshot.ssh_user, key_part(public_line)))
