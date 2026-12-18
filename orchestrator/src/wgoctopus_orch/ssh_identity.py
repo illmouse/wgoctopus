@@ -7,6 +7,35 @@ import asyncssh
 from . import node_identity
 from .models import Node, NodeIdentity
 
+IDENTITY_MESSAGES = {
+    "identity_approval_required": "SSH host identity approval is required. Probe and approve the host key.",
+    "identity_observation_required": "SSH host key observation is missing. Probe the host key.",
+    "identity_mismatch": "The observed SSH host key differs from the approved key. Verify it before approval.",
+    "identity_changed": "The SSH address or identity approval changed. Verify the current host key and retry.",
+}
+
+
+class IdentityFailure(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(IDENTITY_MESSAGES[code])
+
+
+def identity_failure(node, identity):
+    if identity is None or not identity.trusted_key:
+        return IdentityFailure("identity_approval_required")
+    try:
+        host = node_identity.canonical_host(node.ssh_host)
+    except ValueError:
+        return IdentityFailure("identity_changed")
+    if (identity.trusted_host, identity.trusted_port) != (host, node.ssh_port):
+        return IdentityFailure("identity_changed")
+    if not identity.observed_key:
+        return IdentityFailure("identity_observation_required")
+    if (identity.observed_host, identity.observed_port) != (host, node.ssh_port):
+        return IdentityFailure("identity_changed")
+    return IdentityFailure("identity_mismatch")
+
 
 @dataclass(frozen=True)
 class ApprovedIdentitySnapshot:
@@ -25,14 +54,14 @@ def load_approved_identity(session_factory, node):
     """Load an approved DB identity matching the caller's raw node address."""
     node_id = getattr(node, "id", None)
     if session_factory is None or node_id is None:
-        raise ValueError("approved node identity and session factory are required")
+        raise IdentityFailure("identity_approval_required")
     with session_factory() as session:
         current = session.get(Node, node_id)
         identity = session.get(NodeIdentity, node_id)
-        if (current is None or
-                (current.ssh_host, current.ssh_port) != (node.ssh_host, node.ssh_port) or
-                not node_identity.identity_status(current, identity)["trusted"]):
-            raise ValueError("approved current node identity is required")
+        if current is None or (current.ssh_host, current.ssh_port) != (node.ssh_host, node.ssh_port):
+            raise IdentityFailure("identity_changed")
+        if not node_identity.identity_status(current, identity)["trusted"]:
+            raise identity_failure(current, identity)
         return ApprovedIdentitySnapshot(
             node_id=node_id, raw_host=current.ssh_host,
             canonical_host=node_identity.canonical_host(current.ssh_host),

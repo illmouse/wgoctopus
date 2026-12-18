@@ -20,6 +20,7 @@ from .models import Event, Instance, Node, NodeObserved, Peer, Probe, now_utc
 from .probe_status import ProbeState, ProbeStatusTracker
 from .push import PushOutcome, PushStatus, push_node
 from .renderer import probe_iface_name
+from .ssh_identity import IDENTITY_MESSAGES, IdentityFailure
 from .ssh_pool import SshBackoffError
 
 log = logging.getLogger(__name__)
@@ -73,9 +74,12 @@ class Reconciler:
         try:
             with self.session_factory() as session:
                 if sa_inspect(session.get_bind()).has_table(NodeObserved.__tablename__):
-                    for ident, state in session.execute(select(NodeObserved.node_id, NodeObserved.state)):
+                    for ident, state, error in session.execute(select(NodeObserved.node_id, NodeObserved.state, NodeObserved.last_error)):
                         if state:
-                            self._status[ident] = NodeStatus(state=NodeState(state))
+                            self._status[ident] = NodeStatus(
+                                state=NodeState(state), last_error=IDENTITY_MESSAGES.get(error),
+                                last_outcome=PushOutcome(PushStatus.FAILED, error=IDENTITY_MESSAGES[error], code=error)
+                                if error in IDENTITY_MESSAGES else None)
         except (TypeError, AttributeError):
             pass
         self._locks: dict[int, threading.Lock] = {}
@@ -163,7 +167,10 @@ class Reconciler:
         except SshBackoffError as exc:
             # Shared reconnect backoff: fail fast, same outcome as an unreachable agent, no event spam.
             log.debug("Reconcile skipped for node %s: %s", ident, exc)
-            outcome = PushOutcome(PushStatus.FAILED, error="agent unreachable")
+            code = exc.code if exc.code in IDENTITY_MESSAGES else None
+            outcome = PushOutcome(PushStatus.FAILED, error=IDENTITY_MESSAGES.get(code, "agent unreachable"), code=code)
+        except IdentityFailure as exc:
+            outcome = PushOutcome(PushStatus.FAILED, error=IDENTITY_MESSAGES[exc.code], code=exc.code)
         except Exception as exc:  # noqa: BLE001 - one node must never stop the cycle
             log.warning("Reconcile failed for node %s (%s)", ident, type(exc).__name__)
             outcome = PushOutcome(PushStatus.FAILED, error="reconciliation failed")
@@ -204,7 +211,7 @@ class Reconciler:
                 self._event(ident, "node.in_sync", {})
             failures = 0
         self._status[ident] = NodeStatus(state, started, None, failures, outcome,
-                                         outcome.error if outcome.error in {"unauthorized", "agent unreachable", "agent request timed out", "agent request failed"} else None,
+                                         outcome.error if outcome.code in IDENTITY_MESSAGES or outcome.error in {"unauthorized", "agent unreachable", "agent request timed out", "agent request failed"} else None,
                                            duration)
         with self.session_factory() as session:
             observed = session.get(NodeObserved, ident)
@@ -214,6 +221,10 @@ class Reconciler:
             if observed.state != state.value:
                 observed.state = state.value
                 observed.state_changed_at = now_utc()
+            if outcome.code in IDENTITY_MESSAGES:
+                observed.last_error = outcome.code
+            elif observed.last_error in IDENTITY_MESSAGES:
+                observed.last_error = None
             if outcome.status in {PushStatus.OK, PushStatus.UP_TO_DATE, PushStatus.REVISION_AHEAD}:
                 observed.last_seen_at = now_utc()
             session.commit()
@@ -334,9 +345,9 @@ class Reconciler:
         return result
 
     async def apply_dangerous(self, node_id):
-        outcome = await self._one(node_id, allow_dangerous=True)
-        self._event(node_id, "reconcile.dangerous_override", {})
-        return outcome
+        self._event(node_id, "reconcile.dangerous_override_refused", {"code": "preview_unavailable"})
+        return PushOutcome(PushStatus.FAILED, code="preview_unavailable",
+                           error="A live apply preview and bound approval are required before dangerous changes can be applied.")
     def refresh_stats_sync(self, node_ids, timeout=2.5):
         """Request a rate-limited scrape from a synchronous read endpoint."""
         loop = self._loop

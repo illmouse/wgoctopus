@@ -29,6 +29,7 @@ class PushOutcome:
     revision: int | None = None
     reasons: list[str] | None = None
     error: str | None = None
+    code: str | None = None
 
 
 async def push_node(session, node_id, *, transport, allow_dangerous=False, crypto=None):

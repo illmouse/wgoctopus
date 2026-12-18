@@ -1260,7 +1260,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                      last_seen_at=obs.last_seen_at if obs else None,
                     observed=dict(last_seen_at=obs.last_seen_at,applied_revision=obs.applied_revision,healthy=obs.healthy,last_error=obs.last_error) if obs else None,
                     reconciler=dict(state=status.state.value,last_attempt_at=status.last_attempt_at,next_attempt_at=status.next_attempt_at,
-                                    consecutive_failures=status.consecutive_failures,last_outcome=status.last_outcome.status.value if status.last_outcome else None) if status else None)
+                                    consecutive_failures=status.consecutive_failures,last_outcome=status.last_outcome.status.value if status.last_outcome else None,
+                                    last_outcome_detail=dict(code=status.last_outcome.code, message=status.last_outcome.error if status.last_outcome.code else None) if status.last_outcome else None) if status else None)
 
     def peer(p):
         return dict(id=p.id,instance_id=p.instance_id,name=p.name,public_key=p.public_key,allowed_ip=p.allowed_ip,
@@ -2124,7 +2125,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         r=app.state.reconciler
         if not r: raise HTTPException(503,"reconciler disabled")
         outcome=await r.apply_dangerous(ident)
-        return {"status":outcome.status.value,"error":outcome.error}
+        raise HTTPException(409, {"code": "preview_unavailable", "message": outcome.error})
 
     @app.post("/v1/nodes/rotate-ssh-keys",dependencies=[Depends(auth)])
     async def rotate_ssh_keys():

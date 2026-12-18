@@ -52,9 +52,9 @@ CLOSE_WAIT = 5.0
 class SshBackoffError(ConnectionError):
     """Raised without dialing while a node's reconnect backoff is running."""
 
-    def __init__(self, node_key, remaining):
+    def __init__(self, node_key, remaining, code=None):
         super().__init__(f"ssh reconnect backoff for node {node_key}: {remaining:.0f}s remaining")
-        self.node_key, self.remaining = node_key, remaining
+        self.node_key, self.remaining, self.code = node_key, remaining, code
 
 
 @dataclass
@@ -63,6 +63,7 @@ class SshNodeState:
     connected_since: float | None = None  # wall clock
     last_ok_at: float | None = None  # wall clock
     last_error: str | None = None
+    failure_code: str | None = None
     reconnect_count: int = 0
     consecutive_failures: int = 0
     connect_failures_total: int = 0
@@ -169,13 +170,13 @@ class SshPool:
                 remaining = state.backoff_until - self.clock()
                 if remaining > 0:
                     state.state = "backoff"
-                    raise SshBackoffError(key, remaining)
+                    raise SshBackoffError(key, remaining, state.failure_code)
             state.state = "connecting"
             try:
                 conn, listener = await self._dial(node, identity)
                 try:
                     if not ssh_identity.recheck_approved_identity(self.session_factory, node, identity):
-                        raise ValueError("node identity changed during connection")
+                        raise ssh_identity.IdentityFailure("identity_changed")
                 except BaseException:
                     listener.close()
                     conn.abort()
@@ -187,6 +188,7 @@ class SshPool:
                 state.consecutive_failures += 1
                 state.connect_failures_total += 1
                 state.last_error = type(exc).__name__
+                state.failure_code = exc.code if isinstance(exc, ssh_identity.IdentityFailure) else None
                 delay = min(self.backoff_min * 2 ** (state.consecutive_failures - 1), self.backoff_max)
                 delay = min(delay * (.8 + .4 * self.random_fn()), self.backoff_max)
                 state.backoff_until = self.clock() + delay
@@ -198,7 +200,7 @@ class SshPool:
             self._entries[key] = entry
             now = self.wall()
             state.state, state.connected_since, state.last_ok_at = "connected", now, now
-            state.consecutive_failures, state.backoff_until, state.last_error = 0, None, None
+            state.consecutive_failures, state.backoff_until, state.last_error, state.failure_code = 0, None, None, None
             self._backoff_fp.pop(key, None)
             state.connects_total += 1
             state.reconnect_count = state.connects_total - 1
@@ -237,6 +239,7 @@ class SshPool:
                         node_identity.record_observation(session, node.id, raw_host, port, presented[-1], revision)
                 except node_identity.IdentityConflict:
                     pass
+                raise ssh_identity.IdentityFailure("identity_mismatch") from None
             raise
         try:
             listener = await conn.forward_local_port("127.0.0.1", 0, "127.0.0.1", node.agent_port)

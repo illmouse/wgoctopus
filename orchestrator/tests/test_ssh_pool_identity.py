@@ -102,7 +102,7 @@ def test_unknown_key_is_recorded_and_blocks_cached_use(setup_pool):
         raise OSError('host key rejected')
 
     connect.side_effect = fail
-    with pytest.raises(OSError):
+    with pytest.raises(ssh_pool.ssh_identity.IdentityFailure, match='differs'):
         asyncio.run(pool.acquire(node))
     with factory() as session:
         identity = session.get(NodeIdentity, 1)

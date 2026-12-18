@@ -171,6 +171,7 @@ def node_status_labels(node):
     outcome = reconciler.get("last_outcome")
     if isinstance(outcome, dict) and outcome.get("reasons"):
         reason = "; ".join(outcome["reasons"])
+    reason = reason or (reconciler.get("last_outcome_detail") or {}).get("message")
     reason = reason or observed.get("last_error")
     if not reason and state in NODE_CONFIG_REASON_KEYS:
         reason = t(NODE_CONFIG_REASON_KEYS[state])
