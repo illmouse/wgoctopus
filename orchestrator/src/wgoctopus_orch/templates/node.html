@@ -53,11 +53,22 @@
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.agent_port") }}</div><div class="datagrid-content">{{ node.agent_port }}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.egress_interface") }}</div><div class="datagrid-content">{{ node.egress_interface or "-" }}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("nodes.connection") }}</div><div class="datagrid-content">{{ badge(node.status_labels.connection, 'ok' if node.status_labels.connection_key == 'online' else 'warn' if node.status_labels.connection_key == 'auth_failed' else 'muted') }} {{ help_tip(node.status_labels.connection_help, label=t('nodes.connection')) }}</div></div>
-    <div class="datagrid-item"><div class="datagrid-title">{{ t("nodes.configuration") }}</div><div class="datagrid-content">{{ badge(node.status_labels.config, 'ok' if node.status_labels.config_key == 'node.config.applied' else 'warn' if node.status_labels.config_key in ['node.config.blocked', 'node.config.applying'] else 'muted') }} {{ help_tip(node.status_labels.config_help, label=t('nodes.configuration')) }}{% if node.pinned %} {{ badge(t("node.pinned"), "warn") }}{% endif %}{% if node.status_labels.config_key == 'node.config.blocked' and can_provision %}<form method="post" action="/ui/nodes/{{ node.id }}/apply-dangerous" class="d-inline" data-confirm-form="{{ t('node.accept_dangerous_confirm') }}"><input type="hidden" name="_csrf" value="{{ info.csrf }}"><button class="btn btn-sm">{{ t("node.accept_dangerous") }}</button></form>{% endif %}</div></div>
+    <div class="datagrid-item"><div class="datagrid-title">{{ t("nodes.configuration") }}</div><div class="datagrid-content">{{ badge(node.status_labels.config, 'ok' if node.status_labels.config_key == 'node.config.applied' else 'warn' if node.status_labels.config_key in ['node.config.blocked', 'node.config.applying'] else 'muted') }} {{ help_tip(node.status_labels.config_help, label=t('nodes.configuration')) }}{% if node.pinned %} {{ badge(t("node.pinned"), "warn") }}{% endif %}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.revision") }}</div><div class="datagrid-content">{{ node.observed.applied_revision if node.observed else "-" }} / {{ node.desired_revision if node.desired_revision is not none else "-" }}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_seen") }}</div><div class="datagrid-content">{% if node.observed and node.observed.last_seen_at %}{{ timestamp(node.observed.last_seen_at) }}{% else %}—{% endif %}</div></div>
-    {% if node.observed and node.observed.last_error %}<div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_error") }}</div><div class="datagrid-content text-danger">{{ node.observed.last_error }}</div></div>{% endif %}
+    {% if node.observed and node.observed.last_error %}<div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_error") }}</div><div class="datagrid-content text-danger">{{ node.status_labels.connection_help if node.identity_status and not node.identity_status.trusted else node.observed.last_error }}</div></div>{% endif %}
 </div></div></div>
+{% if node.identity_status and not node.identity_status.trusted %}
+<div class="card mb-3"><div class="card-body">
+<h2 class="card-title">{{ t("SSH host identity") }}</h2>
+<p>{{ node.status_labels.connection_help }} {{ t("SSH connection is blocked before SSH; this does not establish that the agent is unreachable.") }}</p>
+<p>{{ t("Address") }}: <code>{{ node.ssh_host }}:{{ node.ssh_port }}</code></p>
+{% if can_provision and node.identity_status.approved.fingerprint %}<p>{{ t("Approved fingerprint") }}: <code>{{ node.identity_status.approved.fingerprint }}</code></p>{% endif %}
+{% if can_provision and node.identity_status.candidate.fingerprint %}<p>{{ t("Observed fingerprint") }}: <code>{{ node.identity_status.candidate.fingerprint }}</code></p>{% endif %}
+<p>{{ t("Independently verify the host fingerprint before approval. An administrator can use the node identity probe and confirm API; these actions are not available on this page.") }}</p>
+</div></div>
+{% endif %}
+{% if node.reconciler and node.reconciler.state == 'BLOCKED_DANGEROUS' %}<p class="text-warning">{{ t("Live change preview unavailable; dangerous apply is disabled.") }}</p>{% endif %}
 <h2 class="mb-3">{{ t("node.addresses") }}</h2>
 <p class="text-secondary">{{ t("node.addresses_hint") }}</p>
 {% call data_table([t("node.address"), t("node.address_interface"), t("node.address_mode"), t("node.address_state"), t("node.address_gateway"), t("node.address_source"), t("common.actions")], label=t("node.addresses")) %}
@@ -128,6 +139,7 @@
 {% endcall %}
 {% if diff_revision is not none %}
 <h3>{{ t("node.diff_title", revision=diff_revision) }}</h3>
+<p class="text-secondary">{{ t("Historical revision difference, not a reviewed live change plan.") }}</p>
 {% if diff_changes is none %}<p>{{ t("node.revision_missing") }}</p>{% elif diff_changes %}
 {% call data_table([t("node.diff_path"), t("node.diff_before"), t("node.diff_after")], label=t("node.diff_title", revision=diff_revision)) %}
 {% for change in diff_changes %}<tr><td data-label="{{ t('node.diff_path') }}">{{ change.path }}</td><td data-label="{{ t('node.diff_before') }}"><code>{{ change.before|tojson }}</code></td><td data-label="{{ t('node.diff_after') }}"><code>{{ change.after|tojson }}</code></td></tr>{% endfor %}
