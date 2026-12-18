@@ -595,3 +595,118 @@ async def test_transport_refuses_executor_approval_drift(context, drift):
         assert s.get(ProvisionCleanupIntent, node_id) is None
         assert s.get(ProvisionHandoff, node_id).status == 'pending'
         assert s.get(NodeIdentity, node_id).revision == proof.approval.revision + 1
+
+
+@pytest.mark.parametrize('drift', ['revision', 'trusted_key', 'observed_key', 'host', 'port'])
+def test_persisted_approval_rejects_recovery_drift(context, drift):
+    from wgoctopus_orch.provision_cleanup_intent import load_cleanup_recovery
+    from wgoctopus_orch.provision_cleanup_payload import decode_recovery_payload
+
+    record(context)
+    factory, crypto, node_id, _, proof = context
+    key = '11111111-1111-4111-8111-111111111111'
+    with factory.begin() as s:
+        intent = s.get(ProvisionCleanupIntent, node_id)
+        encrypted = intent.recovery_payload_enc
+        assert decode_recovery_payload(crypto, encrypted).approval == proof.approval
+        identity = s.get(NodeIdentity, node_id)
+        node = s.get(Node, node_id)
+        if drift == 'revision':
+            identity.revision += 1
+        elif drift in ('trusted_key', 'observed_key'):
+            setattr(identity, drift, asyncssh.generate_private_key('ssh-ed25519').export_public_key().decode().strip())
+        elif drift == 'host':
+            node.ssh_host = '127.0.0.2'
+        else:
+            node.ssh_port = 2222
+    with pytest.raises(CleanupRefused):
+        load_cleanup_recovery(factory, crypto, node_id, key)
+    with factory() as s:
+        assert s.get(ProvisionCleanupIntent, node_id).recovery_payload_enc == encrypted
+        assert s.get(ProvisionHandoff, node_id).status == 'pending'
+
+
+@pytest.mark.parametrize('version', [1, 3, None])
+def test_unbound_recovery_requires_manual_recovery(context, version):
+    import json
+
+    from wgoctopus_orch.provision_cleanup_intent import load_cleanup_recovery
+
+    record(context)
+    factory, crypto, node_id, _, _ = context
+    with factory.begin() as s:
+        intent = s.get(ProvisionCleanupIntent, node_id)
+        data = json.loads(crypto.decrypt(intent.recovery_payload_enc))
+        if version is None:
+            del data['approval']
+        else:
+            data['version'] = version
+        intent.recovery_payload_enc = crypto.encrypt(json.dumps(data, sort_keys=True, separators=(',', ':')))
+    with pytest.raises(CleanupRefused, match='manual recovery'):
+        load_cleanup_recovery(factory, crypto, node_id, '11111111-1111-4111-8111-111111111111')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('drift', ['revision', 'trusted_key', 'observed_key', 'host', 'port'])
+async def test_completion_rejects_new_approval_even_after_verification(context, drift):
+    from types import SimpleNamespace
+
+    from wgoctopus_orch.provision_cleanup_intent import _snapshot, load_cleanup_recovery
+    from wgoctopus_orch.provision_cleanup_transport import CleanupTransport, Snapshot
+
+    record(context)
+    factory, crypto, node_id, content, proof = context
+    key = '11111111-1111-4111-8111-111111111111'
+    transport = CleanupTransport(factory, crypto, None, SimpleNamespace(approval=proof.approval), None)
+    transport.node_id = node_id
+    transport.plan = load_cleanup_recovery(factory, crypto, node_id, key)
+    with factory.begin() as s:
+        s.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        _, _, transport.verified_snapshot, _, _ = _snapshot(s, crypto, node_id, content)
+    with factory.begin() as s:
+        identity = s.get(NodeIdentity, node_id)
+        node = s.get(Node, node_id)
+        if drift == 'revision':
+            identity.revision += 1
+        elif drift in ('trusted_key', 'observed_key'):
+            setattr(identity, drift, asyncssh.generate_private_key('ssh-ed25519').export_public_key().decode().strip())
+        elif drift == 'host':
+            node.ssh_host = '127.0.0.2'
+        else:
+            node.ssh_port = 2222
+        encrypted = s.get(ProvisionCleanupIntent, node_id).recovery_payload_enc
+    with pytest.raises(CleanupRefused):
+        await transport.completed(Snapshot(content, '', '', STABLE), key, transport.plan.post)
+    with factory() as s:
+        if drift == 'revision':
+            assert s.get(NodeIdentity, node_id).revision == proof.approval.revision + 1
+        assert s.get(ProvisionHandoff, node_id).status == 'pending'
+        assert s.get(ProvisionCleanupIntent, node_id).recovery_payload_enc == encrypted
+
+
+@pytest.mark.parametrize('drift', ['revision', 'trusted_key', 'observed_key', 'host', 'port'])
+def test_completed_retry_approval_drift(context, drift):
+    from wgoctopus_orch.provision import ProvisionError, validate_completed_handoff
+    record(context)
+    factory, crypto, node_id, _, _ = context
+    fields = ('ssh_host', 'ssh_port', 'ssh_user', 'ssh_private_key_enc', 'ssh_public_key', 'ssh_key_id', 'ssh_password_enc', 'mgmt_mode')
+    with factory.begin() as s:
+        s.get(ProvisionHandoff, node_id).status = 'completed'
+        node = s.get(Node, node_id)
+        identity = s.get(NodeIdentity, node_id)
+        encrypted = s.get(ProvisionCleanupIntent, node_id).recovery_payload_enc
+        if drift == 'revision':
+            identity.revision += 1
+        elif drift in ('trusted_key', 'observed_key'):
+            setattr(identity, drift, asyncssh.generate_private_key('ssh-ed25519').export_public_key().decode().strip())
+        elif drift == 'host':
+            node.ssh_host = '127.0.0.2'
+        else:
+            node.ssh_port = 2222
+        snapshot = {field: getattr(node, field) for field in fields}
+    with pytest.raises(ProvisionError, match='manual reconciliation'), factory.begin() as s:
+        s.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        validate_completed_handoff(s, node_id, snapshot, crypto)
+    with factory() as s:
+        assert s.get(ProvisionHandoff, node_id).status == 'completed'
+        assert s.get(ProvisionCleanupIntent, node_id).recovery_payload_enc == encrypted

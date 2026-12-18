@@ -174,6 +174,7 @@ class CleanupPlan:
     keys: tuple
     bootstrap_key: str = field(repr=False)
     management_key: str = field(repr=False)
+    approval: object = field(default=None, repr=False)
 
 
 def _operation_request(operation, plan):

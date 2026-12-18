@@ -131,8 +131,13 @@ class SshExecutor:
             await conn.wait_closed()
 
 
-async def open_executor(node, settings, crypto=None, session_factory=None, *, bootstrap_auth_policy="mixed"):
+async def open_executor(node, settings, crypto=None, session_factory=None, *, bootstrap_auth_policy="mixed",
+                        expected_approval=None):
     approval = ssh_identity.load_approved_identity(session_factory, node)
+    if expected_approval is not None and approval != expected_approval:
+        raise ProvisionError("recorded cleanup approval changed; manual recovery required")
+    if expected_approval is not None:
+        approval = expected_approval
     password_enc = getattr(node, "ssh_password_enc", None)
     if (getattr(node, "ssh_private_key_enc", None) or password_enc or session_factory is not None) and crypto is None:
         from .crypto import Crypto
@@ -241,11 +246,14 @@ def validate_completed_handoff(session, node_id, snapshot, crypto):
             "ssh_host", "ssh_port", "ssh_user", "ssh_private_key_enc", "ssh_public_key",
             "ssh_key_id", "ssh_password_enc", "mgmt_mode")):
         raise ProvisionError("node identity changed during provisioning; retry after resolving drift")
-    intent = session.get(ProvisionCleanupIntent, node_id)
     try:
+        ssh_identity.load_approved_identity_in_session(session, node)
+        session.scalar(select(ProvisionHandoff).where(ProvisionHandoff.node_id == node_id).with_for_update())
+        intent = session.scalar(select(ProvisionCleanupIntent).where(
+            ProvisionCleanupIntent.node_id == node_id).with_for_update())
         if intent is None or not intent.recovery_payload_enc or len(intent.recovery_payload_enc) > 220000:
             raise ValueError
-        _recovery_plan(session, crypto, intent, crypto.decrypt(intent.recovery_payload_enc), status="completed")
+        _recovery_plan(session, crypto, intent, intent.recovery_payload_enc, status="completed")
     except (ValueError, TypeError, RuntimeError, CleanupRefused) as exc:
         raise ProvisionError("completed handoff identity cannot be verified; manual reconciliation required") from exc
 
@@ -373,8 +381,18 @@ class ProvisionRunner:
             expected_node = SimpleNamespace(**{**snapshot, "ssh_user": stored_ssh_user})
             with self.session_factory() as s:
                 token = self.crypto.decrypt(s.get(Node, snapshot["id"]).agent_token_enc)
+            recovery_approval = None
+            if recovering:
+                from .provision_cleanup_intent import load_cleanup_recovery
+                with self.session_factory() as s:
+                    existing_intent = s.get(ProvisionCleanupIntent, node_id)
+                    intent_key = existing_intent.intent_key if existing_intent else None
+                if intent_key:
+                    recovery_approval = load_cleanup_recovery(
+                        self.session_factory, self.crypto, node_id, intent_key).approval
             connection = (self.executor_factory(node_obj, self.settings, self.crypto, self.session_factory,
-                            bootstrap_auth_policy=options.get("bootstrap_auth_policy", "mixed"))
+                            bootstrap_auth_policy=options.get("bootstrap_auth_policy", "mixed"),
+                            expected_approval=recovery_approval)
                         if self.executor_factory is open_executor
                         else self.executor_factory(node_obj, self.settings))
             if asyncio.iscoroutine(connection) or isinstance(connection, asyncio.Future):

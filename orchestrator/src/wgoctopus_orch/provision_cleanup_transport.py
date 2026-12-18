@@ -63,6 +63,8 @@ class CleanupTransport:
             username, bootstrap, management = node.ssh_user, handoff.bootstrap_public_key, node.ssh_public_key
         if intent_key:
             self.plan = load_cleanup_recovery(self.factory, self.crypto, self.node_id, intent_key)
+            if getattr(self.executor, 'approval', None) != self.plan.approval:
+                raise CleanupRefused('executor approval differs from recorded identity; manual recovery required')
             return Snapshot(self.plan.preimage, self.plan.bootstrap_key, self.plan.management_key, self.plan.context)
         read = await self.client.read_preimage(username)
         context = {key: read.context[key] for key in ('account', 'management_user', 'policy')}
@@ -113,15 +115,15 @@ class CleanupTransport:
         with self.factory.begin() as session:
             if session.bind.dialect.name == 'sqlite':
                 session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            _, _, current, _, _ = _snapshot(
+                session, self.crypto, self.node_id, snapshot.content, expected_approval=self.plan.approval)
             row = session.scalar(select(ProvisionCleanupIntent).where(
                 ProvisionCleanupIntent.node_id == self.node_id).with_for_update())
             if row is None or row.intent_key != intent or row.postimage_digest != post:
                 raise CleanupRefused('cleanup intent changed before completion')
-            _, _, current, _, _ = _snapshot(session, self.crypto, self.node_id, snapshot.content)
             if current != self.verified_snapshot:
                 raise CleanupRefused('management identity changed after verification')
-            payload = self.crypto.decrypt(row.recovery_payload_enc)
-            if _recovery_plan(session, self.crypto, row, payload) != self.plan:
+            if _recovery_plan(session, self.crypto, row, row.recovery_payload_enc) != self.plan:
                 raise CleanupRefused('cleanup context changed before completion')
             handoff = session.scalar(select(ProvisionHandoff).where(
                 ProvisionHandoff.node_id == self.node_id).with_for_update())
