@@ -66,7 +66,6 @@ def test_real_keyonly_connection(monkeypatch, session):
             def validate_host_public_key(self, host, addr, port, key):
                 return key.get_fingerprint() == host_key.get_fingerprint()
 
-        monkeypatch.setattr(provision, 'host_key_client', lambda *_: Client)
         monkeypatch.setattr(provision.ssh_keys, 'resolve_client_key',
                             lambda *_: SimpleNamespace(key=expected))
         try:
@@ -125,7 +124,6 @@ def test_keyonly_rejects_no_auth_server(monkeypatch, session, crypto):
         factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
         node = approve(factory, '127.0.0.1', listener.get_port(), host_key, crypto)
         node_id = node.id
-        monkeypatch.setattr(provision, 'host_key_client', lambda *_: Client)
         monkeypatch.setattr(provision.ssh_keys, 'resolve_client_key',
                             lambda *_: SimpleNamespace(key=key))
         settings = SimpleNamespace(ssh_connect_timeout=5)
@@ -190,7 +188,6 @@ def test_keyonly_ignores_hostile_ssh_config(monkeypatch, tmp_path, session):
         listener = await asyncssh.listen('127.0.0.1', 0, server_factory=Server,
                                          server_host_keys=[host_key])
         node = approve(factory, '127.0.0.1', listener.get_port(), host_key)
-        monkeypatch.setattr(provision, 'host_key_client', lambda *_: Client)
         monkeypatch.setattr(provision.ssh_keys, 'resolve_client_key',
                             lambda *_: SimpleNamespace(key=expected))
         monkeypatch.setattr(asyncssh, 'connect', capture_connect)

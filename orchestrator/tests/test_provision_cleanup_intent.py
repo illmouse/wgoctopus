@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import event
 from sqlalchemy.orm import sessionmaker
 
-from wgoctopus_orch.models import Node, ProvisionCleanupIntent, ProvisionHandoff
+from wgoctopus_orch.models import Node, NodeIdentity, ProvisionCleanupIntent, ProvisionHandoff
 from wgoctopus_orch.provision_bootstrap_cleanup import CleanupRefused
 from wgoctopus_orch.provision_cleanup_intent import FreshManagementProof, record_cleanup_intent
 
@@ -23,17 +23,20 @@ def context(session, crypto):
     public = management.export_public_key().decode()
     content = b'# preserved\n' + bootstrap.export_public_key() + b'\n'
     with factory.begin() as s:
-        node = Node(name='intent', ssh_host='host', ssh_port=22, ssh_user='manager',
+        node = Node(name='intent', ssh_host='127.0.0.1', ssh_port=22, ssh_user='manager',
                     mgmt_mode='push', agent_token_enc='token', ssh_public_key=public,
                     ssh_private_key_enc=crypto.encrypt(management.export_private_key().decode()))
         s.add(node)
         s.flush()
         node_id = node.id
+        host_key = asyncssh.generate_private_key('ssh-ed25519').export_public_key().decode().strip()
+        s.add(NodeIdentity(node_id=node_id, revision=1, trusted_host='127.0.0.1', trusted_port=22,
+                           trusted_key=host_key, observed_host='127.0.0.1', observed_port=22, observed_key=host_key))
         s.add(ProvisionHandoff(node_id=node_id, bootstrap_user='root',
               bootstrap_public_key=bootstrap.export_public_key().decode(),
-              bootstrap_auth_method='publickey', status='pending', original_host='host',
+              bootstrap_auth_method='publickey', status='pending', original_host='127.0.0.1',
               original_port=22, harden_opt_in=True))
-    proof = FreshManagementProof(node_id, 'host', 22, 'manager', management.get_fingerprint())
+    proof = FreshManagementProof(node_id, '127.0.0.1', 22, 'manager', management.get_fingerprint())
     return factory, crypto, node_id, content, proof
 
 
@@ -190,9 +193,15 @@ async def test_verified_service_records_after_verifier(context, monkeypatch):
 
     factory, crypto, node_id, content, _ = context
     calls = []
+    with factory() as s:
+        s_key = s.get(NodeIdentity, node_id).trusted_key
 
     async def verify(self, snapshot, settings):
         assert self.crypto is crypto
+        assert self.session_factory is factory
+        assert self.node == snapshot
+        assert self.approval.node_id == node_id
+        assert self.approval.public_key == s_key
         assert snapshot.ssh_user == 'manager'
         assert snapshot.ssh_private_key_enc not in repr(snapshot)
         with factory() as s:
@@ -338,6 +347,10 @@ async def test_verified_service_loopback_records_intent(context, tmp_path):
             handoff = s.get(ProvisionHandoff, node_id)
             node.ssh_host = handoff.original_host = '127.0.0.1'
             node.ssh_port = handoff.original_port = port
+            identity = s.get(NodeIdentity, node_id)
+            identity.trusted_host = identity.observed_host = '127.0.0.1'
+            identity.trusted_port = identity.observed_port = port
+            identity.trusted_key = identity.observed_key = host_key.export_public_key().decode().strip()
             bootstrap_fingerprint = asyncssh.import_public_key(handoff.bootstrap_public_key).get_fingerprint()
         await verify_and_record_cleanup_intent(factory, crypto, settings, node_id, '11111111-1111-4111-8111-111111111111', content, context=STABLE)
         assert authenticated == [True]

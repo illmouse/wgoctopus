@@ -169,3 +169,53 @@ def test_open_executor_keeps_handshake_approval(approved, monkeypatch):
         asyncio.run(executor.run('true'))
     connection.abort.assert_called_once()
     connection.create_process.assert_not_awaited()
+
+
+@pytest.mark.parametrize('change', ['missing', 'revision', 'id', 'host', 'port'])
+def test_management_rejects_context_before_credentials(approved, monkeypatch, change):
+    factory, node, _ = approved
+    approval = ssh_identity.load_approved_identity(factory, node)
+    management = SimpleNamespace(id=node.id, ssh_host=node.ssh_host, ssh_port=node.ssh_port,
+                                 ssh_user='manager', ssh_private_key_enc='encrypted')
+    decrypt = Mock()
+    connect = AsyncMock()
+    monkeypatch.setattr(asyncssh, 'connect', connect)
+    if change == 'missing':
+        approval = None
+    elif change == 'revision':
+        with factory.begin() as s:
+            s.get(NodeIdentity, node.id).revision += 1
+    elif change == 'id':
+        management.id += 1
+    elif change == 'host':
+        management.ssh_host = '127.0.0.2'
+    else:
+        management.ssh_port += 1
+    executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=decrypt),
+                                     session_factory=factory, node=node, approval=approval)
+    with pytest.raises(provision.ProvisionError):
+        asyncio.run(executor.verify_management(management, SimpleNamespace(ssh_connect_timeout=5)))
+    decrypt.assert_not_called()
+    connect.assert_not_called()
+
+
+def test_management_success_closes_connection(approved, monkeypatch):
+    factory, node, host_key = approved
+    approval = ssh_identity.load_approved_identity(factory, node)
+    key = asyncssh.generate_private_key('ssh-ed25519')
+    management = SimpleNamespace(id=node.id, ssh_host=node.ssh_host, ssh_port=node.ssh_port,
+                                 ssh_user='manager', ssh_private_key_enc=key.export_private_key())
+    connection = Mock()
+    connection.run = AsyncMock(return_value=SimpleNamespace(exit_status=0))
+    connection.wait_closed = AsyncMock()
+    async def connect(**options):
+        assert options['known_hosts'] == ([asyncssh.import_public_key(host_key.export_public_key())], [], [])
+        assert options['username'] == 'manager'
+        assert options['client_keys'][0].get_fingerprint() == key.get_fingerprint()
+        return connection
+    monkeypatch.setattr(asyncssh, 'connect', connect)
+    executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value),
+                                     session_factory=factory, node=node, approval=approval)
+    asyncio.run(executor.verify_management(management, SimpleNamespace(ssh_connect_timeout=5)))
+    connection.close.assert_called_once()
+    connection.wait_closed.assert_awaited_once()

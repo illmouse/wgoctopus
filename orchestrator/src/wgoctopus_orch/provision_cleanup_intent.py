@@ -12,8 +12,9 @@ from hashlib import sha256
 import asyncssh
 from sqlalchemy import select
 
+from . import ssh_identity
 from .models import Node, ProvisionCandidate, ProvisionCleanupIntent, ProvisionHandoff
-from .provision import SshExecutor
+from .provision import ProvisionError, SshExecutor
 from .provision_bootstrap_cleanup import CleanupRefused, key_identity, plan_key_removal
 
 
@@ -28,6 +29,7 @@ class FreshManagementProof:
 
 @dataclass(frozen=True)
 class _CleanupSnapshot:
+    id: int
     ssh_host: str
     ssh_port: int
     ssh_user: str
@@ -61,7 +63,7 @@ def _snapshot(session, crypto, node_id, content, *, status='pending'):
         raise CleanupRefused('invalid committed credentials') from exc
     plan_key_removal(content, handoff.bootstrap_public_key, node.ssh_public_key)
     snapshot = _CleanupSnapshot(
-        node.ssh_host, node.ssh_port, node.ssh_user, node.ssh_private_key_enc,
+        node.id, node.ssh_host, node.ssh_port, node.ssh_user, node.ssh_private_key_enc,
         node.ssh_public_key, (handoff.original_host, handoff.original_port,
         handoff.bootstrap_user, handoff.bootstrap_public_key, handoff.bootstrap_auth_method,
         handoff.status, handoff.harden_opt_in))
@@ -87,7 +89,13 @@ async def verify_and_record_cleanup_intent(session_factory, crypto, settings, no
         if session.bind.dialect.name == 'sqlite':
             session.connection().exec_driver_sql('BEGIN IMMEDIATE')
         _, _, snapshot, _, _ = _snapshot(session, crypto, node_id, content)
-    await SshExecutor(None, crypto=crypto).verify_management(snapshot, settings)
+    try:
+        approval = ssh_identity.load_approved_identity(session_factory, snapshot)
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise ProvisionError('approved current node identity is required') from exc
+    executor = SshExecutor(None, crypto=crypto, session_factory=session_factory,
+                           node=snapshot, approval=approval)
+    await executor.verify_management(snapshot, settings)
     record_cleanup_intent(session_factory, crypto, node_id, intent_key, content, None,
                           expected_snapshot=snapshot, context=context)
 

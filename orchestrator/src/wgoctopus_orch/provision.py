@@ -22,7 +22,6 @@ from .models import (
     ProvisionStep,
     now_utc,
 )
-from .transport import host_key_client
 
 
 class ProvisionError(Exception):
@@ -102,11 +101,26 @@ class SshExecutor:
         await self.conn.wait_closed()
 
     async def verify_management(self, node, settings):
+        try:
+            current = (self.session_factory is not None and self.node is not None and
+                       isinstance(self.approval, ssh_identity.ApprovedIdentitySnapshot) and
+                       (node.id, node.ssh_host, node.ssh_port) ==
+                       (self.node.id, self.node.ssh_host, self.node.ssh_port) ==
+                       (self.approval.node_id, self.approval.raw_host, self.approval.port) and
+                       ssh_identity.recheck_approved_identity(self.session_factory, node, self.approval))
+        except Exception as exc:
+            raise ProvisionError('unable to verify approved node identity') from exc
+        if not current:
+            raise ProvisionError('approved current node identity is required')
         key = asyncssh.import_private_key(self.crypto.decrypt(node.ssh_private_key_enc))
-        conn = await asyncssh.connect(node.ssh_host, port=node.ssh_port,
-            username=node.ssh_user, client_keys=[key], known_hosts=(),
-            client_factory=host_key_client(node, settings),
-            connect_timeout=settings.ssh_connect_timeout, **_keyonly_options())
+        options = _keyonly_options()
+        options.pop('config')
+        try:
+            conn = await ssh_identity.connect_approved(
+                self.session_factory, node, self.approval, username=node.ssh_user,
+                client_keys=[key], connect_timeout=settings.ssh_connect_timeout, **options)
+        except ValueError as exc:
+            raise ProvisionError('approved current node identity is required') from exc
         try:
             result = await conn.run("sudo -n true", check=False)
             if result.exit_status:
