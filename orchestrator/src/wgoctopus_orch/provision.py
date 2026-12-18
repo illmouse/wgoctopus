@@ -57,11 +57,24 @@ def _keyonly_options():
 
 
 class SshExecutor:
-    def __init__(self, conn, use_sudo=False, crypto=None):
+    def __init__(self, conn, use_sudo=False, crypto=None, *, session_factory=None, node=None, approval=None):
         self.conn, self.use_sudo = conn, use_sudo
         self.crypto = crypto
+        self.session_factory, self.node, self.approval = session_factory, node, approval
 
     async def run(self, cmd, *, stdin=None, stdin_path=None, timeout=120, check=True):
+        try:
+            current = (self.session_factory is not None and self.node is not None and
+                       isinstance(self.approval, ssh_identity.ApprovedIdentitySnapshot) and
+                       ssh_identity.recheck_approved_identity(self.session_factory, self.node, self.approval))
+        except Exception as exc:
+            if self.conn is not None:
+                self.conn.abort()
+            raise ProvisionError("unable to verify approved node identity") from exc
+        if not current:
+            if self.conn is not None:
+                self.conn.abort()
+            raise ProvisionError("approved current node identity is required")
         safe_cmd = f"sudo -n sh -c {shlex.quote(cmd)}" if self.use_sudo else cmd
         process = await self.conn.create_process(safe_cmd, encoding=None)
         try:
@@ -124,7 +137,8 @@ async def open_executor(node, settings, crypto=None, session_factory=None, *, bo
     conn = await ssh_identity.connect_approved(session_factory, node, approval, username=node.ssh_user,
         client_keys=client_keys, password=(crypto.decrypt(password_enc) if password_enc and not kwargs else None),
         connect_timeout=settings.ssh_connect_timeout, **kwargs)
-    executor = SshExecutor(conn, node.ssh_user != "root", crypto)
+    executor = SshExecutor(conn, node.ssh_user != "root", crypto,
+                           session_factory=session_factory, node=node, approval=approval)
     executor.bootstrap_user = node.ssh_user
     executor.bootstrap_auth_policy = bootstrap_auth_policy
     executor.bootstrap_auth_method = "publickey" if bootstrap_auth_policy == "keyonly" else "unknown"

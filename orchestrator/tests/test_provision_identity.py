@@ -6,7 +6,7 @@ import asyncssh
 import pytest
 from sqlalchemy.orm import sessionmaker
 
-from wgoctopus_orch import node_identity, provision
+from wgoctopus_orch import node_identity, provision, ssh_identity
 from wgoctopus_orch.models import Node, NodeIdentity
 
 
@@ -91,3 +91,81 @@ def test_approval_change_aborts_connection(approved, monkeypatch):
     with pytest.raises(ValueError, match='changed during connection'):
         asyncio.run(provision.open_executor(node, SimpleNamespace(ssh_connect_timeout=5), object(), factory))
     connection.abort.assert_called_once()
+
+
+def command_connection():
+    connection = Mock()
+    process = Mock()
+    process.wait = AsyncMock(return_value=SimpleNamespace(stdout=b'ok', stderr=b'', exit_status=0))
+    connection.create_process = AsyncMock(return_value=process)
+    return connection
+
+
+def test_run_with_current_approval(approved):
+    factory, node, _ = approved
+    approval = ssh_identity.load_approved_identity(factory, node)
+    connection = command_connection()
+    executor = provision.SshExecutor(connection, session_factory=factory, node=node, approval=approval)
+    result = asyncio.run(executor.run('true'))
+    assert (result.rc, result.out, result.err) == (0, 'ok', '')
+    connection.create_process.assert_awaited_once_with('true', encoding=None)
+    connection.abort.assert_not_called()
+
+
+@pytest.mark.parametrize('change', ['revision', 'host', 'port', 'observed'])
+def test_run_rejects_stale_approval(approved, change):
+    factory, node, _ = approved
+    approval = ssh_identity.load_approved_identity(factory, node)
+    connection = command_connection()
+    executor = provision.SshExecutor(connection, session_factory=factory, node=node, approval=approval)
+    with factory.begin() as s:
+        identity = s.get(NodeIdentity, node.id)
+        current = s.get(Node, node.id)
+        if change == 'revision':
+            identity.revision += 1
+        elif change == 'host':
+            current.ssh_host = '127.0.0.2'
+        elif change == 'port':
+            current.ssh_port = 2222
+        else:
+            identity.observed_key = None
+    with pytest.raises(provision.ProvisionError):
+        asyncio.run(executor.run('true'))
+    connection.abort.assert_called_once()
+    connection.create_process.assert_not_awaited()
+
+
+@pytest.mark.parametrize('missing', ['factory', 'node', 'approval'])
+def test_run_rejects_missing_context(approved, missing):
+    factory, node, _ = approved
+    context = {'session_factory': factory, 'node': node,
+               'approval': ssh_identity.load_approved_identity(factory, node)}
+    context[{'factory': 'session_factory', 'node': 'node', 'approval': 'approval'}[missing]] = None
+    connection = command_connection()
+    executor = provision.SshExecutor(connection, **context)
+    with pytest.raises(provision.ProvisionError):
+        asyncio.run(executor.run('true'))
+    connection.abort.assert_called_once()
+    connection.create_process.assert_not_awaited()
+
+
+def test_open_executor_keeps_handshake_approval(approved, monkeypatch):
+    factory, node, _ = approved
+    client_key = asyncssh.generate_private_key('ssh-ed25519')
+    monkeypatch.setattr(provision.ssh_keys, 'resolve_client_key', lambda *_: SimpleNamespace(key=client_key))
+    connection = command_connection()
+    captured = []
+
+    async def connect(factory_arg, node_arg, approval, **kwargs):
+        captured.append(approval)
+        return connection
+
+    monkeypatch.setattr(ssh_identity, 'connect_approved', connect)
+    executor = asyncio.run(provision.open_executor(node, SimpleNamespace(ssh_connect_timeout=5), object(), factory))
+    assert executor.approval is captured[0]
+    with factory.begin() as s:
+        s.get(NodeIdentity, node.id).revision += 1
+    with pytest.raises(provision.ProvisionError):
+        asyncio.run(executor.run('true'))
+    connection.abort.assert_called_once()
+    connection.create_process.assert_not_awaited()
