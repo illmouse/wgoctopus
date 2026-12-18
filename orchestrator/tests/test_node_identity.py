@@ -119,3 +119,74 @@ def test_confirmation_concurrent_revision_change(db, key, monkeypatch):
         service.confirm(session, 1, view["revision"], view["candidate"]["fingerprint"], "admin")
     with db() as session:
         assert session.scalars(select(Event)).all() == []
+
+
+def test_confirmation_rejects_stale_cached_candidate_with_new_revision(db, key, monkeypatch):
+    view = observe(db, key, monkeypatch)
+    replacement = asyncssh.generate_private_key('ssh-ed25519')
+    with db() as stale:
+        cached = stale.get(NodeIdentity, 1)
+        with db.begin() as other:
+            service.record_observation(other, 1, '192.0.2.1', 22,
+                                       replacement.export_public_key(), view['revision'])
+        with pytest.raises(service.IdentityConflict):
+            service.confirm(stale, 1, view['revision'] + 1,
+                            view['candidate']['fingerprint'], 'admin')
+        assert cached.revision == view['revision']
+    with db() as session:
+        identity = session.get(NodeIdentity, 1)
+        assert identity.revision == view['revision'] + 1
+        assert service.fingerprint(identity.observed_key) == service.fingerprint(replacement.export_public_key())
+        assert identity.trusted_key is None
+        assert not service.identity_status(session.get(Node, 1), identity)['trusted']
+        assert session.scalars(select(Event)).all() == []
+
+
+def test_new_identity_rolls_back_after_failed_cas(db, key):
+    with db.begin() as session:
+        session.add(Node(id=2, name='baseline', ssh_host='192.0.2.2', ssh_port=22,
+                         ssh_user='root', mgmt_mode='ssh', agent_token_enc='x'))
+        session.add(NodeIdentity(node_id=2, revision=3, observed_host='192.0.2.2',
+                                 observed_port=22, observed_key=service.public_key(key.export_public_key())))
+    with pytest.raises(service.IdentityConflict), db.begin() as session:
+        session.get(Node, 1)
+        service.record_observation(session, 1, '192.0.2.1', 22, key.export_public_key(), 1)
+    with db() as session:
+        assert session.get(NodeIdentity, 1) is None
+        baseline = session.get(NodeIdentity, 2)
+        assert baseline.revision == 3
+        assert baseline.observed_host == '192.0.2.2'
+        assert baseline.observed_port == 22
+        assert baseline.observed_key == service.public_key(key.export_public_key())
+        assert session.scalars(select(Event)).all() == []
+
+
+def test_new_identity_rollback_with_existing_sqlite_transaction(db, key):
+    with db() as session:
+        session.connection().exec_driver_sql('BEGIN')
+        session.get(Node, 1)
+        service.record_observation(session, 1, '192.0.2.1', 22, key.export_public_key(), 0)
+        session.rollback()
+    with db() as session:
+        assert session.get(NodeIdentity, 1) is None
+        assert session.scalars(select(Event)).all() == []
+
+
+def test_confirmation_cas_rejects_changed_candidate_at_same_revision(db, key, monkeypatch):
+    view = observe(db, key, monkeypatch)
+    replacement = service.public_key(asyncssh.generate_private_key('ssh-ed25519').export_public_key())
+    original_cas = service._cas
+
+    def concurrent(session, node_id, raw_host, port, revision, **values):
+        with db.begin() as other:
+            other.get(NodeIdentity, node_id).observed_key = replacement
+        return original_cas(session, node_id, raw_host, port, revision, **values)
+
+    monkeypatch.setattr(service, '_cas', concurrent)
+    with pytest.raises(service.IdentityConflict), db.begin() as session:
+        service.confirm(session, 1, view['revision'], view['candidate']['fingerprint'], 'admin')
+    with db() as session:
+        identity = session.get(NodeIdentity, 1)
+        assert identity.observed_key == replacement
+        assert identity.trusted_key is None
+        assert session.scalars(select(Event)).all() == []

@@ -59,6 +59,10 @@ def identity_status(node, identity):
 
 def _ensure_identity(session, node_id):
     if session.get(NodeIdentity, node_id) is None:
+        connection = session.connection()
+        if (connection.dialect.name == "sqlite" and
+                not connection.connection.dbapi_connection.in_transaction):
+            connection.exec_driver_sql("BEGIN")
         try:
             with session.begin_nested():
                 session.add(NodeIdentity(node_id=node_id, revision=0))
@@ -67,12 +71,18 @@ def _ensure_identity(session, node_id):
             pass
 
 
-def _cas(session, node_id, raw_host, port, revision, **values):
+def _cas(session, node_id, raw_host, port, revision, *, observed_snapshot=None, **values):
     _ensure_identity(session, node_id)
     current_node = exists(select(Node.id).where(
         Node.id == node_id, Node.ssh_host == raw_host, Node.ssh_port == port))
+    conditions = [NodeIdentity.node_id == node_id, NodeIdentity.revision == revision, current_node]
+    if observed_snapshot is not None:
+        observed_host, observed_port, observed_key = observed_snapshot
+        conditions.extend([NodeIdentity.observed_host == observed_host,
+                           NodeIdentity.observed_port == observed_port,
+                           NodeIdentity.observed_key == observed_key])
     result = session.execute(update(NodeIdentity).where(
-        NodeIdentity.node_id == node_id, NodeIdentity.revision == revision, current_node,
+        *conditions,
     ).values(revision=NodeIdentity.revision + 1, **values)
         .execution_options(synchronize_session=False))
     if result.rowcount != 1:
@@ -126,7 +136,8 @@ def confirm(session, node_id, revision, candidate_fingerprint, actor):
     """Approve the stored candidate and audit within the caller's transaction."""
     node = session.get(Node, node_id)
     identity = session.get(NodeIdentity, node_id)
-    if node is None or identity is None or not identity.observed_key:
+    if (node is None or identity is None or identity.revision != revision or
+            not identity.observed_key):
         raise IdentityConflict("candidate identity changed before confirmation")
     try:
         host = canonical_host(node.ssh_host)
@@ -138,6 +149,7 @@ def confirm(session, node_id, revision, candidate_fingerprint, actor):
         raise IdentityConflict("candidate identity changed before confirmation")
     raw_host, port = node.ssh_host, node.ssh_port
     _cas(session, node_id, raw_host, port, revision,
+         observed_snapshot=(identity.observed_host, identity.observed_port, identity.observed_key),
          trusted_host=host, trusted_port=port, trusted_key=key)
     session.add(Event(kind="node.identity.confirmed", subject=str(node_id),
                       data={"actor": actor, "host": host, "port": port,
