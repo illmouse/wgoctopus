@@ -203,10 +203,13 @@ def node_status_labels(node):
     reason = reason or t("node.config.reason.unknown")
     config_key = NODE_CONFIG_LABEL_KEYS[state]
     identity_message = t(IDENTITY_UI[code]) if code in IDENTITY_UI else None
+    recheck = identity.get("trusted") and detail.get("code") in IDENTITY_UI
+    if recheck:
+        reason = t("node.identity.last_attempt", reason=reason)
     return {
-        "connection": t("SSH trust required") if identity_message else t(NODE_CONNECTION_LABEL_KEYS[connection]),
-        "connection_help": identity_message or t(NODE_CONNECTION_HELP_KEYS[connection]),
-        "connection_key": "auth_failed" if identity_message else connection,
+        "connection": t("SSH trust required") if identity_message else t("node.identity.recheck") if recheck else t(NODE_CONNECTION_LABEL_KEYS[connection]),
+        "connection_help": identity_message or (t("node.identity.recheck_help") if recheck else t(NODE_CONNECTION_HELP_KEYS[connection])),
+        "connection_key": "auth_failed" if identity_message else "unknown" if recheck else connection,
         "config": t(config_key, reason=reason) if config_key == "node.config.blocked" else t(config_key),
         "config_help": t(
             NODE_CONFIG_HELP_KEYS[state], reason=reason
@@ -950,6 +953,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 if tables:
                     node_rows = nodes(s)
                     for item in node_rows:
+                        item["identity_status"] = node_identity_view(s, item)
                         item["status_labels"] = node_status_labels(item)
                     node_names = {n["id"]: n["name"] for n in node_rows}
                     node_states = {

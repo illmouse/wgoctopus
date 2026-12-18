@@ -91,3 +91,24 @@ def test_viewer_cannot_use_identity_forms(setup_ui, monkeypatch):
     assert '/identity/probe' not in page.text and '/identity/confirm' not in page.text
     for action in ('probe', 'confirm'):
         assert client.post(f'/ui/nodes/{ident}/identity/{action}', headers=csrf_of(client)).status_code == 403
+
+
+def test_trusted_identity_distinguishes_last_failed_attempt():
+    from wgoctopus_orch.webui import node_status_labels
+
+    node = {
+        'connection': 'online',
+        'identity_status': {'trusted': True},
+        'reconciler': {'state': 'UNREACHABLE',
+                       'last_outcome_detail': {'code': 'identity_mismatch'}},
+    }
+    labels = node_status_labels(node)
+    assert labels['connection'] == 'SSH recheck pending'
+    assert labels['connection_key'] == 'unknown'
+    assert 'Last attempt:' in labels['config']
+    assert 'awaiting a new reconciliation result' in labels['config']
+    node['reconciler']['last_outcome_detail'] = {'code': None}
+    node['observed'] = {'last_error': 'agent unreachable'}
+    labels = node_status_labels(node)
+    assert 'agent unreachable' in labels['config']
+    assert 'awaiting a new reconciliation result' not in labels['config']
