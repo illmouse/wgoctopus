@@ -74,8 +74,12 @@ class CleanupTransport:
                 if session.bind.dialect.name == 'sqlite':
                     session.connection().exec_driver_sql('BEGIN IMMEDIATE')
                 _, _, before, _, fingerprint = _snapshot(session, self.crypto, self.node_id, snapshot.content)
+            approval = getattr(self.executor, 'approval', None)
+            if approval != before.approval:
+                raise CleanupRefused('executor approval differs from current node identity')
             await self.executor.verify_management(before, self.settings)
-            proof = FreshManagementProof(self.node_id, before.ssh_host, before.ssh_port, before.ssh_user, fingerprint)
+            proof = FreshManagementProof(
+                self.node_id, before.ssh_host, before.ssh_port, before.ssh_user, fingerprint, approval)
             intent_key = str(uuid.uuid4())
             record_cleanup_intent(self.factory, self.crypto, self.node_id, intent_key, snapshot.content,
                                   proof, context=snapshot.context, expected_snapshot=before)

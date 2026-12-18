@@ -11,6 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from wgoctopus_orch.models import Node, NodeIdentity, ProvisionCleanupIntent, ProvisionHandoff
 from wgoctopus_orch.provision_bootstrap_cleanup import CleanupRefused
 from wgoctopus_orch.provision_cleanup_intent import FreshManagementProof, record_cleanup_intent
+from wgoctopus_orch.ssh_identity import ApprovedIdentitySnapshot
 
 STABLE = {'account': {'name': 'root', 'uid': 0, 'gid': 0, 'home': '/root'}, 'management_user': 'manager', 'policy': {'usedns': 'no', 'authorizedkeyscommand': 'none', 'authorizedkeysfile': ['.ssh/authorized_keys']}}
 
@@ -36,7 +37,8 @@ def context(session, crypto):
               bootstrap_public_key=bootstrap.export_public_key().decode(),
               bootstrap_auth_method='publickey', status='pending', original_host='127.0.0.1',
               original_port=22, harden_opt_in=True))
-    proof = FreshManagementProof(node_id, '127.0.0.1', 22, 'manager', management.get_fingerprint())
+    approval = ApprovedIdentitySnapshot(node_id, '127.0.0.1', '127.0.0.1', 22, host_key, 1)
+    proof = FreshManagementProof(node_id, '127.0.0.1', 22, 'manager', management.get_fingerprint(), approval)
     return factory, crypto, node_id, content, proof
 
 
@@ -511,3 +513,85 @@ def test_migration_0032_round_trip(tmp_path):
         assert 'provision_cleanup_intents' in inspect(engine).get_table_names()
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('drift', ['revision', 'key', 'observed', 'address'])
+async def test_verified_service_refuses_identity_drift_preserving_intent(context, monkeypatch, drift):
+    from wgoctopus_orch.provision_cleanup_intent import (
+        SshExecutor,
+        verify_and_record_cleanup_intent,
+    )
+
+    factory, crypto, node_id, content, proof = context
+    record(context)
+    with factory() as s:
+        original = s.get(ProvisionCleanupIntent, node_id).recovery_payload_enc
+
+    async def verify(self, snapshot, settings):
+        assert self.approval == proof.approval == snapshot.approval
+        with factory.begin() as s:
+            identity = s.get(NodeIdentity, node_id)
+            if drift == 'revision':
+                identity.revision += 1
+            elif drift == 'key':
+                key = asyncssh.generate_private_key('ssh-ed25519').export_public_key().decode().strip()
+                identity.trusted_key = identity.observed_key = key
+            elif drift == 'observed':
+                identity.observed_key = asyncssh.generate_private_key('ssh-ed25519').export_public_key().decode().strip()
+            else:
+                s.get(Node, node_id).ssh_host = '192.0.2.1'
+
+    monkeypatch.setattr(SshExecutor, 'verify_management', verify)
+    with pytest.raises(CleanupRefused):
+        await verify_and_record_cleanup_intent(factory, crypto, None, node_id,
+            '11111111-1111-4111-8111-111111111111', content, context=STABLE)
+    with factory() as s:
+        assert s.get(ProvisionCleanupIntent, node_id).recovery_payload_enc == original
+        assert s.get(ProvisionHandoff, node_id).status == 'pending'
+        identity = s.get(NodeIdentity, node_id)
+        if drift == 'revision':
+            assert identity.revision == proof.approval.revision + 1
+        elif drift == 'key':
+            assert identity.trusted_key != proof.approval.public_key
+        elif drift == 'observed':
+            assert identity.observed_key != proof.approval.public_key
+        else:
+            assert s.get(Node, node_id).ssh_host == '192.0.2.1'
+
+
+def test_missing_proof_approval_refused(context):
+    with pytest.raises(CleanupRefused):
+        record(context, proof=replace(context[4], approval=None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('drift', ['before', 'after'])
+async def test_transport_refuses_executor_approval_drift(context, drift):
+    from types import SimpleNamespace
+
+    from wgoctopus_orch.provision_cleanup_transport import CleanupTransport, Snapshot
+
+    factory, crypto, node_id, content, proof = context
+    calls = []
+
+    async def verify(snapshot, settings):
+        calls.append(snapshot.approval)
+        if drift == 'after':
+            with factory.begin() as s:
+                s.get(NodeIdentity, node_id).revision += 1
+
+    executor = SimpleNamespace(approval=proof.approval, verify_management=verify)
+    transport = CleanupTransport(factory, crypto, None, executor, None)
+    transport.node_id = node_id
+    snapshot = Snapshot(content, '', '', STABLE)
+    if drift == 'before':
+        with factory.begin() as s:
+            s.get(NodeIdentity, node_id).revision += 1
+    with pytest.raises(CleanupRefused):
+        await transport.record_intent(snapshot, '', '')
+    assert calls == ([] if drift == 'before' else [proof.approval])
+    with factory() as s:
+        assert s.get(ProvisionCleanupIntent, node_id) is None
+        assert s.get(ProvisionHandoff, node_id).status == 'pending'
+        assert s.get(NodeIdentity, node_id).revision == proof.approval.revision + 1

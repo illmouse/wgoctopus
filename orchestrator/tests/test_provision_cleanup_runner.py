@@ -569,8 +569,13 @@ def test_api_identity_patch_rejected_after_completed_validation(setup, crypto, m
     from fastapi.testclient import TestClient
     from test_smoke import BEARER, RecordingReconciler
 
+    from wgoctopus_orch import key_rotation
     from wgoctopus_orch.api import create_app
 
+    async def idle_rotation(stop, *_args):
+        await stop.wait()
+
+    monkeypatch.setattr(key_rotation, 'rotation_loop', idle_rotation)
     factory, runner, _ssh, node_id = setup
     run(runner, node_id, True)
     monkeypatch.setenv('WGOCTOPUS_API_TOKEN', 'test-admin-token')
@@ -585,7 +590,7 @@ def test_api_identity_patch_rejected_after_completed_validation(setup, crypto, m
     with TestClient(app) as client:
         job = run(runner, node_id, False)
     with factory() as s:
-        assert s.get(ProvisionJob, job).state == 'succeeded'
+        assert s.get(ProvisionJob, job).state == 'succeeded', s.get(ProvisionJob, job).error
         assert s.get(Node, node_id).ssh_host == '127.0.0.1'
 
 

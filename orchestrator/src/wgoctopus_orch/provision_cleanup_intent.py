@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from . import ssh_identity
 from .models import Node, ProvisionCandidate, ProvisionCleanupIntent, ProvisionHandoff
-from .provision import ProvisionError, SshExecutor
+from .provision import SshExecutor
 from .provision_bootstrap_cleanup import CleanupRefused, key_identity, plan_key_removal
 
 
@@ -25,6 +25,7 @@ class FreshManagementProof:
     port: int
     username: str
     fingerprint: str
+    approval: ssh_identity.ApprovedIdentitySnapshot
 
 
 @dataclass(frozen=True)
@@ -36,10 +37,15 @@ class _CleanupSnapshot:
     ssh_private_key_enc: str = field(repr=False)
     ssh_public_key: str
     handoff: tuple
+    approval: ssh_identity.ApprovedIdentitySnapshot
 
 
 def _snapshot(session, crypto, node_id, content, *, status='pending'):
     node = session.scalar(select(Node).where(Node.id == node_id).with_for_update())
+    try:
+        approval = ssh_identity.load_approved_identity_in_session(session, node)
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise CleanupRefused('approved current node identity is required') from exc
     handoff = session.scalar(select(ProvisionHandoff).where(
         ProvisionHandoff.node_id == node_id).with_for_update())
     if (node is None or handoff is None or handoff.harden_opt_in is not True or
@@ -66,7 +72,7 @@ def _snapshot(session, crypto, node_id, content, *, status='pending'):
         node.id, node.ssh_host, node.ssh_port, node.ssh_user, node.ssh_private_key_enc,
         node.ssh_public_key, (handoff.original_host, handoff.original_port,
         handoff.bootstrap_user, handoff.bootstrap_public_key, handoff.bootstrap_auth_method,
-        handoff.status, handoff.harden_opt_in))
+        handoff.status, handoff.harden_opt_in), approval)
     return node, handoff, snapshot, bootstrap_fingerprint, management_fingerprint
 
 
@@ -89,12 +95,8 @@ async def verify_and_record_cleanup_intent(session_factory, crypto, settings, no
         if session.bind.dialect.name == 'sqlite':
             session.connection().exec_driver_sql('BEGIN IMMEDIATE')
         _, _, snapshot, _, _ = _snapshot(session, crypto, node_id, content)
-    try:
-        approval = ssh_identity.load_approved_identity(session_factory, snapshot)
-    except (ValueError, AttributeError, TypeError) as exc:
-        raise ProvisionError('approved current node identity is required') from exc
     executor = SshExecutor(None, crypto=crypto, session_factory=session_factory,
-                           node=snapshot, approval=approval)
+                           node=snapshot, approval=snapshot.approval)
     await executor.verify_management(snapshot, settings)
     record_cleanup_intent(session_factory, crypto, node_id, intent_key, content, None,
                           expected_snapshot=snapshot, context=context)
@@ -115,10 +117,11 @@ def record_cleanup_intent(session_factory, crypto, node_id, intent_key, content,
         if expected_snapshot is not None:
             if snapshot != expected_snapshot:
                 raise CleanupRefused('management or handoff context changed during verification')
-            proof = FreshManagementProof(node_id, node.ssh_host, node.ssh_port,
-                                         node.ssh_user, management_fingerprint)
+            if proof is None:
+                proof = FreshManagementProof(node_id, node.ssh_host, node.ssh_port,
+                                             node.ssh_user, management_fingerprint, expected_snapshot.approval)
         if proof != FreshManagementProof(node_id, node.ssh_host, node.ssh_port,
-                                         node.ssh_user, management_fingerprint):
+                                         node.ssh_user, management_fingerprint, snapshot.approval):
             raise CleanupRefused('fresh verification does not match management identity')
         postimage, _ = plan_key_removal(content, handoff.bootstrap_public_key, node.ssh_public_key)
         values = {'intent_key': intent_key, 'original_host': handoff.original_host,
