@@ -37,10 +37,10 @@ from dataclasses import dataclass, field
 import asyncssh
 from sqlalchemy import select
 
-from . import node_identity, ssh_keys
+from . import node_identity, ssh_identity, ssh_keys
 from .config import Settings
 from .crypto import Crypto
-from .models import Node, NodeIdentity
+from .models import Node
 
 log = logging.getLogger(__name__)
 
@@ -135,16 +135,7 @@ class SshPool:
         return self._states.setdefault(key, SshNodeState())
 
     def _approved_identity(self, node):
-        if self.session_factory is None or getattr(node, "id", None) is None:
-            raise ValueError("approved node identity is required")
-        with self.session_factory() as session:
-            current = session.get(Node, node.id)
-            identity = session.get(NodeIdentity, node.id)
-            if (current is None or
-                    (current.ssh_host, current.ssh_port) != (node.ssh_host, node.ssh_port) or
-                    not node_identity.identity_status(current, identity)["trusted"]):
-                raise ValueError("approved current node identity is required")
-            return (current.ssh_host, current.ssh_port, identity.trusted_key, identity.revision)
+        return ssh_identity.load_approved_identity(self.session_factory, node)
 
     # -- acquire ------------------------------------------------------------
     async def acquire(self, node) -> SshEntry:
@@ -160,7 +151,7 @@ class SshPool:
                 if entry is not None:
                     await self._drop(entry, "node identity is not approved")
                 raise
-            fingerprint = self._fingerprint(node) + identity
+            fingerprint = self._fingerprint(node) + (identity.raw_host, identity.port, identity.public_key, identity.revision)
             entry = self._entries.get(key)
             if entry is not None:
                 if entry.fingerprint != fingerprint:
@@ -183,7 +174,7 @@ class SshPool:
             try:
                 conn, listener = await self._dial(node, identity)
                 try:
-                    if self._approved_identity(node) != identity:
+                    if not ssh_identity.recheck_approved_identity(self.session_factory, node, identity):
                         raise ValueError("node identity changed during connection")
                 except BaseException:
                     listener.close()
@@ -215,7 +206,7 @@ class SshPool:
 
     async def _dial(self, node, identity):
         settings, crypto = self.settings, self.crypto
-        raw_host, port, approved_key, revision = identity
+        raw_host, port, revision = identity.raw_host, identity.port, identity.revision
         presented = []
 
         class RejectUnknownKey(asyncssh.SSHClient):
@@ -229,10 +220,10 @@ class SshPool:
             raise ValueError("node SSH key or WGOCTOPUS_SSH_KEY_FILE is required")
         try:
             conn = await asyncssh.connect(
-                node_identity.canonical_host(raw_host), port=port, username=node.ssh_user,
+                identity.canonical_host, port=port, username=node.ssh_user,
                 client_keys=client_keys,
                 password=crypto.decrypt(password_enc) if password_enc else None,
-                known_hosts=([asyncssh.import_public_key(approved_key)], [], []),
+                known_hosts=ssh_identity.strict_known_hosts(identity),
                 client_factory=RejectUnknownKey, config=None,
                 connect_timeout=settings.ssh_connect_timeout,
                 keepalive_interval=settings.ssh_keepalive_interval,
