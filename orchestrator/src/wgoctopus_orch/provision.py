@@ -11,7 +11,7 @@ from typing import Protocol
 import asyncssh
 from sqlalchemy import select, update
 
-from . import ssh_keys
+from . import ssh_identity, ssh_keys
 from .models import (
     Event,
     Node,
@@ -104,6 +104,7 @@ class SshExecutor:
 
 
 async def open_executor(node, settings, crypto=None, session_factory=None, *, bootstrap_auth_policy="mixed"):
+    approval = ssh_identity.load_approved_identity(session_factory, node)
     password_enc = getattr(node, "ssh_password_enc", None)
     if (getattr(node, "ssh_private_key_enc", None) or password_enc or session_factory is not None) and crypto is None:
         from .crypto import Crypto
@@ -119,9 +120,9 @@ async def open_executor(node, settings, crypto=None, session_factory=None, *, bo
     kwargs = {}
     if bootstrap_auth_policy == "keyonly":
         kwargs = _keyonly_options()
-    conn = await asyncssh.connect(node.ssh_host, port=node.ssh_port, username=node.ssh_user,
+        kwargs.pop("config")
+    conn = await ssh_identity.connect_approved(session_factory, node, approval, username=node.ssh_user,
         client_keys=client_keys, password=(crypto.decrypt(password_enc) if password_enc and not kwargs else None),
-        known_hosts=(), client_factory=host_key_client(node, settings),
         connect_timeout=settings.ssh_connect_timeout, **kwargs)
     executor = SshExecutor(conn, node.ssh_user != "root", crypto)
     executor.bootstrap_user = node.ssh_user
