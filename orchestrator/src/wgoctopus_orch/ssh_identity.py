@@ -50,3 +50,50 @@ def recheck_approved_identity(session_factory, node, snapshot):
 def strict_known_hosts(snapshot):
     """Pin AsyncSSH verification solely to the approved public key."""
     return ([asyncssh.import_public_key(snapshot.public_key)], [], [])
+
+
+async def connect_approved(session_factory, node, snapshot, **connect_options):
+    """Connect using an explicit current approval; caller owns the returned connection.
+
+    Authentication and other AsyncSSH options may be supplied, except options
+    which control the destination, host verification, or SSH configuration.
+    A rejected host key is recorded using the snapshot's address and revision.
+    """
+    protected = {'host', 'port', 'known_hosts', 'config', 'client_factory'}
+    conflicts = protected.intersection(connect_options)
+    if conflicts:
+        raise ValueError(f"protected SSH options: {', '.join(sorted(conflicts))}")
+    if not isinstance(snapshot, ApprovedIdentitySnapshot) or not recheck_approved_identity(
+            session_factory, node, snapshot):
+        raise ValueError('approved current node identity is required')
+
+    presented_keys = []
+
+    class RejectUnknownHostKey(asyncssh.SSHClient):
+        def validate_host_public_key(self, host, addr, port, key):
+            presented_keys.append(key.export_public_key())
+            return False
+
+    try:
+        connection = await asyncssh.connect(
+            host=snapshot.canonical_host, port=snapshot.port,
+            known_hosts=strict_known_hosts(snapshot), config=None,
+            client_factory=RejectUnknownHostKey, **connect_options)
+    except Exception:
+        if presented_keys:
+            try:
+                with session_factory.begin() as session:
+                    node_identity.record_observation(
+                        session, snapshot.node_id, snapshot.raw_host, snapshot.port,
+                        presented_keys[-1], snapshot.revision)
+            except node_identity.IdentityConflict:
+                pass
+        raise
+
+    try:
+        if not recheck_approved_identity(session_factory, node, snapshot):
+            raise ValueError('approved node identity changed during connection')
+        return connection
+    except BaseException:
+        connection.abort()
+        raise

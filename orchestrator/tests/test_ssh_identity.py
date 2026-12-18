@@ -79,3 +79,135 @@ def test_known_hosts_exact_approved_key(approved):
     factory, node, _ = approved
     snapshot = ssh_identity.load_approved_identity(factory, node)
     assert ssh_identity.strict_known_hosts(snapshot) == ([asyncssh.import_public_key(snapshot.public_key)], [], [])
+
+
+def test_connect_pins_approved_identity_and_options(approved, monkeypatch):
+    import asyncio
+
+    factory, node, key = approved
+    snapshot = ssh_identity.load_approved_identity(factory, node)
+    connection = object()
+
+    async def connect(**kwargs):
+        assert kwargs['host'] == '2001:db8::1'
+        assert kwargs['port'] == 22
+        assert kwargs['known_hosts'] == ([asyncssh.import_public_key(key)], [], [])
+        assert kwargs['config'] is None
+        assert kwargs['username'] == 'alice'
+        assert isinstance(kwargs['client_factory'](), asyncssh.SSHClient)
+        return connection
+
+    monkeypatch.setattr(asyncssh, 'connect', connect)
+    assert asyncio.run(ssh_identity.connect_approved(factory, node, snapshot, username='alice')) is connection
+
+
+@pytest.mark.parametrize('option', ['host', 'port', 'known_hosts', 'config', 'client_factory'])
+def test_connect_rejects_protected_options(approved, monkeypatch, option):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    factory, node, _ = approved
+    snapshot = ssh_identity.load_approved_identity(factory, node)
+    connect = AsyncMock()
+    monkeypatch.setattr(asyncssh, 'connect', connect)
+    with pytest.raises(ValueError, match='protected SSH options'):
+        asyncio.run(ssh_identity.connect_approved(factory, node, snapshot, **{option: None}))
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize('change', ['missing', 'revision', 'unapproved'])
+def test_connect_rejects_stale_or_missing_approval(approved, monkeypatch, change):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    factory, node, _ = approved
+    snapshot = ssh_identity.load_approved_identity(factory, node)
+    if change == 'missing':
+        snapshot = None
+    else:
+        with factory.begin() as session:
+            identity = session.get(NodeIdentity, 2)
+            if change == 'revision':
+                identity.revision += 1
+            else:
+                identity.observed_key = None
+    connect = AsyncMock()
+    monkeypatch.setattr(asyncssh, 'connect', connect)
+    with pytest.raises(ValueError, match='approved current'):
+        asyncio.run(ssh_identity.connect_approved(factory, node, snapshot))
+    connect.assert_not_called()
+
+
+def test_connect_aborts_if_approval_changes(approved, monkeypatch):
+    import asyncio
+    from unittest.mock import Mock
+
+    factory, node, _ = approved
+    snapshot = ssh_identity.load_approved_identity(factory, node)
+    connection = Mock()
+
+    async def connect(**kwargs):
+        with factory.begin() as session:
+            session.get(NodeIdentity, 2).revision += 1
+        return connection
+
+    monkeypatch.setattr(asyncssh, 'connect', connect)
+    with pytest.raises(ValueError, match='changed during connection'):
+        asyncio.run(ssh_identity.connect_approved(factory, node, snapshot))
+    connection.abort.assert_called_once()
+
+
+@pytest.mark.parametrize('concurrent', [False, True])
+def test_rejected_key_recorded_with_cas(approved, monkeypatch, concurrent):
+    import asyncio
+
+    factory, node, trusted = approved
+    snapshot = ssh_identity.load_approved_identity(factory, node)
+    rejected = asyncssh.generate_private_key('ssh-ed25519')
+    newer = asyncssh.generate_private_key('ssh-ed25519')
+
+    async def connect(**kwargs):
+        client = kwargs['client_factory']()
+        assert client.validate_host_public_key('host', 'addr', 22, rejected) is False
+        if concurrent:
+            with factory.begin() as session:
+                node_identity.record_observation(session, 2, snapshot.raw_host, snapshot.port,
+                                                 newer.export_public_key(), snapshot.revision)
+        raise asyncssh.HostKeyNotVerifiable('rejected')
+
+    monkeypatch.setattr(asyncssh, 'connect', connect)
+    with pytest.raises(asyncssh.HostKeyNotVerifiable):
+        asyncio.run(ssh_identity.connect_approved(factory, node, snapshot))
+    with factory() as session:
+        identity = session.get(NodeIdentity, 2)
+        assert identity.trusted_key == trusted
+        expected = newer if concurrent else rejected
+        assert identity.observed_key == node_identity.public_key(expected.export_public_key())
+        assert identity.revision == snapshot.revision + 1
+
+
+def test_connect_aborts_if_recheck_is_cancelled(approved, monkeypatch):
+    import asyncio
+    from unittest.mock import Mock
+
+    factory, node, _ = approved
+    snapshot = ssh_identity.load_approved_identity(factory, node)
+    connection = Mock()
+    recheck = ssh_identity.recheck_approved_identity
+    calls = 0
+
+    def interrupted(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise asyncio.CancelledError
+        return recheck(*args)
+
+    async def connect(**kwargs):
+        return connection
+
+    monkeypatch.setattr(ssh_identity, 'recheck_approved_identity', interrupted)
+    monkeypatch.setattr(asyncssh, 'connect', connect)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(ssh_identity.connect_approved(factory, node, snapshot))
+    connection.abort.assert_called_once()
