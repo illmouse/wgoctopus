@@ -11,10 +11,11 @@ from typing import Protocol
 import asyncssh
 from sqlalchemy import select, update
 
-from . import ssh_identity, ssh_keys
+from . import node_identity, ssh_identity, ssh_keys
 from .models import (
     Event,
     Node,
+    NodeIdentity,
     ProvisionCandidate,
     ProvisionCleanupIntent,
     ProvisionHandoff,
@@ -380,12 +381,30 @@ class ProvisionRunner:
                 executor = await connection
             else:
                 executor = connection
-            def commit_handoff(username, private_key, public_key):
+            def commit_handoff(username, private_key, public_key, approval):
                 encrypted = self.crypto.encrypt(private_key)
                 with self.session_factory.begin() as s:
                     if s.bind.dialect.name == "sqlite":
                         s.connection().exec_driver_sql("BEGIN IMMEDIATE")
                     row = s.scalar(select(Node).where(Node.id == snapshot["id"]).with_for_update())
+                    identity = s.scalar(select(NodeIdentity).where(
+                        NodeIdentity.node_id == snapshot["id"]).with_for_update())
+                    try:
+                        canonical_host = node_identity.canonical_host(row.ssh_host) if row else None
+                    except ValueError:
+                        canonical_host = None
+                    if (not isinstance(approval, ssh_identity.ApprovedIdentitySnapshot) or
+                            not approval.public_key or
+                            approval != getattr(executor, "approval", None) or
+                            row is None or identity is None or approval.node_id != row.id or
+                            (row.ssh_host, row.ssh_port) != (approval.raw_host, approval.port) or
+                            canonical_host != approval.canonical_host or
+                            identity.revision != approval.revision or
+                            (identity.trusted_host, identity.trusted_port, identity.trusted_key) !=
+                            (approval.canonical_host, approval.port, approval.public_key) or
+                            (identity.observed_host, identity.observed_port, identity.observed_key) !=
+                            (approval.canonical_host, approval.port, approval.public_key)):
+                        raise ProvisionError("approved node identity changed before handoff")
                     pending = s.get(ProvisionCandidate, row.id)
                     if (pending is None or pending.context_hash != candidate_context(row, username, executor) or
                             self.crypto.decrypt(pending.private_key_enc) != private_key or

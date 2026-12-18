@@ -4,6 +4,7 @@ import asyncssh
 import pytest
 from sqlalchemy import event
 from sqlalchemy.orm import Session, sessionmaker
+from test_provision_handoff import approve_fixture
 
 from wgoctopus_orch.models import (
     Node,
@@ -58,11 +59,12 @@ def setup(session, crypto, monkeypatch):
     factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
     ssh = FakeSSH()
     with factory.begin() as s:
-        node = Node(name='cleanup-runner', ssh_host='host', ssh_user='root', mgmt_mode='push',
+        node = Node(name='cleanup-runner', ssh_host='127.0.0.1', ssh_user='root', mgmt_mode='push',
                     agent_token_enc=crypto.encrypt('token'), ssh_password_enc=crypto.encrypt('password'))
         s.add(node)
         s.flush()
         node_id = node.id
+        ssh.approval = approve_fixture(s, node)
     async def read(client, user):
         context = {'account': {'name': 'root', 'uid': 0, 'gid': 0, 'home': '/root'},
                    'management_user': user, 'policy': {'usedns': 'no',
@@ -584,7 +586,7 @@ def test_api_identity_patch_rejected_after_completed_validation(setup, crypto, m
         job = run(runner, node_id, False)
     with factory() as s:
         assert s.get(ProvisionJob, job).state == 'succeeded'
-        assert s.get(Node, node_id).ssh_host == 'host'
+        assert s.get(Node, node_id).ssh_host == '127.0.0.1'
 
 
 @pytest.mark.parametrize('enabled', [True, False])

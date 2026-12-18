@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import asyncssh
 import pytest
 from sqlalchemy.orm import sessionmaker
-from test_provision_handoff import FakeExecutor
+from test_provision_handoff import FakeExecutor, approve_fixture
 from test_provision_user_install import first_install as helper_install_fixture  # noqa: F401
 
 from wgoctopus_orch.models import Node, ProvisionCandidate, ProvisionJob
@@ -16,12 +16,14 @@ from wgoctopus_orch.provision_steps import mgmt_user
 def candidate_setup(session, crypto):
     factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
     with factory.begin() as s:
-        node = Node(name='candidate', ssh_host='host', ssh_user='root', mgmt_mode='push',
+        node = Node(name='candidate', ssh_host='127.0.0.1', ssh_user='root', mgmt_mode='push',
                     agent_token_enc=crypto.encrypt('token'), ssh_password_enc=crypto.encrypt('password'))
         s.add(node)
         s.flush()
         node_id = node.id
+        approval = approve_fixture(s, node)
     executor = FakeExecutor(fail=True)
+    executor.approval = approval
     runner = ProvisionRunner(factory, crypto, crypto, executor_factory=lambda *_: executor,
                              steps=[Step('management', mgmt_user)])
     return factory, runner, executor, node_id
@@ -56,7 +58,7 @@ def test_pending_context_change_and_identity_corruption(candidate_setup):
     with pytest.raises(ProvisionError, match='context changed'):
         runner.prepare_candidate(node_id, 'wgoctopus', executor)
     with factory.begin() as s:
-        s.get(Node, node_id).ssh_host = 'host'
+        s.get(Node, node_id).ssh_host = '127.0.0.1'
         s.get(ProvisionCandidate, node_id).fingerprint = 'incorrect'
     with pytest.raises(ProvisionError, match='inconsistent'):
         runner.prepare_candidate(node_id, 'wgoctopus', executor)
@@ -136,7 +138,7 @@ def test_cross_job_retry_uses_real_pending_journal(candidate_setup, helper_insta
 
     from wgoctopus_orch.provision import ExecResult
 
-    factory, _, _, node_id = candidate_setup
+    factory, _, fixture_executor, node_id = candidate_setup
     helper, parent, commands = helper_install_fixture
     publish = helper.publish_state
     keys = []
@@ -161,7 +163,9 @@ def test_cross_job_retry_uses_real_pending_journal(candidate_setup, helper_insta
             verified.append(crypto.decrypt(node.ssh_private_key_enc))
 
     def runner():
-        return ProvisionRunner(factory, crypto, crypto, executor_factory=lambda *_: HelperExecutor(),
+        executor = HelperExecutor()
+        executor.approval = fixture_executor.approval
+        return ProvisionRunner(factory, crypto, crypto, executor_factory=lambda *_: executor,
                                steps=[Step('management', mgmt_user)])
 
     monkeypatch.setattr(helper, 'publish_state', interrupted)
