@@ -19,7 +19,7 @@ import asyncssh
 from sqlalchemy import or_, select
 
 from . import ssh_identity
-from .models import Node, now_utc
+from .models import Node, NodeIdentity, now_utc
 from .provision import ProvisionError, open_executor
 from .provision_steps import restricted_authorized_keys, sh
 from .service import _event
@@ -154,9 +154,24 @@ async def rotate_node_ssh_key(node_id: int, settings, crypto, session_factory, *
         # Commit the swap before removing the old line: this is the point of no return.
         rotated_at = now_utc()
         with session_factory.begin() as session:
-            node = session.get(Node, node_id)
-            if node is None:
-                raise KeyRotationError("not_found")
+            if session.get_bind().dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            node = session.scalar(select(Node).where(Node.id == node_id).with_for_update())
+            identity = session.scalar(
+                select(NodeIdentity).where(NodeIdentity.node_id == node_id).with_for_update())
+            context_fields = ("ssh_host", "ssh_port", "ssh_user", "ssh_password_enc",
+                              "ssh_private_key_enc", "ssh_public_key", "ssh_key_id",
+                              "agent_port")
+            if (node is None or identity is None or
+                    any(getattr(node, field) != getattr(snapshot, field)
+                        for field in context_fields) or
+                    identity.revision != approval.revision or
+                    (identity.trusted_host, identity.trusted_port, identity.trusted_key) !=
+                    (approval.canonical_host, approval.port, approval.public_key) or
+                    (identity.observed_host, identity.observed_port, identity.observed_key) !=
+                    (approval.canonical_host, approval.port, approval.public_key) or
+                    (node.ssh_host, node.ssh_port) != (approval.raw_host, approval.port)):
+                raise KeyRotationError("context_changed")
             node.ssh_private_key_enc = crypto.encrypt(private_text)
             node.ssh_public_key = public_line
             node.ssh_key_rotated_at = rotated_at

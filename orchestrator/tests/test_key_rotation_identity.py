@@ -140,3 +140,106 @@ def test_unapproved_rotation_stops_before_remote_change(rotation, monkeypatch):
     monkeypatch.setattr(key_rotation, 'open_executor', open_executor)
     with pytest.raises(key_rotation.KeyRotationError, match='verify_failed'):
         asyncio.run(key_rotation.rotate_node_ssh_key(2, None, None, factory))
+
+
+@pytest.mark.parametrize('change', [
+    'revision', 'trusted_key', 'observed_key', 'ssh_host', 'ssh_port',
+    'ssh_user', 'ssh_password_enc', 'ssh_private_key_enc', 'ssh_public_key',
+    'ssh_key_id', 'agent_port', 'none',
+])
+def test_commit_checks_verified_context(rotation, monkeypatch, change):
+    factory, _ = rotation
+    commands = []
+    replacement = 'newer-value'
+
+    class Executor:
+        async def run(self, command, **kwargs):
+            commands.append(command)
+
+        async def close(self):
+            pass
+
+    async def open_executor(*args):
+        return Executor()
+
+    async def verify(*args):
+        if change == 'none':
+            return
+        with factory.begin() as session:
+            if change in ('revision', 'trusted_key', 'observed_key'):
+                identity = session.get(NodeIdentity, 2)
+                setattr(identity, change, identity.revision + 1 if change == 'revision' else replacement)
+            else:
+                node = session.get(Node, 2)
+                setattr(node, change, 2223 if change == 'ssh_port' else
+                        51821 if change == 'agent_port' else replacement)
+
+    monkeypatch.setattr(key_rotation, 'open_executor', open_executor)
+    monkeypatch.setattr(key_rotation, '_verify_new_key', verify)
+    crypto = SimpleNamespace(decrypt=lambda value: value, encrypt=lambda value: value)
+    with factory() as session:
+        original = session.get(Node, 2).ssh_private_key_enc
+    if change == 'none':
+        result = asyncio.run(key_rotation.rotate_node_ssh_key(2, None, crypto, factory))
+        assert result['old_key_removed']
+        assert len(commands) == 2
+        with factory() as session:
+            assert session.get(Node, 2).ssh_private_key_enc != original
+    else:
+        with pytest.raises(key_rotation.KeyRotationError, match='context_changed'):
+            asyncio.run(key_rotation.rotate_node_ssh_key(2, None, crypto, factory))
+        assert len(commands) == 1
+        with factory() as session:
+            node = session.get(Node, 2)
+            assert node.ssh_private_key_enc == (replacement if change == 'ssh_private_key_enc' else original)
+            if change not in ('revision', 'trusted_key', 'observed_key'):
+                assert getattr(node, change) == (2223 if change == 'ssh_port' else
+                                                  51821 if change == 'agent_port' else replacement)
+
+
+def test_interleaved_rotations_preserve_winner(rotation, monkeypatch):
+    factory, _ = rotation
+    commands = []
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    verifications = 0
+
+    class Executor:
+        def __init__(self):
+            self.commands = []
+            commands.append(self.commands)
+
+        async def run(self, command, **kwargs):
+            self.commands.append(command)
+
+        async def close(self):
+            pass
+
+    async def open_executor(*args):
+        return Executor()
+
+    async def verify(*args):
+        nonlocal verifications
+        verifications += 1
+        if verifications == 1:
+            entered.set()
+            await resume.wait()
+
+    monkeypatch.setattr(key_rotation, 'open_executor', open_executor)
+    monkeypatch.setattr(key_rotation, '_verify_new_key', verify)
+    crypto = SimpleNamespace(decrypt=lambda value: value, encrypt=lambda value: value)
+
+    async def run():
+        first = asyncio.create_task(key_rotation.rotate_node_ssh_key(2, None, crypto, factory))
+        await entered.wait()
+        await key_rotation.rotate_node_ssh_key(2, None, crypto, factory)
+        with factory() as session:
+            winner = session.get(Node, 2).ssh_private_key_enc
+        resume.set()
+        with pytest.raises(key_rotation.KeyRotationError, match='context_changed'):
+            await first
+        with factory() as session:
+            assert session.get(Node, 2).ssh_private_key_enc == winner
+
+    asyncio.run(run())
+    assert [len(item) for item in commands] == [1, 2]
