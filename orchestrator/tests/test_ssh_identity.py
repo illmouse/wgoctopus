@@ -229,3 +229,64 @@ def test_asyncssh_resolves_strict_options_without_default_ca_paths(tmp_path, mon
     assert options.x509_trusted_cert_paths == []
     assert options.gss_kex is False
     assert not any(b"x509" in alg for alg in options.signature_algs)
+
+
+def test_session_loader_preserves_transaction_and_rollback(approved):
+    factory, node, _ = approved
+    expected = ssh_identity.load_approved_identity(factory, node)
+    with factory() as session:
+        session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        current = session.get(Node, node.id)
+        current.name = 'temporary'
+        assert ssh_identity.load_approved_identity_in_session(session, current, expected) == expected
+        assert session.in_transaction()
+        assert session.get(Node, node.id).name == 'temporary'
+        session.rollback()
+        assert session.get(Node, node.id).name == 'node'
+
+
+@pytest.mark.parametrize('change', ['revision', 'host', 'port', 'key', 'pending', 'node_id'])
+def test_session_loader_rejects_mismatches(approved, change):
+    from dataclasses import replace
+
+    factory, node, _ = approved
+    expected = ssh_identity.load_approved_identity(factory, node)
+    with factory.begin() as session:
+        identity = session.get(NodeIdentity, node.id)
+        if change == 'revision':
+            identity.revision += 1
+        elif change == 'host':
+            node.ssh_host = '2001:db8::2'
+        elif change == 'port':
+            node.ssh_port = 2222
+        elif change == 'key':
+            identity.trusted_key = identity.observed_key = node_identity.public_key(
+                asyncssh.generate_private_key('ssh-ed25519').export_public_key())
+        elif change == 'pending':
+            identity.observed_key = None
+        else:
+            expected = replace(expected, node_id=3)
+    with factory() as session:
+        session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        with pytest.raises(ValueError):
+            ssh_identity.load_approved_identity_in_session(session, node, expected)
+
+
+def test_session_loader_refreshes_stale_identity(approved):
+    factory, node, _ = approved
+    expected = ssh_identity.load_approved_identity(factory, node)
+    with factory() as session:
+        stale = session.get(NodeIdentity, node.id)
+        session.commit()
+        with factory.begin() as other:
+            other.get(NodeIdentity, node.id).revision += 1
+        session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        with pytest.raises(ValueError):
+            ssh_identity.load_approved_identity_in_session(session, node, expected)
+        assert stale.revision == expected.revision + 1
+
+
+def test_session_loader_requires_transaction(approved):
+    factory, node, _ = approved
+    with factory() as session, pytest.raises(ValueError, match='transaction'):
+        ssh_identity.load_approved_identity_in_session(session, node)

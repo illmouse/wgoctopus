@@ -39,6 +39,31 @@ def load_approved_identity(session_factory, node):
             port=current.ssh_port, public_key=identity.trusted_key, revision=identity.revision)
 
 
+def load_approved_identity_in_session(session, node, expected=None):
+    """Validate an approval in the caller's write transaction.
+
+    The caller must serialize writers using BEGIN IMMEDIATE on SQLite.
+    PostgreSQL locks Node then NodeIdentity until the caller ends the transaction.
+    """
+    node_id = getattr(node, 'id', None)
+    if session is None or not session.in_transaction() or node_id is None:
+        raise ValueError('active write transaction and node identity are required')
+    raw_host, port = node.ssh_host, node.ssh_port
+    current = session.get(Node, node_id, populate_existing=True, with_for_update=True)
+    identity = session.get(NodeIdentity, node_id, populate_existing=True, with_for_update=True)
+    if (current is None or
+            (current.ssh_host, current.ssh_port) != (raw_host, port) or
+            not node_identity.identity_status(current, identity)['trusted']):
+        raise ValueError('approved current node identity is required')
+    snapshot = ApprovedIdentitySnapshot(
+        node_id=node_id, raw_host=current.ssh_host,
+        canonical_host=node_identity.canonical_host(current.ssh_host),
+        port=current.ssh_port, public_key=identity.trusted_key, revision=identity.revision)
+    if expected is not None and snapshot != expected:
+        raise ValueError('approved current node identity is required')
+    return snapshot
+
+
 def recheck_approved_identity(session_factory, node, snapshot):
     """Return whether the exact snapshot remains current and approved."""
     try:
