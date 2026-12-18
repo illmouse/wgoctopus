@@ -65,6 +65,9 @@ def test_approved_key_strict_and_tofu_irrelevant(setup_pool, tofu):
     kwargs = connect.await_args.kwargs
     assert kwargs['known_hosts'] == ([asyncssh.import_public_key(key.export_public_key())], [], [])
     assert kwargs['config'] is None
+    assert kwargs['x509_trusted_certs'] is None
+    assert kwargs['x509_trusted_cert_paths'] == []
+    assert kwargs['gss_kex'] is False
 
 
 @pytest.mark.parametrize('field,value', [('revision', 2), ('ssh_host', '192.0.2.2'), ('ssh_port', 2222)])

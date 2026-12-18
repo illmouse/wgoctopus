@@ -225,6 +225,7 @@ class SshPool:
                 password=crypto.decrypt(password_enc) if password_enc else None,
                 known_hosts=ssh_identity.strict_known_hosts(identity),
                 client_factory=RejectUnknownKey, config=None,
+                x509_trusted_certs=None, x509_trusted_cert_paths=[], gss_kex=False,
                 connect_timeout=settings.ssh_connect_timeout,
                 keepalive_interval=settings.ssh_keepalive_interval,
                 keepalive_count_max=settings.ssh_keepalive_count,

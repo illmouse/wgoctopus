@@ -55,12 +55,15 @@ def strict_known_hosts(snapshot):
 async def connect_approved(session_factory, node, snapshot, **connect_options):
     """Connect using an explicit current approval; caller owns the returned connection.
 
-    Authentication and other AsyncSSH options may be supplied, except options
-    which control the destination, host verification, or SSH configuration.
+    Only the authentication and timeout options used by callers are accepted.
     A rejected host key is recorded using the snapshot's address and revision.
     """
-    protected = {'host', 'port', 'known_hosts', 'config', 'client_factory'}
-    conflicts = protected.intersection(connect_options)
+    allowed = {'username', 'client_keys', 'password', 'connect_timeout',
+               'client_certs', 'agent_path', 'pkcs11_provider', 'password_auth',
+               'kbdint_auth', 'host_based_auth', 'gss_auth', 'public_key_auth',
+               'preferred_auth', 'disable_trivial_auth', 'keepalive_interval',
+               'keepalive_count_max'}
+    conflicts = connect_options.keys() - allowed
     if conflicts:
         raise ValueError(f"protected SSH options: {', '.join(sorted(conflicts))}")
     if not isinstance(snapshot, ApprovedIdentitySnapshot) or not recheck_approved_identity(
@@ -78,6 +81,7 @@ async def connect_approved(session_factory, node, snapshot, **connect_options):
         connection = await asyncssh.connect(
             host=snapshot.canonical_host, port=snapshot.port,
             known_hosts=strict_known_hosts(snapshot), config=None,
+            x509_trusted_certs=None, x509_trusted_cert_paths=[], gss_kex=False,
             client_factory=RejectUnknownHostKey, **connect_options)
     except Exception:
         if presented_keys:

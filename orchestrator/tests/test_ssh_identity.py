@@ -93,6 +93,9 @@ def test_connect_pins_approved_identity_and_options(approved, monkeypatch):
         assert kwargs['port'] == 22
         assert kwargs['known_hosts'] == ([asyncssh.import_public_key(key)], [], [])
         assert kwargs['config'] is None
+        assert kwargs['x509_trusted_certs'] is None
+        assert kwargs['x509_trusted_cert_paths'] == []
+        assert kwargs['gss_kex'] is False
         assert kwargs['username'] == 'alice'
         assert isinstance(kwargs['client_factory'](), asyncssh.SSHClient)
         return connection
@@ -101,7 +104,10 @@ def test_connect_pins_approved_identity_and_options(approved, monkeypatch):
     assert asyncio.run(ssh_identity.connect_approved(factory, node, snapshot, username='alice')) is connection
 
 
-@pytest.mark.parametrize('option', ['host', 'port', 'known_hosts', 'config', 'client_factory'])
+@pytest.mark.parametrize('option', ['host', 'port', 'known_hosts', 'config', 'client_factory',
+                                    'options', 'sock', 'tunnel', 'x509_trusted_certs',
+                                    'x509_trusted_cert_paths', 'x509_purposes',
+                                    'server_host_key_algs', 'gss_kex'])
 def test_connect_rejects_protected_options(approved, monkeypatch, option):
     import asyncio
     from unittest.mock import AsyncMock
@@ -211,3 +217,15 @@ def test_connect_aborts_if_recheck_is_cancelled(approved, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(ssh_identity.connect_approved(factory, node, snapshot))
     connection.abort.assert_called_once()
+
+
+def test_asyncssh_resolves_strict_options_without_default_ca_paths(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".ssh" / "crt").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    options = asyncssh.SSHClientConnectionOptions(
+        config=None, x509_trusted_certs=None, x509_trusted_cert_paths=[], gss_kex=False)
+    assert options.x509_trusted_certs is None
+    assert options.x509_trusted_cert_paths == []
+    assert options.gss_kex is False
+    assert not any(b"x509" in alg for alg in options.signature_algs)
