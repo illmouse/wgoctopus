@@ -10,7 +10,7 @@ import httpx
 from .agent_client import AgentClient, ErrorKind
 from .crypto import Crypto
 from .models import Event, Node, NodeObserved, now_utc
-from .revision_history import current_state
+from .revision_history import checksum_state, current_state
 
 
 class PushStatus(StrEnum):
@@ -40,6 +40,7 @@ class DiagnosticContext:
     address: tuple
     desired_revision: int
     desired_checksum: str
+    desired_input_checksum: str
     observed_revision: int
     observed_checksum: str
     connection_generation: str
@@ -69,22 +70,22 @@ async def preview_node_plan(session, node_id, *, actor, transport, crypto=None):
                 identity != connection.diagnostic_identity() or
                 receipt != connection.verified_identity_receipt()):
             raise PreviewContextChanged()
-    session.expire_all()
-    node = session.get(Node, node_id)
-    if (node is None or address != (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port, node.mgmt_mode)
-            or desired != current_state(session, node_id, crypto)):
-        raise PreviewContextChanged()
-    if plan.get("desired_revision") != desired.get("revision"):
-        raise PreviewContextChanged()
-    context = None
-    if receipt is not None:
-        if receipt.node_key != node_id or receipt.address != address or not connection.diagnostic_connection_current():
+        session.expire_all()
+        node = session.get(Node, node_id)
+        if (node is None or address != (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port, node.mgmt_mode)
+                or desired != current_state(session, node_id, crypto)):
             raise PreviewContextChanged()
-        diagnostic_json = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-        context = DiagnosticContext(actor, node_id, address, desired["revision"],
-                                    plan["desired_checksum"], plan["observed_revision"],
-                                    plan["observed_checksum"], receipt.generation,
-                                    receipt.host_key_fingerprint, hashlib.sha256(diagnostic_json).hexdigest())
+        if plan.get("desired_revision") != desired.get("revision"):
+            raise PreviewContextChanged()
+        context = None
+        if receipt is not None:
+            if receipt.node_key != node_id or receipt.address != address or not connection.diagnostic_connection_current():
+                raise PreviewContextChanged()
+            diagnostic_json = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            context = DiagnosticContext(actor, node_id, address, desired["revision"],
+                                        plan["desired_checksum"], checksum_state(desired), plan["observed_revision"],
+                                        plan["observed_checksum"], receipt.generation,
+                                        receipt.host_key_fingerprint, hashlib.sha256(diagnostic_json).hexdigest())
     return plan, identity, context
 
 
