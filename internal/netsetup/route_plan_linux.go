@@ -28,34 +28,29 @@ type routingPlan struct {
 	Changes  []routingChange
 }
 
-// planRouting is pure and disconnected from apply. The supplied inventory must
-// be authoritative and exclusive: hashed priorities and tables carry no owner
-// marker and cannot distinguish an unrelated matching rule or route.
-func planRouting(s routingSnapshot, spec RouteSpec, ensure bool, ownedNames []string) (routingPlan, error) {
+// verifiedRoutingInventory requires authoritative exclusive ownership evidence
+// for the table and both priorities. No verified producer exists yet.
+type verifiedRoutingInventory struct {
+	provenance       string
+	exclusive        bool
+	name             string
+	table            int
+	suppressPriority int
+	lookupPriority   int
+}
+
+// planRouting is pure and disconnected from apply.
+func planRouting(s routingSnapshot, spec RouteSpec, ensure bool, inventory *verifiedRoutingInventory) (routingPlan, error) {
 	if err := validateIface(spec.Name); err != nil {
 		return routingPlan{}, err
 	}
 	if !s.Complete || s.Spec != spec || s.Ensure != ensure || s.Name != spec.Name || s.Table != RouteTable(spec.Name) {
 		return routingPlan{}, fmt.Errorf("incomplete or mismatched routing snapshot")
 	}
-	found := false
-	for _, name := range ownedNames {
-		if err := validateIface(name); err != nil {
-			return routingPlan{}, err
-		}
-		if name == spec.Name {
-			if found {
-				return routingPlan{}, fmt.Errorf("duplicate routing owner")
-			}
-			found = true
-		} else if RouteTable(name) == s.Table {
-			return routingPlan{}, fmt.Errorf("routing table collision with %s", name)
-		}
-	}
-	if !found {
-		return routingPlan{}, fmt.Errorf("routing ownership not established")
-	}
 	sup, look := RoutePriorities(s.Table)
+	if inventory == nil || inventory.provenance == "" || !inventory.exclusive || inventory.name != spec.Name || inventory.table != s.Table || inventory.suppressPriority != sup || inventory.lookupPriority != look {
+		return routingPlan{}, fmt.Errorf("verified exclusive routing ownership not established")
+	}
 	have := map[RouteRule]bool{}
 	var existing []RouteRule
 	for _, r := range s.Rules {

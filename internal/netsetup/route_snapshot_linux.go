@@ -5,14 +5,17 @@ package netsetup
 import (
 	"fmt"
 	"net"
+	"reflect"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // routingSnapshot captures the full netlink objects at the two affected
 // priorities and in the affected table. Reads are sequential, not atomic;
 // external writers can change state during or after observation. This scope
-// alone is not a complete node snapshot or proof of table ownership.
+// alone is not a complete node snapshot or proof of table ownership. Complete
+// means only that this read scope was collected, not that ownership is verified.
 type routingSnapshot struct {
 	Ensure      bool
 	Spec        RouteSpec
@@ -97,7 +100,7 @@ func snapshotRouting(spec RouteSpec, ensure bool) (routingSnapshot, error) {
 		if net.ParseIP(spec.SNATIP).To4() == nil {
 			family = netlink.FAMILY_V6
 		}
-		s.MainRoutes, err = netlink.RouteListFiltered(family, &netlink.Route{LinkIndex: s.EgressIndex, Table: mainTable}, netlink.RT_FILTER_OIF|netlink.RT_FILTER_TABLE)
+		s.MainRoutes, err = netlink.RouteListFiltered(family, &netlink.Route{Table: mainTable}, netlink.RT_FILTER_TABLE)
 		if err != nil {
 			return routingSnapshot{}, fmt.Errorf("read main routes: %w", err)
 		}
@@ -110,12 +113,18 @@ func snapshotRouting(spec RouteSpec, ensure bool) (routingSnapshot, error) {
 				if ones != 0 {
 					continue
 				}
+				if (bits != 32 && bits != 128) || (bits == 32) != (family == netlink.FAMILY_V4) || !route.Dst.IP.IsUnspecified() {
+					return routingSnapshot{}, fmt.Errorf("unsupported default destination")
+				}
 			}
-			if route.Gw == nil {
-				continue
-			}
-			if len(route.MultiPath) != 0 || s.Gateway != "" {
-				return routingSnapshot{}, fmt.Errorf("ambiguous default gateway")
+			shape := route
+			shape.LinkIndex, shape.Table, shape.Family, shape.Type = 0, 0, 0, 0
+			shape.Protocol, shape.Scope, shape.Priority = 0, 0, 0
+			shape.Dst, shape.Gw = nil, nil
+			if !reflect.DeepEqual(shape, netlink.Route{}) || len(route.MultiPath) != 0 || route.LinkIndex != s.EgressIndex || route.Gw == nil ||
+				route.Type != unix.RTN_UNICAST || route.Via != nil || route.NewDst != nil || route.Encap != nil ||
+				route.Gw.To16() == nil || (route.Gw.To4() != nil) != (family == netlink.FAMILY_V4) || s.Gateway != "" {
+				return routingSnapshot{}, fmt.Errorf("unsupported or ambiguous default gateway")
 			}
 			s.Gateway = route.Gw.String()
 		}
