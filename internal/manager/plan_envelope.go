@@ -38,6 +38,7 @@ type planEnvelope struct {
 	storeEffect     storeEffect
 	firewall        firewallObservation
 	links           linkObservation
+	routing         routingObservation
 	domains         []planDomain
 	authoritative   bool
 }
@@ -83,18 +84,19 @@ func (m *Manager) collectPlanLocked(v state.State) (planEnvelope, error) {
 	}
 	firewall := m.planFirewall(v, lifecycle.processes)
 	links := m.planLinks(v, lifecycle.processes, devices, firewall)
+	routing := m.planRouting(v, lifecycle.processes, firewall)
 	after := m.planVersion()
 	if before != after {
 		return planEnvelope{}, errors.New("manager state changed during planning")
 	}
-	e := planEnvelope{desired: v, desiredRevision: uint64(v.Revision), desiredChecksum: v.Checksum(), appliedRevision: before.revision, appliedChecksum: before.checksum, lifecycle: lifecycle, intents: intents, devices: devices, observations: observations, daemonEffects: daemonEffects, storeEffect: storeEffect, firewall: firewall, links: links}
+	e := planEnvelope{desired: v, desiredRevision: uint64(v.Revision), desiredChecksum: v.Checksum(), appliedRevision: before.revision, appliedChecksum: before.checksum, lifecycle: lifecycle, intents: intents, devices: devices, observations: observations, daemonEffects: daemonEffects, storeEffect: storeEffect, firewall: firewall, links: links, routing: routing}
 	e.domains = []planDomain{
 		{domain: "daemon", plannedEffects: []string{"ensure_calls", "managed_start_needed", "managed_removal_candidates"}, reasons: []string{"readiness_unknown", "unmanaged_socket_device_unknown", "removal_inventory_incomplete"}},
 		{domain: "store", plannedEffects: []string{"save_bytes_and_modes"}, reasons: []string{"filesystem_metadata_unobserved", "external_state_not_atomic"}},
 		{domain: "uapi", reasons: []string{"removed_devices_not_observed", "external_state_not_atomic"}},
 		{domain: "link", plannedEffects: linkStageNames(links.stages), reasons: links.reasons},
 		{domain: "firewall", plannedEffects: firewallStageNames(firewall.stages), reasons: firewall.reasons},
-		{domain: "routing", reasons: []string{"ownership_unverified", "effects_not_composed"}},
+		{domain: "routing", reasons: routing.reasons},
 		{domain: "hop", reasons: []string{"effects_not_composed"}},
 	}
 	e.authoritative = true
