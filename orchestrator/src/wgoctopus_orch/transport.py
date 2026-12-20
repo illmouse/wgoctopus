@@ -55,6 +55,9 @@ class AgentSession:
     def diagnostic_identity(self):
         return {"transport": "unverified", "host_key_fingerprint": None, "peer_address": None}
 
+    def diagnostic_connection_current(self):
+        return True
+
     async def request(self, method, path, *, json=None, params=None, timeout=30):
         return await self._client.request(method, path, json=json, params=params, timeout=timeout)
 
@@ -77,6 +80,10 @@ class _PooledSession(AgentSession):
         return {"transport": "ssh",
                 "host_key_fingerprint": key.get_fingerprint() if key else None,
                 "peer_address": list(peer[:2]) if peer else None}
+
+    def diagnostic_connection_current(self):
+        return (self._pool._entries.get(self._entry.key) is self._entry
+                and not self._entry.conn.is_closed())
 
     async def request(self, method, path, **kwargs):
         try:

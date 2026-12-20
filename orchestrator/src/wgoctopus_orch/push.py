@@ -40,12 +40,17 @@ async def preview_node_plan(session, node_id, *, transport, crypto=None):
     address = (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port, node.mgmt_mode)
     async with transport.open(node) as connection:
         identity = connection.diagnostic_identity()
+        if not connection.diagnostic_connection_current():
+            raise PreviewContextChanged()
         try:
             plan = await AgentClient(connection).preview_plan(desired)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 409:
                 raise PreviewContextChanged() from None
             raise
+        if (not connection.diagnostic_connection_current() or
+                identity != connection.diagnostic_identity()):
+            raise PreviewContextChanged()
     session.expire_all()
     node = session.get(Node, node_id)
     if (node is None or address != (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port, node.mgmt_mode)
