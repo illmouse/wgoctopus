@@ -220,7 +220,7 @@ func validateFrozenSequence(e planEnvelope) error {
 			return errors.New("blocked frozen operation")
 		}
 		switch op.kind {
-		case frozenUAPI, frozenStore:
+		case frozenUAPI, frozenStore, frozenLink:
 		default:
 			return errors.New("unsupported frozen operation")
 		}

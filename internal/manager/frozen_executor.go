@@ -31,7 +31,7 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 		return err
 	}
 	// This primitive cannot stand in for the side effects of configured managers.
-	if m.Daemons != nil || m.Links != nil || m.Firewall != nil || m.Router != nil || m.Hop != nil {
+	if m.Daemons != nil || m.Firewall != nil || m.Router != nil || m.Hop != nil {
 		return errors.New("unsupported manager effects")
 	}
 	if !e.authoritative || len(e.domains) == 0 {
@@ -42,7 +42,7 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 			return errors.New("incomplete plan")
 		}
 		// Other domains need their own exact executor before they are enabled.
-		if domain.domain != "uapi" && domain.domain != "store" {
+		if domain.domain != "uapi" && domain.domain != "store" && domain.domain != "link" {
 			return errors.New("unsupported plan domain")
 		}
 	}
@@ -60,8 +60,15 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 	if err != nil || !reflect.DeepEqual(persisted, e.lifecycle.persisted) {
 		return errors.New("stale store")
 	}
-	devices := make([]uapi.Device, len(e.observations))
-	for i, observation := range e.observations {
+	for _, op := range e.sequence {
+		if op.kind == frozenLink {
+			if err := m.preflightLink(e, op); err != nil {
+				return err
+			}
+		}
+	}
+	devices := make(map[string]uapi.Device, len(e.observations))
+	for _, observation := range e.observations {
 		var device uapi.Device = uapi.Client{Socket: filepath.Join(m.socketDir(), observation.name+".sock")}
 		if m.Device != nil {
 			device = m.Device(observation.name)
@@ -70,22 +77,39 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 		if err != nil || !reflect.DeepEqual(live, observation.live) {
 			return errors.New("stale device")
 		}
-		devices[i] = device
+		if _, exists := devices[observation.name]; exists {
+			return errors.New("ambiguous device target")
+		}
+		devices[observation.name] = device
 	}
-	// External UAPI or filesystem writers can race after these reads. The
-	// manager lock serializes manager mutations, not external processes.
-	for i, observation := range e.observations {
-		ops := observation.plan.Ops
-		if len(ops.Fields) != 0 || len(ops.Peers) != 0 {
-			if err := devices[i].Set(ops); err != nil {
-				m.recordFrozenFailure("uapi")
+	for _, op := range e.sequence {
+		if op.kind == frozenUAPI && (op.uapi == nil || devices[op.target] == nil) {
+			return errors.New("invalid frozen device payload")
+		}
+		if op.kind == frozenStore && op.store == nil {
+			return errors.New("invalid frozen store payload")
+		}
+	}
+	// External writers can race after preflight; manager locking is process-local.
+	for _, op := range e.sequence {
+		switch op.kind {
+		case frozenLink:
+			if err := m.dispatchLink(e, op); err != nil {
+				return err
+			}
+		case frozenUAPI:
+			if len(op.uapi.Fields) != 0 || len(op.uapi.Peers) != 0 {
+				if err := devices[op.target].Set(*op.uapi); err != nil {
+					m.recordFrozenFailure("uapi")
+					return err
+				}
+			}
+		case frozenStore:
+			if err := fileStore.Store.SaveSerialized(op.store.content); err != nil {
+				m.recordFrozenFailure("store")
 				return err
 			}
 		}
-	}
-	if err := fileStore.Store.SaveSerialized(e.storeEffect.content); err != nil {
-		m.recordFrozenFailure("store")
-		return err
 	}
 	m.stateMu.Lock()
 	m.desired = cloneOperationState(e.desired)
