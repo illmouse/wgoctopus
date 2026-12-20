@@ -6,12 +6,44 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 
 	"github.com/vishvananda/netlink"
 )
 
 // Netlink implements Link using Linux netlink.
 type Netlink struct{}
+
+// LinkSnapshot captures properties that EnsureUp may modify.
+type LinkSnapshot struct {
+	Index         int      `json:"index"`
+	MTU           int      `json:"mtu"`
+	Up            bool     `json:"up"`
+	IPv4Addresses []string `json:"ipv4_addresses"`
+}
+
+// Snapshot reads a link without modifying it. Missing links return an error.
+func (Netlink) Snapshot(name string) (LinkSnapshot, error) {
+	l, err := netlink.LinkByName(name)
+	if err != nil {
+		return LinkSnapshot{}, err
+	}
+	addrs, err := netlink.AddrList(l, netlink.FAMILY_ALL)
+	if err != nil {
+		return LinkSnapshot{}, err
+	}
+	result := LinkSnapshot{Index: l.Attrs().Index, MTU: l.Attrs().MTU, Up: l.Attrs().Flags&net.FlagUp != 0, IPv4Addresses: []string{}}
+	for _, addr := range addrs {
+		if addr.IPNet == nil {
+			return LinkSnapshot{}, fmt.Errorf("link %s has an unreadable address", name)
+		}
+		if addr.IP.To4() != nil {
+			result.IPv4Addresses = append(result.IPv4Addresses, addr.IPNet.String())
+		}
+	}
+	sort.Strings(result.IPv4Addresses)
+	return result, nil
+}
 
 // EnsureUp adds the address if absent, sets a requested MTU, and brings the link up.
 func (Netlink) EnsureUp(name, addressCIDR string, mtu int) error {

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/illmouse/wgoctopus/internal/netsetup"
 	"github.com/illmouse/wgoctopus/internal/reconcile"
 	"github.com/illmouse/wgoctopus/internal/state"
 	"github.com/illmouse/wgoctopus/internal/uapi"
@@ -12,10 +13,11 @@ import (
 
 // DevicePreview describes UAPI changes only. It is not a complete apply plan.
 type DevicePreview struct {
-	Interface string            `json:"interface"`
-	Fields    map[string]string `json:"fields"`
-	Peers     []PeerPreview     `json:"peers"`
-	Dangerous []string          `json:"dangerous"`
+	Interface string                 `json:"interface"`
+	Link      *netsetup.LinkSnapshot `json:"link,omitempty"`
+	Fields    map[string]string      `json:"fields"`
+	Peers     []PeerPreview          `json:"peers"`
+	Dangerous []string               `json:"dangerous"`
 }
 
 type PeerPreview struct {
@@ -50,6 +52,19 @@ func (m *Manager) PreviewDevices(v state.State) ([]DevicePreview, error) {
 		}
 		plan := reconcile.Plan(in, live)
 		p := DevicePreview{Interface: in.Name, Fields: map[string]string{}, Peers: []PeerPreview{}, Dangerous: plan.Dangerous}
+		if m.Links != nil {
+			reader, ok := m.Links.(interface {
+				Snapshot(string) (netsetup.LinkSnapshot, error)
+			})
+			if !ok {
+				return nil, errors.New("link snapshot unavailable")
+			}
+			link, err := reader.Snapshot(in.Name)
+			if err != nil {
+				return nil, errors.New("link snapshot unavailable")
+			}
+			p.Link = &link
+		}
 		for k, value := range plan.Ops.Fields {
 			if k == "private_key" || k == "header_protection_key" || (len(k) == 2 && k[0] == 'i') {
 				value = "[redacted]"

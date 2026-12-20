@@ -337,12 +337,14 @@ func (m *Manager) Boot(ctx context.Context, interval time.Duration) error {
 	}
 	// The persisted configuration is the desired state immediately, even while
 	// the runtime is unavailable and application is being retried.
+	m.mu.Lock()
 	m.stateMu.Lock()
 	m.desired = v
 	m.hopWasApplied = v.Hop != nil
 	m.appliedRevision = int64(v.Revision)
 	m.checksum = v.Checksum()
 	m.stateMu.Unlock()
+	m.mu.Unlock()
 	for {
 		if err := m.ApplyContext(ctx, v, true); err == nil {
 			return nil
@@ -365,6 +367,8 @@ func (m *Manager) Boot(ctx context.Context, interval time.Duration) error {
 
 // Shutdown stops daemons only. Firewall rules remain until idempotently rebuilt at boot.
 func (m *Manager) Shutdown() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.Daemons != nil {
 		return m.Daemons.StopAll()
 	}

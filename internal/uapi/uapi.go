@@ -138,7 +138,7 @@ func Parse(r io.Reader) (Live, error) {
 	if e := s.Err(); e != nil {
 		return Live{}, e
 	}
-	return d, nil
+	return Live{}, io.ErrUnexpectedEOF
 }
 func hexToBase64(s string) string {
 	b, e := hex.DecodeString(s)
