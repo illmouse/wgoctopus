@@ -924,3 +924,60 @@ addEventListener("resize", () => closeMenus());
   key.addEventListener("change", sync);
   sync();
 })();
+
+// Diagnostic data is observational and never authorizes an apply.
+document.addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-diagnostic-request]");
+  if (!button || button.disabled) return;
+  const panel = button.closest("[data-plan-diagnostic]");
+  const status = panel.querySelector("[data-diagnostic-status]");
+  const result = panel.querySelector("[data-diagnostic-result]");
+  result.replaceChildren();
+  status.textContent = panel.dataset.loading;
+  button.disabled = true;
+  panel.setAttribute("aria-busy", "true");
+  try {
+    const response = await fetch(panel.dataset.url, {method: "POST", credentials: "same-origin", cache: "no-store", headers: {"X-CSRF-Token": csrf(), "Accept": "application/json"}});
+    if (!response.ok) {
+      status.textContent = response.status === 409 ? panel.dataset.stale : response.status === 503 ? panel.dataset.unavailable : panel.dataset.error;
+      return;
+    }
+    const data = await response.json();
+    if (!data.diagnostic || !Array.isArray(data.diagnostic.domains) || !Array.isArray(data.diagnostic.interfaces)) throw new Error("Invalid diagnostic");
+    status.textContent = "";
+    const add = (parent, tag, text, className) => {
+      const element = document.createElement(tag);
+      element.textContent = text;
+      if (className) element.className = className;
+      parent.appendChild(element);
+      return element;
+    };
+    const show = (value) => value == null || value === "" ? panel.dataset.none : typeof value === "object" ? JSON.stringify(value, null, 2) : String(value);
+    const d = data.diagnostic;
+    const metadata = {node_id: data.node_id, actor: data.actor, status: data.status, approval_available: data.approval_available, complete: d.complete, authoritative: d.authoritative, desired_revision: d.desired_revision, desired_checksum: d.desired_checksum, observed_revision: d.observed_revision, observed_checksum: d.observed_checksum, connection: data.connection};
+    for (const [key, value] of Object.entries(metadata)) {
+      const line = add(result, "p", "", "mb-1 text-break");
+      add(line, "strong", key + ": ");
+      add(line, "span", show(value));
+    }
+    for (const domain of d.domains) {
+      const section = add(result, "section", "", "mt-3");
+      add(section, "h3", show(domain.domain));
+      add(section, "p", domain.complete === true ? panel.dataset.complete : panel.dataset.incomplete, "text-warning");
+      for (const [label, values] of [[panel.dataset.reasons, domain.reasons], [panel.dataset.effects, domain.effects]]) {
+        add(section, "h4", label);
+        const list = add(section, "ul", "", "text-break");
+        if (Array.isArray(values) && values.length) values.forEach((value) => add(list, "li", show(value)));
+        else add(list, "li", panel.dataset.none);
+      }
+    }
+    add(result, "h3", panel.dataset.interfaces, "mt-3");
+    add(result, "pre", show(d.interfaces), "text-wrap text-break");
+  } catch (_) {
+    result.replaceChildren();
+    status.textContent = panel.dataset.error;
+  } finally {
+    button.disabled = false;
+    panel.removeAttribute("aria-busy");
+  }
+});

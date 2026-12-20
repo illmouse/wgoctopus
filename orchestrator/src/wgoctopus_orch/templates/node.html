@@ -110,6 +110,15 @@
 <p class="form-hint" id="snat-hint">{{ t("node.snat_hint") }}</p>
 </div></div>
 {% endif %}
+{% if can_provision %}
+<div class="card mb-3" data-plan-diagnostic data-url="/v1/nodes/{{ node.id }}/plan-diagnostic" data-loading="{{ t('diagnostic.loading') }}" data-stale="{{ t('diagnostic.stale') }}" data-unavailable="{{ t('diagnostic.unavailable') }}" data-error="{{ t('diagnostic.error') }}" data-complete="{{ t('diagnostic.complete') }}" data-incomplete="{{ t('diagnostic.incomplete') }}" data-reasons="{{ t('diagnostic.reasons') }}" data-effects="{{ t('diagnostic.effects') }}" data-interfaces="{{ t('diagnostic.interfaces') }}" data-none="{{ t('diagnostic.none') }}">
+<div class="card-body"><h2 class="card-title">{{ t('diagnostic.title') }}</h2>
+<p>{{ t('diagnostic.warning') }}</p><p class="text-secondary">{{ t('diagnostic.identity_warning') }}</p>
+<button type="button" class="btn" data-diagnostic-request>{{ t('diagnostic.request') }}</button>
+<noscript><p>{{ t('diagnostic.javascript') }}</p></noscript>
+<p class="mt-2" role="status" aria-live="polite" data-diagnostic-status></p><div data-diagnostic-result></div>
+</div></div>
+{% endif %}
 <h2 class="mb-3">{{ t("node.revisions") }}</h2>
 {% call data_table([t("node.revision"), t("node.revision_time"), t("node.revision_actor"), t("node.revision_reason"), t("node.revision_summary"), t("common.actions")], label=t("node.revisions")) %}
 {% for revision in revisions %}
