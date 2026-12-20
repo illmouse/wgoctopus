@@ -60,7 +60,7 @@ from . import oidc as oidc_mod
 from . import service_users as users
 from . import setup as setup_mode
 from .alerts import AlertDispatcher, NotifyError, TelegramNotifier
-from .backend import backend_details, hop_link_details, validate_node_backends
+from .backend import backend_details, hop_link_details, require_instance_backend, validate_node_backends
 from .config import database_url
 from .crypto import Crypto
 from .db import make_engine, make_session_factory, upgrade_to_head
@@ -296,6 +296,7 @@ class InstanceObfuscationPatch(Strict):
 
 
 class PlacementIn(Strict):
+    bind_ip: str | None = None
     role: str = Field(default="active", pattern="^(active|standby)$")
     weight: int = Field(default=1, ge=1)
 
@@ -1218,7 +1219,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                     mtu=i.mtu, awg_version=i.awg_version, egress_interface=i.egress_interface, snat_ip=i.snat_ip,
                     endpoint_host=i.endpoint_host, client_dns=i.client_dns,
                     client_keepalive=i.client_keepalive, client_allowed_ips=i.client_allowed_ips,
-                     placements=[dict(node_id=p.node_id, role=p.role, weight=p.weight) for p in placements],
+                     placements=[dict(node_id=p.node_id, role=p.role, weight=p.weight, bind_ip=p.bind_ip) for p in placements],
                      active_node_id=next((p.node_id for p in placements if p.role == "active"), None), peer_count=peers,
                     created_at=i.created_at)
 
@@ -1554,15 +1555,37 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @app.put("/v1/instances/{ident}/placements/{node_id}",dependencies=[Depends(auth)])
     def put_placement(ident:int,node_id:int,body:PlacementIn,s:Session=Depends(db)):
-        body=body.model_dump()
-        if not s.get(Instance, ident): raise HTTPException(404,"unknown instance")
-        if not s.get(Node, node_id): raise HTTPException(404,"unknown node")
-        p=s.scalar(select(Placement).where(Placement.instance_id==ident,Placement.node_id==node_id))
-        if p: p.role=body.get("role","active"); p.weight=body.get("weight",1); s.flush(); service.bump_revision(s,node_id,cipher)
-        else:
-            try: p=service.place(s,ident,node_id,body.get("role","active"),body.get("weight",1),cipher)
-            except ValueError as exc: raise HTTPException(422,str(exc)) from None
-        kick(s,[node_id]); return dict(instance_id=ident,node_id=node_id,role=p.role,weight=p.weight)
+        supplied_bind = "bind_ip" in body.model_fields_set
+        values = body.model_dump()
+        if not s.get(Instance, ident): raise HTTPException(404, "unknown instance")
+        if not s.get(Node, node_id): raise HTTPException(404, "unknown node")
+        p = s.scalar(select(Placement).where(Placement.instance_id == ident, Placement.node_id == node_id))
+        try:
+            if p is None:
+                p = service.place(s, ident, node_id, values["role"], values["weight"], cipher, bind_ip=values["bind_ip"])
+                changed = True
+                bind_changed = False
+            else:
+                if supplied_bind:
+                    service.validate_placement_bind(s, node_id, values["bind_ip"])
+                if values["role"] == "active":
+                    require_instance_backend(s, ident, s.get(Node, node_id),
+                                             values["bind_ip"] if supplied_bind else p.bind_ip)
+                changed = (p.role, p.weight) != (values["role"], values["weight"])
+                if changed:
+                    p.role, p.weight = values["role"], values["weight"]
+                    s.flush()
+                bind_changed = supplied_bind and service.set_placement_bind(
+                    s, ident, node_id, values["bind_ip"], cipher, actor="api")
+                if changed and not bind_changed:
+                    service.bump_revision(s, node_id, cipher)
+                    service._bump_hops(s, ident, cipher)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if changed or bind_changed:
+            hop_ids = s.scalars(select(HopLink.hop_id).where(HopLink.instance_id == ident)).all()
+            kick(s, [node_id, *hop_ids])
+        return dict(instance_id=ident, node_id=node_id, role=p.role, weight=p.weight, bind_ip=p.bind_ip)
 
     @app.delete("/v1/instances/{ident}/placements/{node_id}",dependencies=[Depends(auth)],status_code=204)
     def del_placement(ident:int,node_id:int,s:Session=Depends(db)):

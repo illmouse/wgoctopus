@@ -1,4 +1,8 @@
 S = {
+    "instance.bind_ip": "Bind IP",
+    "instance.bind_edit": "Edit bind IP",
+    "instance.bind_unset": "Legacy / unset",
+    "instance.bind_hint": "Transport source address, not client SNAT. A dangerous change must be applied using the node's existing dangerous apply action.",
     "instance.global_failover": "Global failover policy",
     "instance.global_failover_hint": "Applies to all instances and hop links, not just this instance. Environment-managed fields are locked. Per-instance failover overrides are not supported.",
     "instance.failover_details": "Failover policy, probes and proposals",

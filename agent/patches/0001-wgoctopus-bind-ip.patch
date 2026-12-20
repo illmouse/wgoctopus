@@ -1,0 +1,201 @@
+diff --git a/conn/bind_std.go b/conn/bind_std.go
+index 6908ba8..54e1292 100644
+--- a/conn/bind_std.go
++++ b/conn/bind_std.go
+@@ -11,6 +11,7 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/netip"
++	"os"
+ 	"runtime"
+ 	"strconv"
+ 	"sync"
+@@ -119,8 +120,8 @@ func (e *StdNetEndpoint) DstToString() string {
+ 	return e.AddrPort.String()
+ }
+ 
+-func listenNet(network string, port int) (*net.UDPConn, int, error) {
+-	conn, err := listenConfig().ListenPacket(context.Background(), network, ":"+strconv.Itoa(port))
++func listenNet(network, host string, port int) (*net.UDPConn, int, error) {
++	conn, err := listenConfig().ListenPacket(context.Background(), network, net.JoinHostPort(host, strconv.Itoa(port)))
+ 	if err != nil {
+ 		return nil, 0, err
+ 	}
+@@ -148,6 +149,14 @@ func (s *StdNetBind) Open(uport uint16) ([]ReceiveFunc, uint16, error) {
+ 		return nil, 0, ErrBindAlreadyOpen
+ 	}
+ 
++	host := os.Getenv("WGOCTOPUS_BIND_IP")
++	if host != "" {
++		addr, err := netip.ParseAddr(host)
++		if err != nil || !addr.Is4() || addr.String() != host || addr.IsUnspecified() || addr.IsMulticast() || addr == netip.MustParseAddr("255.255.255.255") {
++			return nil, 0, fmt.Errorf("invalid WGOCTOPUS_BIND_IP %q: expected canonical unicast IPv4", host)
++		}
++	}
++
+ 	// Attempt to open ipv4 and ipv6 listeners on the same port.
+ 	// If uport is 0, we can retry on failure.
+ again:
+@@ -156,21 +165,27 @@ again:
+ 	var v4pc *ipv4.PacketConn
+ 	var v6pc *ipv6.PacketConn
+ 
+-	v4conn, port, err = listenNet("udp4", port)
+-	if err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) {
++	v4conn, port, err = listenNet("udp4", host, port)
++	if err != nil && (host != "" || !errors.Is(err, syscall.EAFNOSUPPORT)) {
+ 		return nil, 0, err
+ 	}
+ 
+-	// Listen on the same port as we're using for ipv4.
+-	v6conn, port, err = listenNet("udp6", port)
+-	if uport == 0 && errors.Is(err, syscall.EADDRINUSE) && tries < 100 {
+-		v4conn.Close()
+-		tries++
+-		goto again
+-	}
+-	if err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) {
+-		v4conn.Close()
+-		return nil, 0, err
++	if host == "" {
++		// Listen on the same port as we're using for ipv4.
++		v6conn, port, err = listenNet("udp6", "", port)
++		if uport == 0 && errors.Is(err, syscall.EADDRINUSE) && tries < 100 {
++			if v4conn != nil {
++				v4conn.Close()
++			}
++			tries++
++			goto again
++		}
++		if err != nil && !errors.Is(err, syscall.EAFNOSUPPORT) {
++			if v4conn != nil {
++				v4conn.Close()
++			}
++			return nil, 0, err
++		}
+ 	}
+ 	var fns []ReceiveFunc
+ 	if v4conn != nil {
+@@ -198,6 +213,16 @@ again:
+ 	return fns, uint16(port), nil
+ }
+ 
++// BindIP reports the actual IPv4 socket address, or an empty string when closed.
++func (s *StdNetBind) BindIP() string {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.ipv4 == nil {
++		return ""
++	}
++	return s.ipv4.LocalAddr().(*net.UDPAddr).IP.String()
++}
++
+ func (s *StdNetBind) putMessages(msgs *[]ipv6.Message) {
+ 	for i := range *msgs {
+ 		(*msgs)[i].OOB = (*msgs)[i].OOB[:0]
+diff --git a/conn/wgoctopus_bind_test.go b/conn/wgoctopus_bind_test.go
+new file mode 100644
+index 0000000..200a909
+--- /dev/null
++++ b/conn/wgoctopus_bind_test.go
+@@ -0,0 +1,83 @@
++package conn
++
++import (
++	"errors"
++	"net"
++	"syscall"
++	"testing"
++)
++
++func TestWgoctopusBindSockets(t *testing.T) {
++	t.Run("wildcard", func(t *testing.T) {
++		t.Setenv("WGOCTOPUS_BIND_IP", "")
++		bind := NewStdNetBind().(*StdNetBind)
++		_, port, err := bind.Open(0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer bind.Close()
++		if bind.ipv4 == nil || bind.ipv6 == nil {
++			t.Fatal("expected both IPv4 and IPv6 sockets")
++		}
++		if got := bind.BindIP(); got != "0.0.0.0" {
++			t.Fatalf("bind IP = %q", got)
++		}
++		if bind.ipv6.LocalAddr().(*net.UDPAddr).Port != int(port) {
++			t.Fatal("ports differ")
++		}
++	})
++	t.Run("loopback", func(t *testing.T) {
++		t.Setenv("WGOCTOPUS_BIND_IP", "127.0.0.1")
++		bind := NewStdNetBind().(*StdNetBind)
++		fns, port, err := bind.Open(0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(fns) != 1 || bind.ipv6 != nil || bind.BindIP() != "127.0.0.1" {
++			t.Fatalf("unexpected socket state: %d %v %q", len(fns), bind.ipv6, bind.BindIP())
++		}
++		t.Setenv("WGOCTOPUS_BIND_IP", "127.0.0.2")
++		if bind.BindIP() != "127.0.0.1" {
++			t.Fatal("readback followed environment")
++		}
++		client, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: int(port)})
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer client.Close()
++		if _, err := client.Write([]byte("x")); err != nil {
++			t.Fatal(err)
++		}
++		buf := make([]byte, 32)
++		if n, _, err := bind.ipv4.ReadFromUDP(buf); err != nil || string(buf[:n]) != "x" {
++			t.Fatalf("receive n=%d err=%v", n, err)
++		}
++		if err := bind.Close(); err != nil {
++			t.Fatal(err)
++		}
++		if bind.BindIP() != "" {
++			t.Fatal("closed socket reported an address")
++		}
++	})
++	t.Run("nonlocal", func(t *testing.T) {
++		t.Setenv("WGOCTOPUS_BIND_IP", "192.0.2.123")
++		bind := NewStdNetBind().(*StdNetBind)
++		_, _, err := bind.Open(0)
++		if !errors.Is(err, syscall.EADDRNOTAVAIL) {
++			t.Fatalf("expected EADDRNOTAVAIL, got %v", err)
++		}
++		if bind.ipv4 != nil || bind.ipv6 != nil {
++			t.Fatal("unexpected fallback socket")
++		}
++	})
++	for _, ip := range []string{"0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "127.000.0.1", "localhost"} {
++		t.Run(ip, func(t *testing.T) {
++			t.Setenv("WGOCTOPUS_BIND_IP", ip)
++			bind := NewStdNetBind().(*StdNetBind)
++			if _, _, err := bind.Open(0); err == nil {
++				bind.Close()
++				t.Fatalf("accepted %q", ip)
++			}
++		})
++	}
++}
+diff --git a/device/uapi.go b/device/uapi.go
+index 0c4944f..fc1efb9 100644
+--- a/device/uapi.go
++++ b/device/uapi.go
+@@ -108,6 +108,12 @@ func (device *Device) IpcGetOperation(w io.Writer) error {
+ 			sendf("listen_port=%d", device.net.port)
+ 		}
+ 
++		if bind, ok := device.net.bind.(interface{ BindIP() string }); ok {
++			if ip := bind.BindIP(); ip != "" {
++				sendf("bind_ip=%s", ip)
++			}
++		}
++
+ 		if device.net.fwmark != 0 {
+ 			sendf("fwmark=%d", device.net.fwmark)
+ 		}

@@ -23,6 +23,7 @@ func (State) String() string       { return "[redacted]" }
 func (State) LogValue() slog.Value { return slog.StringValue("[redacted]") }
 
 type Interface struct {
+	BindIP          string      `json:"bind_ip,omitempty"`
 	Name            string      `json:"name"`
 	Mode            string      `json:"mode,omitempty"`
 	ListenPort      uint16      `json:"listen_port"`
@@ -144,6 +145,12 @@ func (s State) Validate() error {
 				if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || strings.ContainsRune("_=+.-", r)) {
 					return fmt.Errorf("interface %s: invalid egress_interface", in.Name)
 				}
+			}
+		}
+		if in.BindIP != "" {
+			ip, err := netip.ParseAddr(in.BindIP)
+			if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.String() != in.BindIP {
+				return fmt.Errorf("interface %s: invalid bind_ip", in.Name)
 			}
 		}
 		if in.SNATIP != "" {

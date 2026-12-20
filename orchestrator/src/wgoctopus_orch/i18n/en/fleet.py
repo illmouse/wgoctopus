@@ -1,5 +1,6 @@
 S = {
     'backend.effective': 'Effective backend',
+    'backend.source.bind_ip': 'Placement bind IP',
     'backend.source.explicit': 'Backend IP override',
     'backend.source.ssh_host': 'SSH host default',
     'backend.source.missing': 'Explicit IPv4 required',
@@ -8,8 +9,8 @@ S = {
     'backend.no_active_placement': 'No active placement. Activate a node with a usable backend IPv4.',
     'backend.backend_ip_missing': 'Backend IPv4 missing. Set Backend IP on the target node or use a usable SSH IPv4.',
     'backend.backend_ip_matches_hop': 'Backend IP equals hop IP. Choose a separate backend address.',
-    'backend.readiness_hint': 'Configuration readiness only, not a reachability or handshake test. SSH manages the node; Backend IP receives hop UDP; SNAT controls client egress.',
-    'backend.confirm': ' Hop destination: {address} ({source}).',
+    'backend.readiness_hint': 'Configuration readiness only, not a reachability or handshake test. Bind application may be pending; applied state is not verified here. SSH manages the node; Backend IP receives hop UDP; SNAT controls client egress.',
+    'backend.confirm': ' Desired hop destination: {address} ({source}). Bind application may be pending and is not verified here.',
     "nodes.title": "Nodes",
     "nodes.add": "Add node",
     "nodes.description": "Health, connectivity and configuration state",

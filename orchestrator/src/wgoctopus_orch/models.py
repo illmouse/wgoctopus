@@ -176,6 +176,7 @@ class Placement(Base):
     node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
     role: Mapped[str] = mapped_column(String, nullable=False)
     bind_ip: Mapped[str | None] = mapped_column(String)
+    bind_ack_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     weight: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
 
@@ -261,6 +262,11 @@ class NodeObserved(Base):
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     applied_revision: Mapped[int | None] = mapped_column(Integer)
     applied_checksum: Mapped[str | None] = mapped_column(String(64))
+    bind_ack_revision: Mapped[int | None] = mapped_column(Integer)
+    bind_ack_history_id: Mapped[int | None] = mapped_column(ForeignKey("node_revision_history.id", ondelete="SET NULL"))
+    bind_ack_history_checksum: Mapped[str | None] = mapped_column(String(64))
+    bind_ack_agent_checksum: Mapped[str | None] = mapped_column(String(64))
+    bind_ack_map: Mapped[dict | None] = mapped_column(JSON)
     healthy: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text)
     state: Mapped[str | None] = mapped_column(String)

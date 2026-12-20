@@ -13,7 +13,7 @@ from ipaddress import ip_address
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .backend import backend_reason
+from .backend import backend_reason, hop_target
 from .models import HopLink, Instance, Node, NodeObserved, NodeRevision, Placement, Probe
 from .service import validate_endpoint_host
 from .webauth import has_role
@@ -173,7 +173,7 @@ def build_topology_snapshot(
         routes = []
         for link in ingress:
             hop = nodes[link.hop_id]
-            reason = "no_active_placement" if backend is None else backend_reason(backend, hop)
+            reason = "no_active_placement" if backend is None else backend_reason(backend, hop, active.bind_ip)
             if reason is None and backend.kind != "awg":
                 reason = "invalid_backend_kind"
             if reason is None and not (hop.hop_ip and hop.wan_interface):
@@ -188,7 +188,7 @@ def build_topology_snapshot(
                             "observed_at": _utc(observation.observed_at).isoformat(),
                             "freshness": "fresh" if fresh else "stale"}
             routes.append({'ingress_address': _configured_ip(hop.hop_ip),
-                           'backend_address': _configured_ip(backend.backend_ip) if backend else None,
+                           'backend_address': hop_target(backend, active.bind_ip) if backend else None,
                            'forwarding_method': 'dnat_masquerade',
                            'basis': 'configuration', "hop_node_id": hop.id,
                            "backend_node_id": backend.id if backend else None,

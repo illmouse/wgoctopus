@@ -38,7 +38,7 @@ from . import (
     ssh_keys,
     webauth,
 )
-from .backend import hop_link_details
+from .backend import hop_link_details, hop_target
 from .device_stats import format_bytes, handshake_age
 from .i18n import NATIVE_NAMES, pick_language, set_language, t
 from .i18n.en.fleet import (
@@ -57,6 +57,7 @@ from .models import (
     HopLink,
     Instance,
     Node,
+    NodeAddress,
     NodeIdentity,
     NodeObserved,
     Peer,
@@ -1978,6 +1979,25 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         except (ValueError, TypeError):
             return message(request, info, 422, t("py.invalid_port"))
 
+    @app.post("/ui/instances/{instance_id}/placements/{node_id}/bind", include_in_schema=False)
+    async def placement_bind(instance_id: int, node_id: int, request: Request):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = {k: v[0] for k, v in parse_qs((await request.body()).decode("utf-8", "replace"), keep_blank_values=True).items()}
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        try:
+            if "bind_ip" in form:
+                with sessions.begin() as s:
+                    changed = service.set_placement_bind(s, instance_id, node_id, form["bind_ip"] or None, crypto, actor=info.username)
+                    hops = s.scalars(select(HopLink.hop_id).where(HopLink.instance_id == instance_id)).all() if changed else []
+                if changed and kick:
+                    kick(list(set([node_id, *hops])))
+            return Response(status_code=303, headers={**SECURITY_HEADERS, "Location": f"/ui/instances/{instance_id}"})
+        except (ValueError, TypeError) as exc:
+            return message(request, info, 422, str(exc) or t("py.invalid_placement_details"))
+
     @app.post("/ui/instances/{instance_id}/placements", include_in_schema=False)
     async def placement_create(instance_id: int, request: Request):
         info, denied = check(request, "admin", page=False)
@@ -2069,6 +2089,22 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 node_names = {n["id"]: n["name"] for n in all_nodes}
                 access_users = service_users.list_instance_access_users(s, instance_id)
                 access_candidates = service_users.list_users(s)
+            placement_targets = {}
+            for placement in instance["placements"]:
+                node = s.get(Node, placement["node_id"])
+                details = next((n for n in all_nodes if n["id"] == placement["node_id"]), {})
+                placement_targets[placement["node_id"]] = {
+                    "address": hop_target(node, placement.get("bind_ip")),
+                    "source": "bind_ip" if placement.get("bind_ip") is not None else details.get("backend_ip_source", "missing"),
+                }
+            bind_addresses = {}
+            if webauth.has_role(info.role, "admin"):
+                for address in s.scalars(select(NodeAddress)):
+                    try:
+                        service.validate_placement_bind(s, address.node_id, address.address)
+                    except ValueError:
+                        continue
+                    bind_addresses.setdefault(address.node_id, []).append(address.address)
             effective_network = []
             if info.role != "user":
                 active_node = s.get(Node, instance["active_node_id"]) if instance["active_node_id"] else None
@@ -2086,9 +2122,9 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         notice = t("peer.bulk_deleted", count=deleted) if deleted > 0 else None
         return render("instance.html", request, info, instance=instance, peers=peers, total=total, offset=offset, page_size=PEER_PAGE,
                       q=q, status=status, online=online, sort=sort, dir=direction,
-                      effective_network=effective_network,
+                      effective_network=effective_network, bind_addresses=bind_addresses, placement_targets=placement_targets,
                       failover_settings=failover_info() if info.role != "user" else None,
-                      hop_routes=hop_routes, node_backends={n["id"]: n for n in all_nodes},
+                      hop_routes=hop_routes,
                       node_names=node_names, can_operate=webauth.has_role(info.role, "operator"),
                       can_create=webauth.has_role(info.role, "admin"), available_nodes=all_nodes,
                       access_users=access_users, access_candidates=access_candidates, notice=notice,
