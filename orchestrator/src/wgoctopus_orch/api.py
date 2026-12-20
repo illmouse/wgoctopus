@@ -2066,7 +2066,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         r=app.state.reconciler
         if not r: raise HTTPException(503,"reconciler disabled")
         outcome=await r.apply_dangerous(ident)
-        return {"status":outcome.status.value,"error":outcome.error}
+        raise HTTPException(409, {"code": "preview_unavailable", "message": outcome.error})
 
     @app.post("/v1/nodes/rotate-ssh-keys",dependencies=[Depends(auth)])
     async def rotate_ssh_keys():

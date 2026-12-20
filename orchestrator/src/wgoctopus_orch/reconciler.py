@@ -334,9 +334,9 @@ class Reconciler:
         return result
 
     async def apply_dangerous(self, node_id):
-        outcome = await self._one(node_id, allow_dangerous=True)
-        self._event(node_id, "reconcile.dangerous_override", {})
-        return outcome
+        self._event(node_id, "reconcile.dangerous_override_refused", {"code": "preview_unavailable"})
+        return PushOutcome(PushStatus.FAILED, code="preview_unavailable",
+                           error="A live apply preview and bound approval are required before dangerous changes can be applied.")
     def refresh_stats_sync(self, node_ids, timeout=2.5):
         """Request a rate-limited scrape from a synchronous read endpoint."""
         loop = self._loop
