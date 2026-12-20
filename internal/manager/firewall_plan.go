@@ -11,6 +11,7 @@ import (
 
 type firewallStage struct {
 	name    string
+	target  string
 	changes []netsetup.FirewallChange
 }
 type firewallObservation struct {
@@ -48,7 +49,7 @@ func (m *Manager) planFirewall(v state.State, processes []daemon.ProcessSnapshot
 	}
 	result.initial = snapshot
 	result.simulated = snapshot
-	apply := func(name string, changes []netsetup.FirewallChange, err error) bool {
+	apply := func(name, target string, changes []netsetup.FirewallChange, err error) bool {
 		if err != nil {
 			result.reasons = append(result.reasons, name+"_unsupported")
 			return false
@@ -58,7 +59,7 @@ func (m *Manager) planFirewall(v state.State, processes []daemon.ProcessSnapshot
 			result.reasons = append(result.reasons, name+"_simulation_failed")
 			return false
 		}
-		result.stages = append(result.stages, firewallStage{name: name, changes: changes})
+		result.stages = append(result.stages, firewallStage{name: name, target: target, changes: changes})
 		result.simulated = next
 		return true
 	}
@@ -86,13 +87,13 @@ func (m *Manager) planFirewall(v state.State, processes []daemon.ProcessSnapshot
 		}
 	}
 	changes, err := netsetup.PlanIsolationPrepare(result.simulated, specs)
-	if !apply("outer_prepare", changes, err) {
+	if !apply("outer_prepare", "", changes, err) {
 		return result
 	}
 	for _, in := range interfaces {
 		if in.Mode == "client" {
 			p, err := netsetup.PlanFirewallRemove(result.simulated, in.Name)
-			if !apply("client_remove", p.Changes, err) {
+			if !apply("client_remove", in.Name, p.Changes, err) {
 				return result
 			}
 			continue
@@ -113,11 +114,11 @@ func (m *Manager) planFirewall(v state.State, processes []daemon.ProcessSnapshot
 			spec.EgressIface = evidence.Interface
 		}
 		changes, err := netsetup.PlanIsolationPrepare(result.simulated, []netsetup.FirewallSpec{spec})
-		if !apply("server_prepare", changes, err) {
+		if !apply("server_prepare", in.Name, changes, err) {
 			return result
 		}
 		p, err := netsetup.PlanFirewallEnsure(result.simulated, spec)
-		if !apply("server_ensure", p.Changes, err) {
+		if !apply("server_ensure", in.Name, p.Changes, err) {
 			return result
 		}
 	}
@@ -135,14 +136,14 @@ func (m *Manager) planFirewall(v state.State, processes []daemon.ProcessSnapshot
 		}
 		seen[name] = true
 		p, err := netsetup.PlanFirewallRemove(result.simulated, name)
-		if !apply("removed_interface", p.Changes, err) {
+		if !apply("removed_interface", name, p.Changes, err) {
 			return result
 		}
 	}
 	result.beforeFinish = result.simulated
 	result.beforeFinishObserved = true
 	changes, err = netsetup.PlanIsolationFinish(result.simulated, specs)
-	apply("finish", changes, err)
+	apply("finish", "", changes, err)
 	return result
 }
 
