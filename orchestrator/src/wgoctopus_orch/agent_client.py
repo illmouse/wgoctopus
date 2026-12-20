@@ -43,6 +43,11 @@ class AgentClient:
         state = data.get("state", {})
         return data.get("revision", state.get("revision")), data.get("checksum"), state
 
+    async def preview_devices(self, state: dict):
+        response = await self.session.request("POST", "/v1/device-preview", json=state, timeout=self.timeout)
+        response.raise_for_status()
+        return response.json()
+
     async def put_state(self, state: dict, *, allow_dangerous=False):
         try:
             response = await self.session.request(

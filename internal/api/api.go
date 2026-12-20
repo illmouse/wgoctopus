@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/illmouse/wgoctopus/internal/manager"
 	"github.com/illmouse/wgoctopus/internal/state"
 )
 
@@ -70,6 +71,7 @@ func (s *Server) Handler() http.Handler {
 		fmt.Fprintf(w, "wgoctopus_agent_applied_revision %d\n", revision)
 	})
 	m.HandleFunc("/v1/state", s.state)
+	m.HandleFunc("/v1/device-preview", s.devicePreview)
 	return m
 }
 func (s *Server) auth(r *http.Request) bool {
@@ -168,3 +170,48 @@ func dangerousReasons(err error) []string {
 func errorsAs(err error, target any) bool  { return errors.As(err, target) }
 func (s *Server) SetApplied(v state.State) { s.mu.Lock(); s.applied = v; s.mu.Unlock() }
 func Revision(v string) uint64             { n, _ := strconv.ParseUint(v, 10, 64); return n }
+
+// devicePreview is a diagnostic device diff, not a complete apply plan.
+func (s *Server) devicePreview(w http.ResponseWriter, r *http.Request) {
+	if !s.auth(r) {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	var v state.State
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	d.DisallowUnknownFields()
+	if d.Decode(&v) != nil || v.Validate() != nil {
+		http.Error(w, "invalid state", 422)
+		return
+	}
+	if v.Hop != nil && !s.HopEnabled {
+		http.Error(w, "hop disabled", 422)
+		return
+	}
+	planner, ok := s.Applier.(interface {
+		PreviewDevices(state.State) ([]manager.DevicePreview, error)
+	})
+	if !ok {
+		http.Error(w, "device preview unavailable", 501)
+		return
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	applied := s.currentState()
+	if v.Revision <= applied.Revision {
+		http.Error(w, "stale revision", 409)
+		return
+	}
+	plan, err := planner.PreviewDevices(v)
+	if err != nil {
+		http.Error(w, "device preview unavailable", 503)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{"scope": "device_uapi_only", "complete": false, "desired_revision": v.Revision, "applied_revision": applied.Revision, "applied_checksum": applied.Checksum(), "interfaces": plan})
+}

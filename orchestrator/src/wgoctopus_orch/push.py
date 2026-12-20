@@ -31,6 +31,16 @@ class PushOutcome:
     error: str | None = None
 
 
+async def preview_node_devices(session, node_id, *, transport, crypto=None):
+    """Request a live device-only diagnostic; it is not an approval plan."""
+    node = session.get(Node, node_id)
+    if node is None:
+        raise ValueError("unknown node")
+    desired = current_state(session, node_id, crypto or Crypto())
+    async with transport.open(node) as connection:
+        return await AgentClient(connection).preview_devices(desired)
+
+
 async def push_node(session, node_id, *, transport, allow_dangerous=False, crypto=None):
     crypto = crypto or Crypto()
     node = session.get(Node, node_id)

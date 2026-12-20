@@ -2059,6 +2059,22 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if not r: raise HTTPException(503,"reconciler disabled")
         r.kick(ident,force=True); return {"status":"accepted"}
 
+    @app.post("/v1/nodes/{ident}/device-preview")
+    async def device_preview(ident: int, response: Response, actor=Depends(token_admin), s: Session = Depends(db)):
+        from .push import preview_node_devices
+        node = s.get(Node, ident)
+        if not node:
+            raise HTTPException(404, "unknown node")
+        reconciler = app.state.reconciler
+        if not reconciler:
+            raise HTTPException(503, "reconciler disabled")
+        try:
+            result = await preview_node_devices(s, ident, transport=reconciler.transport_factory(node), crypto=cipher)
+        except Exception:
+            raise HTTPException(503, detail={"code": "device_preview_unavailable"}) from None
+        response.headers["Cache-Control"] = "no-store"
+        return result
+
     @app.post("/v1/nodes/{ident}/apply-dangerous",dependencies=[Depends(auth)])
     async def apply_dangerous(ident:int,body:dict,s:Session=Depends(db)):
         if body!={"confirm":True}: raise HTTPException(422,"confirm must be true")
