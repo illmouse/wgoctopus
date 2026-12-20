@@ -34,6 +34,10 @@ func (persistedSnapshot) GoString() string { return "[redacted]" }
 func (m *Manager) snapshotLifecycle() (lifecycleSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.snapshotLifecycleLocked()
+}
+
+func (m *Manager) snapshotLifecycleLocked() (lifecycleSnapshot, error) {
 	supervisor, ok := m.Daemons.(*daemon.Supervisor)
 	if !ok || supervisor == nil {
 		return lifecycleSnapshot{}, errors.New("daemon snapshot unavailable")

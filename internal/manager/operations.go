@@ -35,6 +35,11 @@ type desiredOperation struct {
 	state state.State
 }
 
+func (desiredOperation) String() string    { return "[redacted]" }
+func (desiredOperation) GoString() string  { return "[redacted]" }
+func (desiredOperations) String() string   { return "[redacted]" }
+func (desiredOperations) GoString() string { return "[redacted]" }
+
 func (op desiredOperation) validateKind() error {
 	switch op.kind {
 	case operationIsolationPrepare, operationDaemonEnsure, operationLinkEnsure,

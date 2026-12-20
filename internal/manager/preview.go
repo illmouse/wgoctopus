@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"sort"
@@ -35,6 +36,14 @@ type PeerPreview struct {
 func (m *Manager) PreviewDevices(v state.State) ([]DevicePreview, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	envelope, err := m.collectPlanLocked(v)
+	if err != nil {
+		return nil, err
+	}
+	return envelope.devices, nil
+}
+
+func (m *Manager) previewDevicesLocked(v state.State, observations *[]deviceObservation) ([]DevicePreview, error) {
 	if err := v.Validate(); err != nil {
 		return nil, err
 	}
@@ -50,9 +59,23 @@ func (m *Manager) PreviewDevices(v state.State) ([]DevicePreview, error) {
 		if err != nil {
 			return nil, errors.New("live device unavailable")
 		}
+		// Copy backend-owned maps and slices before retaining an observation.
+		data, err := json.Marshal(live)
+		if err != nil {
+			return nil, errors.New("live device unavailable")
+		}
+		var frozen uapi.Live
+		if err := json.Unmarshal(data, &frozen); err != nil {
+			return nil, errors.New("live device unavailable")
+		}
+		live = frozen
 		plan := reconcile.Plan(in, live)
+		*observations = append(*observations, deviceObservation{name: in.Name, live: live, plan: plan})
 		p := DevicePreview{Interface: in.Name, Fields: map[string]string{}, Peers: []PeerPreview{}, Dangerous: plan.Dangerous}
-		if m.Links != nil {
+		if m.Links == nil {
+			return nil, errors.New("link snapshot unavailable")
+		}
+		{
 			reader, ok := m.Links.(interface {
 				Snapshot(string) (netsetup.LinkSnapshot, error)
 			})
@@ -66,10 +89,12 @@ func (m *Manager) PreviewDevices(v state.State) ([]DevicePreview, error) {
 			p.Link = &link
 		}
 		for k, value := range plan.Ops.Fields {
-			if k == "private_key" || k == "header_protection_key" || (len(k) == 2 && k[0] == 'i') {
-				value = "[redacted]"
+			switch k {
+			case "private_key", "header_protection_key", "i1", "i2", "i3", "i4", "i5":
+				p.Fields[k] = "[redacted]"
+			case "listen_port", "jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4", "content_padding_addition", "rekey_after_time", "rekey_timeout", "reject_after_time", "keepalive_timeout", "max_handshake_attempts", "random_trailers", "disable_cookies":
+				p.Fields[k] = value
 			}
-			p.Fields[k] = value
 		}
 		for _, peer := range plan.Ops.Peers {
 			p.Peers = append(p.Peers, PeerPreview{PublicKey: peer.PublicKey, Remove: peer.Remove, UpdateOnly: peer.UpdateOnly, PresharedKeyChanged: peer.PresharedKey != nil, Endpoint: peer.Endpoint, PersistentKeepalive: peer.PersistentKeepalive, ReplaceAllowedIPs: peer.ReplaceAllowedIPs, AllowedIPs: peer.AllowedIPs})
