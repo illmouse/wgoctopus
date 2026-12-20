@@ -31,6 +31,33 @@ class PushOutcome:
     error: str | None = None
 
 
+async def preview_node_plan(session, node_id, *, transport, crypto=None):
+    node = session.get(Node, node_id)
+    if node is None:
+        raise ValueError("unknown node")
+    crypto = crypto or Crypto()
+    desired = current_state(session, node_id, crypto)
+    address = (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port, node.mgmt_mode)
+    async with transport.open(node) as connection:
+        identity = connection.diagnostic_identity()
+        try:
+            plan = await AgentClient(connection).preview_plan(desired)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 409:
+                raise PreviewContextChanged() from None
+            raise
+    session.expire_all()
+    node = session.get(Node, node_id)
+    if (node is None or address != (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port, node.mgmt_mode)
+            or desired != current_state(session, node_id, crypto)):
+        raise PreviewContextChanged()
+    return plan, identity
+
+
+class PreviewContextChanged(Exception):
+    pass
+
+
 async def preview_node_devices(session, node_id, *, transport, crypto=None):
     """Request a live device-only diagnostic; it is not an approval plan."""
     node = session.get(Node, node_id)

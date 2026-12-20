@@ -2061,6 +2061,32 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if not r: raise HTTPException(503,"reconciler disabled")
         r.kick(ident,force=True); return {"status":"accepted"}
 
+    @app.post("/v1/nodes/{ident}/plan-diagnostic")
+    async def plan_diagnostic(ident: int, response: Response, actor=Depends(token_admin), s: Session = Depends(db)):
+        from .push import PreviewContextChanged, preview_node_plan
+        node = s.get(Node, ident)
+        if not node:
+            raise HTTPException(404, "unknown node")
+        reconciler = app.state.reconciler
+        if not reconciler:
+            raise HTTPException(503, "reconciler disabled")
+        try:
+            plan, identity = await preview_node_plan(s, ident, transport=reconciler.transport_factory(node), crypto=cipher)
+        except PreviewContextChanged:
+            raise HTTPException(409, detail={"code": "preview_stale"}) from None
+        except Exception:
+            raise HTTPException(503, detail={"code": "preview_unavailable"}) from None
+        response.headers["Cache-Control"] = "no-store"
+        return {"status": "preview_unavailable", "approval_available": False,
+                "node_id": ident, "actor": actor, "connection": identity, "diagnostic": plan}
+
+    @app.post("/v1/nodes/{ident}/dangerous-approval")
+    async def dangerous_approval(ident: int, actor=Depends(token_admin), s: Session = Depends(db)):
+        if not s.get(Node, ident):
+            raise HTTPException(404, "unknown node")
+        raise HTTPException(409, detail={"code": "preview_unavailable",
+                                         "message": "Verified execution is unavailable"})
+
     @app.post("/v1/nodes/{ident}/device-preview")
     async def device_preview(ident: int, response: Response, actor=Depends(token_admin), s: Session = Depends(db)):
         from .push import preview_node_devices

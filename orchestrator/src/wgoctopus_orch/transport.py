@@ -52,6 +52,9 @@ class AgentSession:
     def __init__(self, client):
         self._client = client
 
+    def diagnostic_identity(self):
+        return {"transport": "unverified", "host_key_fingerprint": None, "peer_address": None}
+
     async def request(self, method, path, *, json=None, params=None, timeout=30):
         return await self._client.request(method, path, json=json, params=params, timeout=timeout)
 
@@ -67,6 +70,13 @@ class _PooledSession(AgentSession):
     def __init__(self, client, pool, entry):
         super().__init__(client)
         self._pool, self._entry = pool, entry
+
+    def diagnostic_identity(self):
+        key = self._entry.conn.get_server_host_key()
+        peer = self._entry.conn.get_extra_info("peername")
+        return {"transport": "ssh",
+                "host_key_fingerprint": key.get_fingerprint() if key else None,
+                "peer_address": list(peer[:2]) if peer else None}
 
     async def request(self, method, path, **kwargs):
         try:

@@ -72,6 +72,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	m.HandleFunc("/v1/state", s.state)
 	m.HandleFunc("/v1/device-preview", s.devicePreview)
+	m.HandleFunc("/v1/plan-diagnostic", s.planDiagnostic)
 	return m
 }
 func (s *Server) auth(r *http.Request) bool {
@@ -171,7 +172,50 @@ func errorsAs(err error, target any) bool  { return errors.As(err, target) }
 func (s *Server) SetApplied(v state.State) { s.mu.Lock(); s.applied = v; s.mu.Unlock() }
 func Revision(v string) uint64             { n, _ := strconv.ParseUint(v, 10, 64); return n }
 
-// devicePreview is a diagnostic device diff, not a complete apply plan.
+// planDiagnostic exposes a non-executable description of the collected envelope.
+func (s *Server) planDiagnostic(w http.ResponseWriter, r *http.Request) {
+	if !s.auth(r) {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	var v state.State
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	d.DisallowUnknownFields()
+	if d.Decode(&v) != nil || v.Validate() != nil {
+		http.Error(w, "invalid state", 422)
+		return
+	}
+	if v.Hop != nil && !s.HopEnabled {
+		http.Error(w, "hop disabled", 422)
+		return
+	}
+	planner, ok := s.Applier.(interface {
+		PreviewPlan(state.State) (manager.PlanDiagnostic, error)
+	})
+	if !ok {
+		http.Error(w, "plan diagnostic unavailable", 501)
+		return
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if v.Revision <= s.currentState().Revision {
+		http.Error(w, "stale revision", 409)
+		return
+	}
+	plan, err := planner.PreviewPlan(v)
+	if err != nil {
+		http.Error(w, "plan diagnostic unavailable", 503)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(plan)
+}
+
 func (s *Server) devicePreview(w http.ResponseWriter, r *http.Request) {
 	if !s.auth(r) {
 		http.Error(w, "unauthorized", 401)
