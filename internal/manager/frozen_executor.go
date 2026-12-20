@@ -60,12 +60,17 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 	if err != nil || !reflect.DeepEqual(persisted, e.lifecycle.persisted) {
 		return errors.New("stale store")
 	}
+	linkCovered := false
 	for _, op := range e.sequence {
 		if op.kind == frozenLink {
+			linkCovered = true
 			if err := m.preflightLink(e, op); err != nil {
 				return err
 			}
 		}
+	}
+	if m.Links != nil && !linkCovered {
+		return errors.New("configured link backend has no frozen coverage")
 	}
 	devices := make(map[string]uapi.Device, len(e.observations))
 	for _, observation := range e.observations {
