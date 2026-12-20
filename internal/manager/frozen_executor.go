@@ -1,6 +1,9 @@
 package manager
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"path/filepath"
@@ -47,6 +50,9 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 	if !ok {
 		return errors.New("store snapshot unavailable")
 	}
+	if err := validateStoreEffect(e, fileStore); err != nil {
+		return err
+	}
 	persisted, err := fileStore.snapshot()
 	if err != nil || !reflect.DeepEqual(persisted, e.lifecycle.persisted) {
 		return errors.New("stale store")
@@ -74,7 +80,7 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 			}
 		}
 	}
-	if err := m.Store.Save(e.desired); err != nil {
+	if err := fileStore.Store.SaveSerialized(e.storeEffect.content); err != nil {
 		m.recordFrozenFailure("store")
 		return err
 	}
@@ -84,6 +90,26 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 	m.appliedRevision = int64(e.desired.Revision)
 	m.checksum = e.desiredChecksum
 	m.stateMu.Unlock()
+	return nil
+}
+
+func validateStoreEffect(e planEnvelope, s FileStore) error {
+	effect := e.storeEffect
+	persisted := e.lifecycle.persisted
+	invalid := errors.New("invalid frozen store effect")
+	if s.Store.Dir == "" || effect.path != filepath.Join(s.Store.Dir, "state.json") ||
+		effect.directoryMode != 0700 || effect.fileMode != 0600 ||
+		effect.existed != persisted.exists || effect.version != persisted.version {
+		return invalid
+	}
+	content, err := json.Marshal(e.desired)
+	if err != nil || e.desired.Validate() != nil || !bytes.Equal(content, effect.content) {
+		return invalid
+	}
+	changed := !persisted.exists || sha256.Sum256(effect.content) != persisted.version
+	if effect.contentChanged != changed {
+		return invalid
+	}
 	return nil
 }
 

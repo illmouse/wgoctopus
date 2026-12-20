@@ -18,6 +18,25 @@ func (s Store) Save(v state.State) error {
 	if e != nil {
 		return e
 	}
+	return s.writeBytes(b)
+}
+
+// SaveSerialized writes validated state bytes without re-encoding them.
+func (s Store) SaveSerialized(b []byte) error {
+	var v state.State
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	if err := v.Validate(); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(s.Dir, 0700); err != nil {
+		return err
+	}
+	return s.writeBytes(b)
+}
+
+func (s Store) writeBytes(b []byte) error {
 	f, e := os.CreateTemp(s.Dir, ".state-*")
 	if e != nil {
 		return e
