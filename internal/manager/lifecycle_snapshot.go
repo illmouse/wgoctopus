@@ -24,6 +24,11 @@ type persistedSnapshot struct {
 	desired state.State
 }
 
+func (lifecycleSnapshot) String() string   { return "[redacted]" }
+func (lifecycleSnapshot) GoString() string { return "[redacted]" }
+func (persistedSnapshot) String() string   { return "[redacted]" }
+func (persistedSnapshot) GoString() string { return "[redacted]" }
+
 // snapshotLifecycle serializes with manager mutations; external writers and
 // supervisor restarts can change state immediately after observation.
 func (m *Manager) snapshotLifecycle() (lifecycleSnapshot, error) {
@@ -59,6 +64,9 @@ func (s FileStore) snapshot() (persistedSnapshot, error) {
 	}
 	var desired state.State
 	if err := json.Unmarshal(data, &desired); err != nil {
+		return persistedSnapshot{}, errors.New("store snapshot unavailable")
+	}
+	if err := desired.Validate(); err != nil {
 		return persistedSnapshot{}, errors.New("store snapshot unavailable")
 	}
 	return persistedSnapshot{exists: true, version: sha256.Sum256(data), desired: desired}, nil

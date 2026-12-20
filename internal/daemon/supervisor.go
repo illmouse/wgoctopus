@@ -68,7 +68,13 @@ type entry struct {
 }
 
 type execRunner struct{}
-type execProcess struct{ cmd *exec.Cmd }
+type execProcess struct {
+	cmd           *exec.Cmd
+	startTicks    uint64
+	procDir       *os.File
+	observationMu sync.Mutex
+	reaped        bool
+}
 
 func (execRunner) Start(name string, args, env []string) (Process, error) {
 	c := exec.Command(name, args...)
@@ -76,9 +82,25 @@ func (execRunner) Start(name string, args, env []string) (Process, error) {
 	if err := c.Start(); err != nil {
 		return nil, err
 	}
-	return &execProcess{c}, nil
+	// The child cannot be reaped before the monitor calls Wait.
+	procDir, _ := os.Open(fmt.Sprintf("/proc/%d", c.Process.Pid))
+	var ticks uint64
+	if procDir != nil {
+		ticks, _, _ = processStat(procDir)
+	}
+	return &execProcess{cmd: c, startTicks: ticks, procDir: procDir}, nil
 }
-func (p *execProcess) Wait() error              { return p.cmd.Wait() }
+func (p *execProcess) Wait() error {
+	err := p.cmd.Wait()
+	p.observationMu.Lock()
+	p.reaped = true
+	if p.procDir != nil {
+		_ = p.procDir.Close()
+		p.procDir = nil
+	}
+	p.observationMu.Unlock()
+	return err
+}
 func (p *execProcess) Signal(s os.Signal) error { return p.cmd.Process.Signal(s) }
 func (p *execProcess) Kill() error              { return p.cmd.Process.Kill() }
 
