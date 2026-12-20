@@ -13,15 +13,15 @@ import (
 	"github.com/illmouse/wgoctopus/internal/state"
 )
 
-// hopPlan is observational and cannot authorize execution.
-type hopPlan struct {
+// Plan is observational and cannot authorize execution.
+type Plan struct {
 	Complete  bool
 	IPTables  [][]string
-	Conntrack []hopConntrackIntent
+	Conntrack []ConntrackIntent
 }
 
 // Membership is dynamic; this is a nonexecutable deletion predicate.
-type hopConntrackIntent struct {
+type ConntrackIntent struct {
 	Executable              bool
 	Protocol                string
 	OriginalDestination     string
@@ -32,8 +32,8 @@ type planChain struct{ table, name, hook string }
 
 var planChains = []planChain{{"nat", dnatChain, "PREROUTING"}, {"nat", snatChain, "POSTROUTING"}, {"filter", fwdChain, "FORWARD"}}
 
-func planHop(s Snapshot, h *state.Hop) (hopPlan, error) {
-	var plan hopPlan
+func PlanSnapshot(s Snapshot, h *state.Hop) (Plan, error) {
+	var plan Plan
 	tables := map[string]netsetup.FirewallTable{"nat": s.IPv4NAT, "filter": s.IPv4Filter}
 	if h != nil {
 		ip, err := netip.ParseAddr(h.HopIP)
@@ -69,23 +69,23 @@ func planHop(s Snapshot, h *state.Hop) (hopPlan, error) {
 	for _, c := range planChains {
 		t := tables[c.table]
 		if t.Chains == nil || t.Policies[c.hook] == "" {
-			return hopPlan{}, fmt.Errorf("missing %s table or %s hook", c.table, c.hook)
+			return Plan{}, fmt.Errorf("missing %s table or %s hook", c.table, c.hook)
 		}
 		if _, ok := t.Chains[c.hook]; !ok {
-			return hopPlan{}, fmt.Errorf("missing hook chain %s", c.hook)
+			return Plan{}, fmt.Errorf("missing hook chain %s", c.hook)
 		}
 		if _, ok := t.Policies[c.name]; ok {
-			return hopPlan{}, fmt.Errorf("owned chain %s is a builtin", c.name)
+			return Plan{}, fmt.Errorf("owned chain %s is a builtin", c.name)
 		}
 		for chain, rules := range t.Chains {
 			for _, fields := range rules {
 				if len(fields) < 3 || fields[0] != "-A" || fields[1] != chain {
-					return hopPlan{}, fmt.Errorf("malformed rule in %s", chain)
+					return Plan{}, fmt.Errorf("malformed rule in %s", chain)
 				}
 				for i := 2; i < len(fields); i++ {
 					if fields[i] == c.name {
 						if chain != c.hook || i != len(fields)-1 || i < 3 || fields[i-1] != "-j" || !knownPlanJump(c, fields[2:]) {
-							return hopPlan{}, fmt.Errorf("ambiguous reference to %s", c.name)
+							return Plan{}, fmt.Errorf("ambiguous reference to %s", c.name)
 						}
 						hooks[c.name] = append(hooks[c.name], append([]string(nil), fields[2:]...))
 					}
@@ -96,7 +96,7 @@ func planHop(s Snapshot, h *state.Hop) (hopPlan, error) {
 			spec := append([]string(nil), fields[2:]...)
 			port, ok := ownedPlanRule(c, spec)
 			if !ok {
-				return hopPlan{}, fmt.Errorf("unsupported rule in %s", c.name)
+				return Plan{}, fmt.Errorf("unsupported rule in %s", c.name)
 			}
 			old[port] = append(old[port], rule{c.table, c.name, spec})
 		}
@@ -109,6 +109,7 @@ func planHop(s Snapshot, h *state.Hop) (hopPlan, error) {
 			}
 		}
 	}
+	var missingHooks []rule
 	for _, c := range planChains {
 		var desired []string
 		if h != nil {
@@ -121,16 +122,15 @@ func planHop(s Snapshot, h *state.Hop) (hopPlan, error) {
 		seen := false
 		for _, spec := range hooks[c.name] {
 			if desired != nil && equalPlanSpec(spec, desired) {
-				if seen {
-					return hopPlan{}, fmt.Errorf("duplicate desired hook for %s", c.name)
+				if !seen {
+					seen = true
+					continue
 				}
-				seen = true
-				continue
 			}
 			emit(append([]string{"-t", c.table, "-D", c.hook}, spec...)...)
 		}
 		if desired != nil && !seen {
-			emit(append([]string{"-t", c.table, "-I", c.hook, "1"}, desired...)...)
+			missingHooks = append(missingHooks, rule{c.table, c.hook, desired})
 		}
 	}
 	ports := map[int]bool{}
@@ -146,6 +146,9 @@ func planHop(s Snapshot, h *state.Hop) (hopPlan, error) {
 	}
 	sort.Ints(ordered)
 	for _, p := range ordered {
+		if h == nil {
+			continue
+		}
 		if equalPlanRules(old[p], wanted[p]) {
 			continue
 		}
@@ -160,22 +163,28 @@ func planHop(s Snapshot, h *state.Hop) (hopPlan, error) {
 			if h != nil {
 				ip = h.HopIP
 			}
-			if ip == "" {
-				return hopPlan{}, fmt.Errorf("cannot describe conntrack deletion: previous hop IP unknown")
-			}
 			if ip != "" {
 				parsed, err := netip.ParseAddr(ip)
 				if err != nil || !parsed.Is4() {
-					return hopPlan{}, fmt.Errorf("invalid previous hop address")
+					return Plan{}, fmt.Errorf("invalid previous hop address")
 				}
-				plan.Conntrack = append(plan.Conntrack, hopConntrackIntent{Protocol: "udp", OriginalDestination: ip, OriginalDestinationPort: p})
+				plan.Conntrack = append(plan.Conntrack, ConntrackIntent{Protocol: "udp", OriginalDestination: ip, OriginalDestinationPort: p})
 			}
 		}
+	}
+	for _, j := range missingHooks {
+		emit(append([]string{"-t", j.table, "-I", j.chain, "1"}, j.spec...)...)
 	}
 	if h == nil {
 		for _, c := range planChains {
 			if _, ok := tables[c.table].Chains[c.name]; ok {
+				emit("-t", c.table, "-F", c.name)
 				emit("-t", c.table, "-X", c.name)
+			}
+		}
+		if s.ConntrackEnabled && s.LastHopIP != "" {
+			for _, p := range ordered {
+				plan.Conntrack = append(plan.Conntrack, ConntrackIntent{Protocol: "udp", OriginalDestination: s.LastHopIP, OriginalDestinationPort: p})
 			}
 		}
 	}
@@ -200,7 +209,7 @@ func normalizePlanSpec(spec []string) []string {
 	return out
 }
 func equalPlanSpec(a, b []string) bool {
-	return strings.Join(normalizePlanSpec(a), "\n") == strings.Join(normalizePlanSpec(b), "\n")
+	return strings.Join(a, " ") == strings.Join(b, " ")
 }
 func equalPlanRules(a, b []rule) bool {
 	if len(a) != len(b) {

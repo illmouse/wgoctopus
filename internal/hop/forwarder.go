@@ -32,6 +32,7 @@ type Deps struct {
 
 type Forwarder struct {
 	deps                                                     Deps
+	standardPlanning                                         bool
 	mu                                                       sync.Mutex
 	lastHopIP                                                string
 	lastRoutes                                               map[int]bool
@@ -47,6 +48,7 @@ type Result struct {
 type Stats struct{ FlushedTotal, FlushErrorsTotal, ApplyErrorsTotal, Routes int64 }
 
 func New(deps Deps) *Forwarder {
+	standardPlanning := deps.Runner == nil && (deps.Path == "" || deps.Path == "iptables") && deps.IPForwardReader == nil && deps.AddrChecker == nil
 	if deps.Runner == nil {
 		deps.Runner = netsetup.NewCommandExecutor(deps.Path)
 	}
@@ -56,7 +58,7 @@ func New(deps Deps) *Forwarder {
 	if deps.AddrChecker == nil {
 		deps.AddrChecker = hasAddress
 	}
-	return &Forwarder{deps: deps}
+	return &Forwarder{deps: deps, standardPlanning: standardPlanning}
 }
 
 func readIPForward() (bool, error) {

@@ -11,8 +11,6 @@ import (
 
 	"github.com/illmouse/wgoctopus/internal/netsetup"
 	"github.com/illmouse/wgoctopus/internal/state"
-	"github.com/vishvananda/netlink"
-	"golang.org/x/sys/unix"
 )
 
 // Snapshot is an observational, non-executable snapshot of hop inputs.
@@ -28,17 +26,19 @@ type Snapshot struct {
 	Addresses           []string
 	LastHopIP           string
 	ConntrackEnabled    bool
-	ConntrackFlows      []*netlink.ConntrackFlow
 }
 
 // Snapshot reads full IPv4 tables, forwarding, interface addresses, the
-// previous hop IP and IPv4 conntrack. It is not a plan and is disconnected
-// from apply. Custom sysctl and address dependencies are not represented.
+// previous hop IP and conntrack backend availability. Conntrack membership is
+// not enumerated; custom runner, sysctl and address dependencies are rejected.
 func (f *Forwarder) Snapshot(ctx context.Context, h *state.Hop) (Snapshot, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return Snapshot{}, err
+	}
+	if !f.standardPlanning {
+		return Snapshot{}, fmt.Errorf("unsupported hop backend dependencies")
 	}
 	firewall, err := (netsetup.IPTables{Exec: f.deps.Runner}).FirewallSnapshot()
 	if err != nil {
@@ -72,10 +72,6 @@ func (f *Forwarder) Snapshot(ctx context.Context, h *state.Hop) (Snapshot, error
 	case nil:
 	case NetlinkConntrack, *NetlinkConntrack:
 		s.ConntrackEnabled = true
-		s.ConntrackFlows, err = netlink.ConntrackTableList(netlink.ConntrackTable, unix.AF_INET)
-		if err != nil {
-			return Snapshot{}, fmt.Errorf("read IPv4 conntrack: %w", err)
-		}
 	default:
 		return Snapshot{}, fmt.Errorf("unsupported hop conntrack dependency")
 	}

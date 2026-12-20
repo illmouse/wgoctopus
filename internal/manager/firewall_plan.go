@@ -21,6 +21,8 @@ type firewallObservation struct {
 	egress                   []firewallEgressEvidence
 	cleanupOwned             []string
 	cleanupInventoryObserved bool
+	beforeFinish             netsetup.FirewallSnapshot
+	beforeFinishObserved     bool
 }
 
 type firewallEgressEvidence struct {
@@ -137,6 +139,8 @@ func (m *Manager) planFirewall(v state.State, processes []daemon.ProcessSnapshot
 			return result
 		}
 	}
+	result.beforeFinish = result.simulated
+	result.beforeFinishObserved = true
 	changes, err = netsetup.PlanIsolationFinish(result.simulated, specs)
 	apply("finish", changes, err)
 	return result
