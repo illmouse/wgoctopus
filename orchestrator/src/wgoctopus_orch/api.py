@@ -89,6 +89,7 @@ from .models import (
 from .peer_visibility import ordinary_peer
 from .provision import ProvisionError, ProvisionRunner, validate_options
 from .pull_server import PullServer
+from .dangerous_approvals import DangerousApprovalStore
 from .reconciler import build_reconciler
 from .renderer import active_placement, probe_iface_name
 from .revision_history import (
@@ -682,6 +683,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     app.state.crypto = cipher
     app.state.key_info = getattr(cipher, "info", None)
     app.state.reconciler = reconciler
+    app.state.dangerous_approvals = DangerousApprovalStore()
     app.state.alerts = alerts
     app.state.telegram_bot = bot
     app.state.pull_server = pull_server
