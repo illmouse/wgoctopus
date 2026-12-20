@@ -14,7 +14,7 @@ from .crypto import Crypto
 from .ssh_pool import SshPool
 
 
-def host_key_client(node, settings):
+def host_key_client(node, settings, *, on_accept=None):
     """Build the same strict-known-hosts/TOFU verifier for SSH clients."""
     known_hosts = settings.ssh_known_hosts or str(Path.home() / ".ssh" / "known_hosts")
     known_path = Path(known_hosts)
@@ -44,7 +44,10 @@ def host_key_client(node, settings):
 
     class HostKeyClient(asyncssh.SSHClient):
         def validate_host_public_key(self, host, addr, port, key):
-            return validate(host, addr, port, key)
+            accepted = validate(host, addr, port, key)
+            if accepted and on_accept is not None:
+                on_accept(key.get_fingerprint())
+            return accepted
     return HostKeyClient
 
 
@@ -54,6 +57,9 @@ class AgentSession:
 
     def diagnostic_identity(self):
         return {"transport": "unverified", "host_key_fingerprint": None, "peer_address": None}
+
+    def verified_identity_receipt(self):
+        return None
 
     def diagnostic_connection_current(self):
         return True
@@ -73,6 +79,11 @@ class _PooledSession(AgentSession):
     def __init__(self, client, pool, entry):
         super().__init__(client)
         self._pool, self._entry = pool, entry
+
+    def verified_identity_receipt(self):
+        if not self.diagnostic_connection_current():
+            return None
+        return self._entry.identity_receipt
 
     def diagnostic_identity(self):
         key = self._entry.conn.get_server_host_key()

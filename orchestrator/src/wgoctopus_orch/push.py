@@ -1,5 +1,7 @@
 """Single-node, one-shot desired-state delivery (retry belongs to reconciliation)."""
 
+import hashlib
+import json
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -31,7 +33,21 @@ class PushOutcome:
     error: str | None = None
 
 
-async def preview_node_plan(session, node_id, *, transport, crypto=None):
+@dataclass(frozen=True)
+class DiagnosticContext:
+    actor: str
+    node_id: int
+    address: tuple
+    desired_revision: int
+    desired_checksum: str
+    observed_revision: int
+    observed_checksum: str
+    connection_generation: str
+    host_key_fingerprint: str
+    diagnostic_digest: str
+
+
+async def preview_node_plan(session, node_id, *, actor, transport, crypto=None):
     node = session.get(Node, node_id)
     if node is None:
         raise ValueError("unknown node")
@@ -40,6 +56,7 @@ async def preview_node_plan(session, node_id, *, transport, crypto=None):
     address = (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port, node.mgmt_mode)
     async with transport.open(node) as connection:
         identity = connection.diagnostic_identity()
+        receipt = connection.verified_identity_receipt()
         if not connection.diagnostic_connection_current():
             raise PreviewContextChanged()
         try:
@@ -49,14 +66,26 @@ async def preview_node_plan(session, node_id, *, transport, crypto=None):
                 raise PreviewContextChanged() from None
             raise
         if (not connection.diagnostic_connection_current() or
-                identity != connection.diagnostic_identity()):
+                identity != connection.diagnostic_identity() or
+                receipt != connection.verified_identity_receipt()):
             raise PreviewContextChanged()
     session.expire_all()
     node = session.get(Node, node_id)
     if (node is None or address != (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port, node.mgmt_mode)
             or desired != current_state(session, node_id, crypto)):
         raise PreviewContextChanged()
-    return plan, identity
+    if plan.get("desired_revision") != desired.get("revision"):
+        raise PreviewContextChanged()
+    context = None
+    if receipt is not None:
+        if receipt.node_key != node_id or receipt.address != address or not connection.diagnostic_connection_current():
+            raise PreviewContextChanged()
+        diagnostic_json = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        context = DiagnosticContext(actor, node_id, address, desired["revision"],
+                                    plan["desired_checksum"], plan["observed_revision"],
+                                    plan["observed_checksum"], receipt.generation,
+                                    receipt.host_key_fingerprint, hashlib.sha256(diagnostic_json).hexdigest())
+    return plan, identity, context
 
 
 class PreviewContextChanged(Exception):

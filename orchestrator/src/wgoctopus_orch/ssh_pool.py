@@ -33,6 +33,7 @@ import contextlib
 import logging
 import os
 import random
+import secrets
 import time
 from dataclasses import dataclass, field
 
@@ -72,6 +73,15 @@ class SshNodeState:
     backoff_until: float | None = None  # pool clock; internal
 
 
+@dataclass(frozen=True)
+class VerifiedSshReceipt:
+    node_key: object
+    address: tuple
+    peer_address: tuple
+    host_key_fingerprint: str
+    generation: str
+
+
 @dataclass(eq=False)
 class SshEntry:
     key: object
@@ -81,6 +91,7 @@ class SshEntry:
     agent_port: int
     fingerprint: tuple
     check: asyncio.Future | None = field(default=None, repr=False)
+    identity_receipt: VerifiedSshReceipt | None = field(default=None, repr=False)
 
 
 class SshPool:
@@ -182,6 +193,7 @@ class SshPool:
                 log.warning("SSH connect to node %s failed (%s); backing off %.0fs", key, type(exc).__name__, delay)
                 raise
             entry = SshEntry(key, conn, listener, listener.get_port(), node.agent_port, fingerprint)
+            entry.identity_receipt = getattr(conn, "_wgoctopus_identity_receipt", None)
             self._entries[key] = entry
             now = self.wall()
             state.state, state.connected_since, state.last_ok_at = "connected", now, now
@@ -199,16 +211,23 @@ class SshPool:
         client_keys = [resolved.key] if resolved else None
         if not client_keys and not password_enc:
             raise ValueError("node SSH key or WGOCTOPUS_SSH_KEY_FILE is required")
+        accepted_keys = []
         conn = await asyncssh.connect(
             node.ssh_host, port=node.ssh_port, username=node.ssh_user,
             client_keys=client_keys,
             password=crypto.decrypt(password_enc) if password_enc else None,
-            known_hosts=(), client_factory=host_key_client(node, settings),
+            known_hosts=(), client_factory=host_key_client(node, settings, on_accept=accepted_keys.append),
             connect_timeout=settings.ssh_connect_timeout,
             keepalive_interval=settings.ssh_keepalive_interval,
             keepalive_count_max=settings.ssh_keepalive_count,
         )
         try:
+            key = conn.get_server_host_key()
+            peer = conn.get_extra_info("peername")
+            if key and peer and accepted_keys and accepted_keys[-1] == key.get_fingerprint():
+                conn._wgoctopus_identity_receipt = VerifiedSshReceipt(
+                    self.key_for(node), (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port, node.mgmt_mode),
+                    tuple(peer[:2]), key.get_fingerprint(), secrets.token_urlsafe(24))
             listener = await conn.forward_local_port("127.0.0.1", 0, "127.0.0.1", node.agent_port)
         except BaseException:
             conn.abort()

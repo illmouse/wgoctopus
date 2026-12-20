@@ -2071,7 +2071,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if not reconciler:
             raise HTTPException(503, "reconciler disabled")
         try:
-            plan, identity = await preview_node_plan(s, ident, transport=reconciler.transport_factory(node), crypto=cipher)
+            plan, identity, context = await preview_node_plan(s, ident, actor=actor, transport=reconciler.transport_factory(node), crypto=cipher)
         except PreviewContextChanged:
             raise HTTPException(409, detail={"code": "preview_stale"}) from None
         except Exception:
