@@ -17,9 +17,10 @@ func (deviceObservation) String() string   { return "[redacted]" }
 func (deviceObservation) GoString() string { return "[redacted]" }
 
 type planDomain struct {
-	domain   string
-	complete bool
-	reasons  []string
+	domain         string
+	complete       bool
+	reasons        []string
+	plannedEffects []string
 }
 
 // planEnvelope owns secret-bearing inputs and is not executable.
@@ -33,6 +34,8 @@ type planEnvelope struct {
 	intents         desiredOperations
 	devices         []DevicePreview
 	observations    []deviceObservation
+	daemonEffects   []daemonEffect
+	storeEffect     storeEffect
 	domains         []planDomain
 	authoritative   bool
 }
@@ -65,6 +68,12 @@ func (m *Manager) collectPlanLocked(v state.State) (planEnvelope, error) {
 	if err != nil {
 		return planEnvelope{}, errors.New("lifecycle snapshot unavailable")
 	}
+	fileStore := m.Store.(FileStore) // snapshotLifecycleLocked verified this concrete type.
+	storeEffect, err := planStoreEffect(v, lifecycle.persisted, fileStore.Store.Dir)
+	if err != nil {
+		return planEnvelope{}, errors.New("store effect unavailable")
+	}
+	daemonEffects := planDaemonEffects(v, lifecycle.processes)
 	var observations []deviceObservation
 	devices, err := m.previewDevicesLocked(v, &observations)
 	if err != nil {
@@ -74,10 +83,10 @@ func (m *Manager) collectPlanLocked(v state.State) (planEnvelope, error) {
 	if before != after {
 		return planEnvelope{}, errors.New("manager state changed during planning")
 	}
-	e := planEnvelope{desired: v, desiredRevision: uint64(v.Revision), desiredChecksum: v.Checksum(), appliedRevision: before.revision, appliedChecksum: before.checksum, lifecycle: lifecycle, intents: intents, devices: devices, observations: observations}
+	e := planEnvelope{desired: v, desiredRevision: uint64(v.Revision), desiredChecksum: v.Checksum(), appliedRevision: before.revision, appliedChecksum: before.checksum, lifecycle: lifecycle, intents: intents, devices: devices, observations: observations, daemonEffects: daemonEffects, storeEffect: storeEffect}
 	e.domains = []planDomain{
-		{domain: "daemon", reasons: []string{"readiness_unknown", "removal_inventory_incomplete"}},
-		{domain: "store", reasons: []string{"save_effect_not_planned"}},
+		{domain: "daemon", plannedEffects: []string{"ensure_calls", "managed_start_needed", "managed_removal_candidates"}, reasons: []string{"readiness_unknown", "unmanaged_socket_device_unknown", "removal_inventory_incomplete"}},
+		{domain: "store", plannedEffects: []string{"save_bytes_and_modes"}, reasons: []string{"filesystem_metadata_unobserved", "external_state_not_atomic"}},
 		{domain: "uapi", reasons: []string{"removed_devices_not_observed", "external_state_not_atomic"}},
 		{domain: "link", reasons: []string{"link_effects_not_planned", "removal_inventory_incomplete"}},
 		{domain: "firewall", reasons: []string{"effects_not_composed"}},
