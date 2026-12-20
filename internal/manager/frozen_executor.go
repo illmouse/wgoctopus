@@ -27,6 +27,9 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 	if m.frozenPartial {
 		return errors.New("previous frozen execution has uncertain effects")
 	}
+	if err := validateFrozenSequence(e); err != nil {
+		return err
+	}
 	// This primitive cannot stand in for the side effects of configured managers.
 	if m.Daemons != nil || m.Links != nil || m.Firewall != nil || m.Router != nil || m.Hop != nil {
 		return errors.New("unsupported manager effects")

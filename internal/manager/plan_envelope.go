@@ -25,6 +25,7 @@ type planDomain struct {
 
 // planEnvelope owns secret-bearing inputs and is not executable.
 type planEnvelope struct {
+	sequence        []frozenOperation
 	desired         state.State
 	desiredRevision uint64
 	desiredChecksum string
@@ -92,6 +93,7 @@ func (m *Manager) collectPlanLocked(v state.State) (planEnvelope, error) {
 		return planEnvelope{}, errors.New("manager state changed during planning")
 	}
 	e := planEnvelope{desired: v, desiredRevision: uint64(v.Revision), desiredChecksum: v.Checksum(), appliedRevision: before.revision, appliedChecksum: before.checksum, lifecycle: lifecycle, intents: intents, devices: devices, observations: observations, daemonEffects: daemonEffects, storeEffect: storeEffect, firewall: firewall, links: links, routing: routing, hop: hop}
+	e.sequence = buildFrozenSequence(e)
 	e.domains = []planDomain{
 		{domain: "daemon", plannedEffects: []string{"ensure_calls", "managed_start_needed", "managed_removal_candidates"}, reasons: []string{"readiness_unknown", "unmanaged_socket_device_unknown", "removal_inventory_incomplete"}},
 		{domain: "store", plannedEffects: []string{"save_bytes_and_modes"}, reasons: []string{"filesystem_metadata_unobserved", "external_state_not_atomic"}},
