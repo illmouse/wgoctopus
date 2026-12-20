@@ -46,7 +46,6 @@ func PlanFirewallEnsure(snapshot FirewallSnapshot, spec FirewallSpec) (Interface
 	if err != nil {
 		return InterfaceFirewallPlan{}, err
 	}
-	plan.EnableIPv4Forward = snapshot.IPv4Forward == "0"
 	return plan, nil
 }
 

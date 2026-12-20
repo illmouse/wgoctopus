@@ -57,11 +57,22 @@ func (e commandExecutor) Run(argv []string) (string, int, error) {
 
 // IPTables manages the WGOCT_FWD and WGOCT_NAT chains.
 type IPTables struct {
-	Exec6         Executor
-	IPv6Path      string
-	Exec          Executor
-	Path          string
-	DefaultEgress func() (string, error)
+	Exec6                   Executor
+	IPv6Path                string
+	Exec                    Executor
+	Path                    string
+	DefaultEgress           func() (string, error)
+	useNetlinkDefaultEgress bool
+}
+
+// NewNetlinkIPTables binds the backend to the standard netlink resolver.
+func NewNetlinkIPTables(path string) IPTables {
+	return IPTables{Path: path, useNetlinkDefaultEgress: true}
+}
+
+// HasTrustedDefaultEgress excludes overridden callbacks.
+func (f IPTables) HasTrustedDefaultEgress() bool {
+	return f.useNetlinkDefaultEgress && f.DefaultEgress == nil
 }
 
 func (f IPTables) run(args ...string) (string, int, error) {
@@ -82,11 +93,15 @@ func (f IPTables) Ensure(s FirewallSpec) error {
 		return err
 	}
 	if s.EgressIface == "" {
-		if f.DefaultEgress == nil {
+		resolver := f.DefaultEgress
+		if resolver == nil && f.useNetlinkDefaultEgress {
+			resolver = (Netlink{}).DefaultRouteInterface
+		}
+		if resolver == nil {
 			return fmt.Errorf("default egress interface is unavailable")
 		}
 		var err error
-		s.EgressIface, err = f.DefaultEgress()
+		s.EgressIface, err = resolver()
 		if err != nil {
 			return err
 		}

@@ -18,6 +18,12 @@ type firewallObservation struct {
 	simulated netsetup.FirewallSnapshot
 	stages    []firewallStage
 	reasons   []string
+	egress    []firewallEgressEvidence
+}
+
+type firewallEgressEvidence struct {
+	interfaceName string
+	route         netsetup.DefaultEgressEvidence
 }
 
 func (firewallObservation) String() string   { return "[redacted]" }
@@ -90,17 +96,23 @@ func (m *Manager) planFirewall(v state.State, processes []daemon.ProcessSnapshot
 		prefix, _ := netip.ParsePrefix(in.Address)
 		spec := netsetup.FirewallSpec{Name: in.Name, ClientSubnet: prefix.Masked().String(), EgressIface: in.EgressInterface, SNATIP: in.SNATIP}
 		if spec.EgressIface == "" {
-			result.reasons = append(result.reasons, "default_egress_unresolved")
-			return result
+			if !f.HasTrustedDefaultEgress() {
+				result.reasons = append(result.reasons, "default_egress_backend_untrusted")
+				return result
+			}
+			evidence, err := netsetup.SnapshotDefaultEgress()
+			if err != nil {
+				result.reasons = append(result.reasons, "default_egress_route_unsupported_or_unavailable")
+				return result
+			}
+			result.egress = append(result.egress, firewallEgressEvidence{interfaceName: in.Name, route: evidence})
+			spec.EgressIface = evidence.Interface
 		}
 		changes, err := netsetup.PlanIsolationPrepare(result.simulated, []netsetup.FirewallSpec{spec})
 		if !apply("server_prepare", changes, err) {
 			return result
 		}
 		p, err := netsetup.PlanFirewallEnsure(result.simulated, spec)
-		if p.EnableIPv4Forward {
-			result.reasons = append(result.reasons, "planner_forwarding_intent_not_in_backend")
-		}
 		if !apply("server_ensure", p.Changes, err) {
 			return result
 		}
