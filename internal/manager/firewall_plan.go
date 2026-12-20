@@ -14,11 +14,13 @@ type firewallStage struct {
 	changes []netsetup.FirewallChange
 }
 type firewallObservation struct {
-	initial   netsetup.FirewallSnapshot
-	simulated netsetup.FirewallSnapshot
-	stages    []firewallStage
-	reasons   []string
-	egress    []firewallEgressEvidence
+	initial                  netsetup.FirewallSnapshot
+	simulated                netsetup.FirewallSnapshot
+	stages                   []firewallStage
+	reasons                  []string
+	egress                   []firewallEgressEvidence
+	cleanupOwned             []string
+	cleanupInventoryObserved bool
 }
 
 type firewallEgressEvidence struct {
@@ -121,7 +123,9 @@ func (m *Manager) planFirewall(v state.State, processes []daemon.ProcessSnapshot
 	for _, p := range processes {
 		names = append(names, p.Name)
 	}
-	names = append(names, firewallOwned(result.simulated)...)
+	result.cleanupOwned = firewallOwned(result.simulated)
+	result.cleanupInventoryObserved = true
+	names = append(names, result.cleanupOwned...)
 	seen := map[string]bool{}
 	for _, name := range names {
 		if seen[name] || wanted[name] {

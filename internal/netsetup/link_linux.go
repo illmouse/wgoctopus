@@ -20,6 +20,16 @@ type LinkSnapshot struct {
 	MTU           int      `json:"mtu"`
 	Up            bool     `json:"up"`
 	IPv4Addresses []string `json:"ipv4_addresses"`
+	addresses     []netlink.Addr
+}
+
+// Observe distinguishes a missing link from an unavailable observation.
+func (n Netlink) Observe(name string) (LinkSnapshot, bool, error) {
+	snapshot, err := n.Snapshot(name)
+	if isLinkMissing(err) {
+		return LinkSnapshot{}, false, nil
+	}
+	return snapshot, err == nil, err
 }
 
 // Snapshot reads a link without modifying it. Missing links return an error.
@@ -32,11 +42,12 @@ func (Netlink) Snapshot(name string) (LinkSnapshot, error) {
 	if err != nil {
 		return LinkSnapshot{}, err
 	}
-	result := LinkSnapshot{Index: l.Attrs().Index, MTU: l.Attrs().MTU, Up: l.Attrs().Flags&net.FlagUp != 0, IPv4Addresses: []string{}}
+	result := LinkSnapshot{Index: l.Attrs().Index, MTU: l.Attrs().MTU, Up: l.Attrs().Flags&net.FlagUp != 0, IPv4Addresses: []string{}, addresses: []netlink.Addr{}}
 	for _, addr := range addrs {
 		if addr.IPNet == nil {
 			return LinkSnapshot{}, fmt.Errorf("link %s has an unreadable address", name)
 		}
+		result.addresses = append(result.addresses, cloneLinkAddress(addr))
 		if addr.IP.To4() != nil {
 			result.IPv4Addresses = append(result.IPv4Addresses, addr.IPNet.String())
 		}

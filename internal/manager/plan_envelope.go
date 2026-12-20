@@ -37,6 +37,7 @@ type planEnvelope struct {
 	daemonEffects   []daemonEffect
 	storeEffect     storeEffect
 	firewall        firewallObservation
+	links           linkObservation
 	domains         []planDomain
 	authoritative   bool
 }
@@ -81,16 +82,17 @@ func (m *Manager) collectPlanLocked(v state.State) (planEnvelope, error) {
 		return planEnvelope{}, errors.New("device snapshot unavailable")
 	}
 	firewall := m.planFirewall(v, lifecycle.processes)
+	links := m.planLinks(v, lifecycle.processes, devices, firewall)
 	after := m.planVersion()
 	if before != after {
 		return planEnvelope{}, errors.New("manager state changed during planning")
 	}
-	e := planEnvelope{desired: v, desiredRevision: uint64(v.Revision), desiredChecksum: v.Checksum(), appliedRevision: before.revision, appliedChecksum: before.checksum, lifecycle: lifecycle, intents: intents, devices: devices, observations: observations, daemonEffects: daemonEffects, storeEffect: storeEffect, firewall: firewall}
+	e := planEnvelope{desired: v, desiredRevision: uint64(v.Revision), desiredChecksum: v.Checksum(), appliedRevision: before.revision, appliedChecksum: before.checksum, lifecycle: lifecycle, intents: intents, devices: devices, observations: observations, daemonEffects: daemonEffects, storeEffect: storeEffect, firewall: firewall, links: links}
 	e.domains = []planDomain{
 		{domain: "daemon", plannedEffects: []string{"ensure_calls", "managed_start_needed", "managed_removal_candidates"}, reasons: []string{"readiness_unknown", "unmanaged_socket_device_unknown", "removal_inventory_incomplete"}},
 		{domain: "store", plannedEffects: []string{"save_bytes_and_modes"}, reasons: []string{"filesystem_metadata_unobserved", "external_state_not_atomic"}},
 		{domain: "uapi", reasons: []string{"removed_devices_not_observed", "external_state_not_atomic"}},
-		{domain: "link", reasons: []string{"link_effects_not_planned", "removal_inventory_incomplete"}},
+		{domain: "link", plannedEffects: linkStageNames(links.stages), reasons: links.reasons},
 		{domain: "firewall", plannedEffects: firewallStageNames(firewall.stages), reasons: firewall.reasons},
 		{domain: "routing", reasons: []string{"ownership_unverified", "effects_not_composed"}},
 		{domain: "hop", reasons: []string{"effects_not_composed"}},
