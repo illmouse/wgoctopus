@@ -72,6 +72,7 @@ type Manager struct {
 	hopWasApplied   bool
 	warnings        []string
 	routeWarnings   map[string]string
+	frozenPartial   bool
 }
 
 // FileStore adapts the filesystem store to Manager's presence-aware store API.
