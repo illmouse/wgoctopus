@@ -41,7 +41,11 @@ func PlanIsolationFinish(snapshot FirewallSnapshot, specs []FirewallSpec) ([]Fir
 			if !ok || family.table.Policies[hook.parent] == "" {
 				return nil, fmt.Errorf("missing %s policy", hook.parent)
 			}
-			current, exists := family.table.Chains[hook.chain]
+			original, exists := family.table.Chains[hook.chain]
+			current := make([][]string, len(original))
+			for i, rule := range original {
+				current[i] = append([]string(nil), rule...)
+			}
 			if exists {
 				if _, builtin := family.table.Policies[hook.chain]; builtin {
 					return nil, fmt.Errorf("isolation chain is builtin: %s", hook.chain)
