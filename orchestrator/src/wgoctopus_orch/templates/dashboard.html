@@ -1,11 +1,15 @@
 {% extends "base.html" %}
 {% from "_components.html" import page_header, table_shell, badge, empty_state, timestamp, table_toolbar, help_tip with context %}
 {% block title %}{{ t("dashboard.page_title") }}{% endblock %}
+{% block head %}
+{% if snapshot is defined %}{% include "_topology_assets.html" %}{% endif %}
+{% endblock %}
 {% block body %}
 {% call page_header(t("dashboard.header"), t("dashboard.subtitle"), icon="dashboard") %}{% if info.role != 'user' %}<a class="btn" href="/ui/nodes">{{ t("dashboard.view_nodes") }}</a>{% endif %}<a class="btn btn-primary" href="/ui/instances">{{ t("dashboard.manage_instances") }}</a>{% endcall %}
-<div id="status" class="gap-3" hx-get="/ui/fragments/status" hx-trigger="every 10s [!document.activeElement || !document.activeElement.closest('#status')]" hx-swap="innerHTML">
+<div id="status" class="gap-3" hx-get="/ui/fragments/status" hx-trigger="every 10s" hx-swap="innerHTML">
 {% include "_status.html" %}
 </div>
+{% if snapshot is defined %}{% include "_topology.html" %}{% endif %}
 <section class="card" aria-labelledby="dashboard-instances-title">
   <div class="card-header py-2"><h2 class="card-title" id="dashboard-instances-title">{{ t("dashboard.instances") }}</h2></div>
   {% set instance_columns = [

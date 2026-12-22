@@ -585,6 +585,11 @@ document.addEventListener("submit", (event) => {
   });
 });
 document.addEventListener("htmx:beforeRequest", (event) => {
+  // Keep the dashboard focus guard CSP-safe: HTMX trigger filters use eval.
+  if (event.detail.elt.id === "status" && document.activeElement?.closest("#status")) {
+    event.preventDefault();
+    return;
+  }
   event.target.classList.add("is-loading");
   const activeForm = document.activeElement.closest("form");
   window.pendingToast = activeForm?.dataset.toastSuccess
