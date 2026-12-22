@@ -31,6 +31,7 @@ class PushOutcome:
     revision: int | None = None
     reasons: list[str] | None = None
     error: str | None = None
+    code: str | None = None
 
 
 @dataclass(frozen=True)

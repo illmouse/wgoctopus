@@ -7,7 +7,10 @@ import pytest
 from wgoctopus_orch import provision
 
 
-def test_management_keyonly_loopback(monkeypatch, tmp_path):
+def test_management_keyonly_loopback(monkeypatch, tmp_path, session):
+    from sqlalchemy.orm import sessionmaker
+    from test_provision_bootstrap_auth import approve
+    factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
     async def scenario():
         expected = asyncssh.generate_private_key('ssh-ed25519')
         wrong = asyncssh.generate_private_key('ssh-ed25519')
@@ -56,11 +59,11 @@ def test_management_keyonly_loopback(monkeypatch, tmp_path):
         wrong.write_private_key(str(wrong_path))
         (ssh_dir / 'config').write_text(f'Host *\n  IdentityFile {wrong_path}\n')
         monkeypatch.setenv('HOME', str(tmp_path))
-        monkeypatch.setattr(provision, 'host_key_client', lambda *_: Client)
         monkeypatch.setattr(asyncssh, 'connect', capture)
-        node = SimpleNamespace(ssh_host='127.0.0.1', ssh_port=listener.get_port(),
-                               ssh_user='management', ssh_private_key_enc=expected.export_private_key())
-        executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value))
+        node = approve(factory, '127.0.0.1', listener.get_port(), host_key)
+        node.ssh_user = 'management'
+        node.ssh_private_key_enc = expected.export_private_key()
+        executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value), session_factory=factory, node=node, approval=provision.ssh_identity.load_approved_identity(factory, node))
         settings = SimpleNamespace(ssh_connect_timeout=5)
         try:
             await executor.verify_management(node, settings)
@@ -91,7 +94,10 @@ def test_management_keyonly_loopback(monkeypatch, tmp_path):
     asyncio.run(scenario())
 
 
-def test_management_rejects_none_auth(monkeypatch):
+def test_management_rejects_none_auth(monkeypatch, session):
+    from sqlalchemy.orm import sessionmaker
+    from test_provision_bootstrap_auth import approve
+    factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
     async def scenario():
         key = asyncssh.generate_private_key('ssh-ed25519')
         host_key = asyncssh.generate_private_key('ssh-ed25519')
@@ -106,10 +112,10 @@ def test_management_rejects_none_auth(monkeypatch):
 
         listener = await asyncssh.listen('127.0.0.1', 0, server_factory=Server,
                                          server_host_keys=[host_key])
-        monkeypatch.setattr(provision, 'host_key_client', lambda *_: Client)
-        node = SimpleNamespace(ssh_host='127.0.0.1', ssh_port=listener.get_port(),
-                               ssh_user='management', ssh_private_key_enc=key.export_private_key())
-        executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value))
+        node = approve(factory, '127.0.0.1', listener.get_port(), host_key)
+        node.ssh_user = 'management'
+        node.ssh_private_key_enc = key.export_private_key()
+        executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value), session_factory=factory, node=node, approval=provision.ssh_identity.load_approved_identity(factory, node))
         try:
             with pytest.raises(asyncssh.PermissionDenied):
                 await executor.verify_management(node, SimpleNamespace(ssh_connect_timeout=5))
@@ -132,10 +138,12 @@ async def test_management_closes_connection_on_command_failure(monkeypatch, canc
     else:
         conn.run.return_value = SimpleNamespace(exit_status=1)
     monkeypatch.setattr(asyncssh, 'connect', AsyncMock(return_value=conn))
-    monkeypatch.setattr(provision, 'host_key_client', lambda *_: None)
-    node = SimpleNamespace(ssh_host='host', ssh_port=22, ssh_user='manager',
+    node = SimpleNamespace(id=1, ssh_host='host', ssh_port=22, ssh_user='manager',
                            ssh_private_key_enc=key.export_private_key())
-    executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value))
+    approval = provision.ssh_identity.ApprovedIdentitySnapshot(1, 'host', 'host', 22, 'key', 1)
+    monkeypatch.setattr(provision.ssh_identity, 'recheck_approved_identity', lambda *_: True)
+    monkeypatch.setattr(provision.ssh_identity, 'connect_approved', AsyncMock(return_value=conn))
+    executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value), session_factory=object(), node=node, approval=approval)
     with pytest.raises(asyncio.CancelledError if cancelled else provision.ProvisionError):
         await executor.verify_management(node, SimpleNamespace(ssh_connect_timeout=5))
     conn.close.assert_called_once_with()

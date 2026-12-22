@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .provision import ProvisionError, Step
 from .provision_addresses import addresses, hop_network
+from .ssh_identity import ApprovedIdentitySnapshot
 
 AGENT_DIR = "/etc/wgoctopus"
 CONTAINER = "wgoctopus-agent"
@@ -95,8 +96,11 @@ async def mgmt_user(ctx):
     candidate = SimpleNamespace(**vars(ctx.node))
     candidate.ssh_user = name
     candidate.ssh_private_key_enc = ctx.crypto_encrypt(private_key)
+    approval = getattr(ctx.executor, "approval", None)
+    if not isinstance(approval, ApprovedIdentitySnapshot):
+        raise ProvisionError("approved node identity is required for handoff")
     await verifier(candidate, ctx.settings)
-    ctx.commit_handoff(name, private_key, pub)
+    ctx.commit_handoff(name, private_key, pub, approval)
     ctx.extra["ssh_private_key"] = private_key
     ctx.log(f"management user {name} verified; bootstrap cleanup pending")
 

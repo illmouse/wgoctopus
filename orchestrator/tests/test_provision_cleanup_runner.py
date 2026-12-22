@@ -4,6 +4,7 @@ import asyncssh
 import pytest
 from sqlalchemy import event
 from sqlalchemy.orm import Session, sessionmaker
+from test_provision_handoff import approve_fixture
 
 from wgoctopus_orch.models import (
     Node,
@@ -58,11 +59,12 @@ def setup(session, crypto, monkeypatch):
     factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
     ssh = FakeSSH()
     with factory.begin() as s:
-        node = Node(name='cleanup-runner', ssh_host='host', ssh_user='root', mgmt_mode='push',
+        node = Node(name='cleanup-runner', ssh_host='127.0.0.1', ssh_user='root', mgmt_mode='push',
                     agent_token_enc=crypto.encrypt('token'), ssh_password_enc=crypto.encrypt('password'))
         s.add(node)
         s.flush()
         node_id = node.id
+        ssh.approval = approve_fixture(s, node)
     async def read(client, user):
         context = {'account': {'name': 'root', 'uid': 0, 'gid': 0, 'home': '/root'},
                    'management_user': user, 'policy': {'usedns': 'no',
@@ -548,17 +550,17 @@ def test_api_rejects_identity_patch_during_job(tmp_path, crypto, monkeypatch, fi
 
     app, factory, engine = build(tmp_path, crypto, monkeypatch)
     key = asyncssh.generate_private_key('ssh-ed25519')
-    values = {'ssh_host': 'other-host', 'ssh_port': 2222, 'ssh_user': 'other-user',
+    values = {'ssh_host': '192.0.2.2', 'ssh_port': 2222, 'ssh_user': 'other-user',
               'ssh_private_key': key.export_private_key().decode(),
               'ssh_public_key': key.export_public_key().decode().strip(), 'ssh_password': 'other-password'}
     with TestClient(app) as client:
         with factory.begin() as s:
-            node = service.create_node(s, 'guarded', 'host', 'root', crypto=crypto)
+            node = service.create_node(s, 'guarded', '192.0.2.1', 'root', crypto=crypto)
             node_id = node.id
             s.add(ProvisionJob(node_id=node_id, state=state, options={}))
         response = client.patch(f'/v1/nodes/{node_id}', json={field: values[field]}, headers=BEARER)
         assert response.status_code == 409, response.text
-        unchanged = client.patch(f'/v1/nodes/{node_id}', json={'ssh_host': 'host'}, headers=BEARER)
+        unchanged = client.patch(f'/v1/nodes/{node_id}', json={'ssh_host': '192.0.2.1'}, headers=BEARER)
         assert unchanged.status_code == 200, unchanged.text
     engine.dispose()
 
@@ -567,15 +569,20 @@ def test_api_identity_patch_rejected_after_completed_validation(setup, crypto, m
     from fastapi.testclient import TestClient
     from test_smoke import BEARER, RecordingReconciler
 
+    from wgoctopus_orch import key_rotation
     from wgoctopus_orch.api import create_app
 
+    async def idle_rotation(stop, *_args):
+        await stop.wait()
+
+    monkeypatch.setattr(key_rotation, 'rotation_loop', idle_rotation)
     factory, runner, _ssh, node_id = setup
     run(runner, node_id, True)
     monkeypatch.setenv('WGOCTOPUS_API_TOKEN', 'test-admin-token')
     app = create_app(session_factory=factory, reconciler=RecordingReconciler(), crypto=crypto, migrate=False)
     async def patch_during_step(_ctx):
         key = asyncssh.generate_private_key('ssh-ed25519')
-        for change in ({'ssh_host': 'changed'}, {'ssh_user': 'changed'},
+        for change in ({'ssh_host': '192.0.2.2'}, {'ssh_user': 'changed'},
                        {'ssh_private_key': key.export_private_key().decode()}):
             response = client.patch(f'/v1/nodes/{node_id}', json=change, headers=BEARER)
             assert response.status_code == 409, response.text
@@ -583,8 +590,8 @@ def test_api_identity_patch_rejected_after_completed_validation(setup, crypto, m
     with TestClient(app) as client:
         job = run(runner, node_id, False)
     with factory() as s:
-        assert s.get(ProvisionJob, job).state == 'succeeded'
-        assert s.get(Node, node_id).ssh_host == 'host'
+        assert s.get(ProvisionJob, job).state == 'succeeded', s.get(ProvisionJob, job).error
+        assert s.get(Node, node_id).ssh_host == '127.0.0.1'
 
 
 @pytest.mark.parametrize('enabled', [True, False])

@@ -11,10 +11,11 @@ from typing import Protocol
 import asyncssh
 from sqlalchemy import select, update
 
-from . import ssh_keys
+from . import node_identity, ssh_identity, ssh_keys
 from .models import (
     Event,
     Node,
+    NodeIdentity,
     ProvisionCandidate,
     ProvisionCleanupIntent,
     ProvisionHandoff,
@@ -22,7 +23,6 @@ from .models import (
     ProvisionStep,
     now_utc,
 )
-from .transport import host_key_client
 
 
 class ProvisionError(Exception):
@@ -57,11 +57,24 @@ def _keyonly_options():
 
 
 class SshExecutor:
-    def __init__(self, conn, use_sudo=False, crypto=None):
+    def __init__(self, conn, use_sudo=False, crypto=None, *, session_factory=None, node=None, approval=None):
         self.conn, self.use_sudo = conn, use_sudo
         self.crypto = crypto
+        self.session_factory, self.node, self.approval = session_factory, node, approval
 
     async def run(self, cmd, *, stdin=None, stdin_path=None, timeout=120, check=True):
+        try:
+            current = (self.session_factory is not None and self.node is not None and
+                       isinstance(self.approval, ssh_identity.ApprovedIdentitySnapshot) and
+                       ssh_identity.recheck_approved_identity(self.session_factory, self.node, self.approval))
+        except Exception as exc:
+            if self.conn is not None:
+                self.conn.abort()
+            raise ProvisionError("unable to verify approved node identity") from exc
+        if not current:
+            if self.conn is not None:
+                self.conn.abort()
+            raise ProvisionError("approved current node identity is required")
         safe_cmd = f"sudo -n sh -c {shlex.quote(cmd)}" if self.use_sudo else cmd
         process = await self.conn.create_process(safe_cmd, encoding=None)
         try:
@@ -89,11 +102,26 @@ class SshExecutor:
         await self.conn.wait_closed()
 
     async def verify_management(self, node, settings):
+        try:
+            current = (self.session_factory is not None and self.node is not None and
+                       isinstance(self.approval, ssh_identity.ApprovedIdentitySnapshot) and
+                       (node.id, node.ssh_host, node.ssh_port) ==
+                       (self.node.id, self.node.ssh_host, self.node.ssh_port) ==
+                       (self.approval.node_id, self.approval.raw_host, self.approval.port) and
+                       ssh_identity.recheck_approved_identity(self.session_factory, node, self.approval))
+        except Exception as exc:
+            raise ProvisionError('unable to verify approved node identity') from exc
+        if not current:
+            raise ProvisionError('approved current node identity is required')
         key = asyncssh.import_private_key(self.crypto.decrypt(node.ssh_private_key_enc))
-        conn = await asyncssh.connect(node.ssh_host, port=node.ssh_port,
-            username=node.ssh_user, client_keys=[key], known_hosts=(),
-            client_factory=host_key_client(node, settings),
-            connect_timeout=settings.ssh_connect_timeout, **_keyonly_options())
+        options = _keyonly_options()
+        options.pop('config')
+        try:
+            conn = await ssh_identity.connect_approved(
+                self.session_factory, node, self.approval, username=node.ssh_user,
+                client_keys=[key], connect_timeout=settings.ssh_connect_timeout, **options)
+        except ValueError as exc:
+            raise ProvisionError('approved current node identity is required') from exc
         try:
             result = await conn.run("sudo -n true", check=False)
             if result.exit_status:
@@ -103,7 +131,13 @@ class SshExecutor:
             await conn.wait_closed()
 
 
-async def open_executor(node, settings, crypto=None, session_factory=None, *, bootstrap_auth_policy="mixed"):
+async def open_executor(node, settings, crypto=None, session_factory=None, *, bootstrap_auth_policy="mixed",
+                        expected_approval=None):
+    approval = ssh_identity.load_approved_identity(session_factory, node)
+    if expected_approval is not None and approval != expected_approval:
+        raise ProvisionError("recorded cleanup approval changed; manual recovery required")
+    if expected_approval is not None:
+        approval = expected_approval
     password_enc = getattr(node, "ssh_password_enc", None)
     if (getattr(node, "ssh_private_key_enc", None) or password_enc or session_factory is not None) and crypto is None:
         from .crypto import Crypto
@@ -119,11 +153,12 @@ async def open_executor(node, settings, crypto=None, session_factory=None, *, bo
     kwargs = {}
     if bootstrap_auth_policy == "keyonly":
         kwargs = _keyonly_options()
-    conn = await asyncssh.connect(node.ssh_host, port=node.ssh_port, username=node.ssh_user,
+        kwargs.pop("config")
+    conn = await ssh_identity.connect_approved(session_factory, node, approval, username=node.ssh_user,
         client_keys=client_keys, password=(crypto.decrypt(password_enc) if password_enc and not kwargs else None),
-        known_hosts=(), client_factory=host_key_client(node, settings),
         connect_timeout=settings.ssh_connect_timeout, **kwargs)
-    executor = SshExecutor(conn, node.ssh_user != "root", crypto)
+    executor = SshExecutor(conn, node.ssh_user != "root", crypto,
+                           session_factory=session_factory, node=node, approval=approval)
     executor.bootstrap_user = node.ssh_user
     executor.bootstrap_auth_policy = bootstrap_auth_policy
     executor.bootstrap_auth_method = "publickey" if bootstrap_auth_policy == "keyonly" else "unknown"
@@ -211,11 +246,14 @@ def validate_completed_handoff(session, node_id, snapshot, crypto):
             "ssh_host", "ssh_port", "ssh_user", "ssh_private_key_enc", "ssh_public_key",
             "ssh_key_id", "ssh_password_enc", "mgmt_mode")):
         raise ProvisionError("node identity changed during provisioning; retry after resolving drift")
-    intent = session.get(ProvisionCleanupIntent, node_id)
     try:
+        ssh_identity.load_approved_identity_in_session(session, node)
+        session.scalar(select(ProvisionHandoff).where(ProvisionHandoff.node_id == node_id).with_for_update())
+        intent = session.scalar(select(ProvisionCleanupIntent).where(
+            ProvisionCleanupIntent.node_id == node_id).with_for_update())
         if intent is None or not intent.recovery_payload_enc or len(intent.recovery_payload_enc) > 220000:
             raise ValueError
-        _recovery_plan(session, crypto, intent, crypto.decrypt(intent.recovery_payload_enc), status="completed")
+        _recovery_plan(session, crypto, intent, intent.recovery_payload_enc, status="completed")
     except (ValueError, TypeError, RuntimeError, CleanupRefused) as exc:
         raise ProvisionError("completed handoff identity cannot be verified; manual reconciliation required") from exc
 
@@ -343,20 +381,48 @@ class ProvisionRunner:
             expected_node = SimpleNamespace(**{**snapshot, "ssh_user": stored_ssh_user})
             with self.session_factory() as s:
                 token = self.crypto.decrypt(s.get(Node, snapshot["id"]).agent_token_enc)
+            recovery_approval = None
+            if recovering:
+                from .provision_cleanup_intent import load_cleanup_recovery
+                with self.session_factory() as s:
+                    existing_intent = s.get(ProvisionCleanupIntent, node_id)
+                    intent_key = existing_intent.intent_key if existing_intent else None
+                if intent_key:
+                    recovery_approval = load_cleanup_recovery(
+                        self.session_factory, self.crypto, node_id, intent_key).approval
             connection = (self.executor_factory(node_obj, self.settings, self.crypto, self.session_factory,
-                            bootstrap_auth_policy=options.get("bootstrap_auth_policy", "mixed"))
+                            bootstrap_auth_policy=options.get("bootstrap_auth_policy", "mixed"),
+                            expected_approval=recovery_approval)
                         if self.executor_factory is open_executor
                         else self.executor_factory(node_obj, self.settings))
             if asyncio.iscoroutine(connection) or isinstance(connection, asyncio.Future):
                 executor = await connection
             else:
                 executor = connection
-            def commit_handoff(username, private_key, public_key):
+            def commit_handoff(username, private_key, public_key, approval):
                 encrypted = self.crypto.encrypt(private_key)
                 with self.session_factory.begin() as s:
                     if s.bind.dialect.name == "sqlite":
                         s.connection().exec_driver_sql("BEGIN IMMEDIATE")
                     row = s.scalar(select(Node).where(Node.id == snapshot["id"]).with_for_update())
+                    identity = s.scalar(select(NodeIdentity).where(
+                        NodeIdentity.node_id == snapshot["id"]).with_for_update())
+                    try:
+                        canonical_host = node_identity.canonical_host(row.ssh_host) if row else None
+                    except ValueError:
+                        canonical_host = None
+                    if (not isinstance(approval, ssh_identity.ApprovedIdentitySnapshot) or
+                            not approval.public_key or
+                            approval != getattr(executor, "approval", None) or
+                            row is None or identity is None or approval.node_id != row.id or
+                            (row.ssh_host, row.ssh_port) != (approval.raw_host, approval.port) or
+                            canonical_host != approval.canonical_host or
+                            identity.revision != approval.revision or
+                            (identity.trusted_host, identity.trusted_port, identity.trusted_key) !=
+                            (approval.canonical_host, approval.port, approval.public_key) or
+                            (identity.observed_host, identity.observed_port, identity.observed_key) !=
+                            (approval.canonical_host, approval.port, approval.public_key)):
+                        raise ProvisionError("approved node identity changed before handoff")
                     pending = s.get(ProvisionCandidate, row.id)
                     if (pending is None or pending.context_hash != candidate_context(row, username, executor) or
                             self.crypto.decrypt(pending.private_key_enc) != private_key or

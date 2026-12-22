@@ -29,7 +29,15 @@ from fastapi import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import String, case, cast, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
@@ -40,6 +48,7 @@ from . import (
     bootstrap,
     bot_notifications,
     key_rotation,
+    node_identity,
     service,
     settings_api,
     settings_store,
@@ -72,6 +81,7 @@ from .models import (
     HopLink,
     Instance,
     Node,
+    NodeIdentity,
     NodeObserved,
     NodeRevision,
     NodeRevisionHistory,
@@ -345,6 +355,11 @@ class NodeIn(Strict):
     def public_key(cls, value):
         return _normalize_pull_key(value)
 
+    @field_validator("ssh_host")
+    @classmethod
+    def literal_ssh_host(cls, value):
+        return node_identity.canonical_host(value) if value is not None else None
+
     @field_validator("ssh_public_key")
     @classmethod
     def ssh_key(cls, value):
@@ -371,6 +386,11 @@ class PeerPatch(Strict):
     name: str | None = None
 
 
+class IdentityConfirm(Strict):
+    revision: StrictInt = Field(ge=0)
+    candidate_fingerprint: str = Field(min_length=1)
+
+
 class NodePatch(Strict):
     name: str | None = Field(default=None, min_length=1)
     ssh_host: str | None = None
@@ -393,6 +413,11 @@ class NodePatch(Strict):
     hop_ip: str | None = None
     backend_ip: str | None = None
     ssh_key_id: int | None = Field(default=None, ge=1)
+
+    @field_validator("ssh_host")
+    @classmethod
+    def literal_ssh_host(cls, value):
+        return node_identity.canonical_host(value) if value is not None else None
 
     @field_validator("ssh_public_key")
     @classmethod
@@ -1237,7 +1262,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                      last_seen_at=obs.last_seen_at if obs else None,
                     observed=dict(last_seen_at=obs.last_seen_at,applied_revision=obs.applied_revision,healthy=obs.healthy,last_error=obs.last_error) if obs else None,
                     reconciler=dict(state=status.state.value,last_attempt_at=status.last_attempt_at,next_attempt_at=status.next_attempt_at,
-                                    consecutive_failures=status.consecutive_failures,last_outcome=status.last_outcome.status.value if status.last_outcome else None) if status else None)
+                                    consecutive_failures=status.consecutive_failures,last_outcome=status.last_outcome.status.value if status.last_outcome else None,
+                                    last_outcome_detail=dict(code=status.last_outcome.code, message=status.last_outcome.error if status.last_outcome.code else None) if status.last_outcome else None) if status else None)
 
     def peer(p):
         return dict(id=p.id,instance_id=p.instance_id,name=p.name,public_key=p.public_key,allowed_ip=p.allowed_ip,
@@ -1659,6 +1685,35 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         n=s.get(Node,ident)
         if not n: raise HTTPException(404,"unknown node")
         return node(n,s)
+    @app.get("/v1/nodes/{ident}/identity")
+    def get_node_identity(ident: int, actor=Depends(token_admin), s: Session = Depends(db)):
+        n = s.get(Node, ident)
+        if n is None:
+            raise HTTPException(404, "unknown node")
+        return node_identity.identity_status(n, s.get(NodeIdentity, ident))
+
+    @app.post("/v1/nodes/{ident}/identity/probe")
+    async def probe_node_identity(ident: int, actor=Depends(token_admin)):
+        with sessions() as s:
+            if s.get(Node, ident) is None:
+                raise HTTPException(404, "unknown node")
+        try:
+            return await node_identity.probe(sessions, ident)
+        except node_identity.IdentityConflict:
+            raise HTTPException(409, "node identity changed") from None
+        except Exception:
+            raise HTTPException(422, "identity probe unavailable") from None
+
+    @app.post("/v1/nodes/{ident}/identity/confirm")
+    def confirm_node_identity(ident: int, body: IdentityConfirm, actor=Depends(token_admin), s: Session = Depends(db)):
+        if s.get(Node, ident) is None:
+            raise HTTPException(404, "unknown node")
+        try:
+            node_identity.confirm(s, ident, body.revision, body.candidate_fingerprint, actor)
+        except node_identity.IdentityConflict:
+            raise HTTPException(409, "node identity changed") from None
+        return node_identity.identity_status(s.get(Node, ident), s.get(NodeIdentity, ident))
+
     @app.get("/v1/nodes/{ident}/addresses", dependencies=[Depends(auth)])
     def list_node_addresses(ident: int, s: Session = Depends(db)):
         n = s.get(Node, ident)
@@ -1792,6 +1847,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if changed and s.scalar(select(ProvisionJob.id).where(ProvisionJob.node_id == ident,
                 ProvisionJob.state.in_(("queued", "running"))).limit(1)):
             raise HTTPException(409, "node identity cannot change while provisioning is active")
+        old_address = (n.ssh_host, n.ssh_port)
         proposed = {"kind": n.kind, "wan_interface": n.wan_interface, "hop_ip": n.hop_ip, **body}
         mode = body.get("mgmt_mode", n.mgmt_mode)
         if mode != "pull" and (not body.get("ssh_host", n.ssh_host) or not body.get("ssh_user", n.ssh_user)):
@@ -1815,6 +1871,9 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 n.provision_options = valid_options(v) if v is not None else None
             else:
                 setattr(n, k, v)
+        if (n.ssh_host, n.ssh_port) != old_address:
+            s.flush()
+            node_identity.invalidate_identity(s, ident)
         if set(body) & {"backend_ip", "ssh_host", "mgmt_mode", "hop_ip"}:
             validate_node_backends(s, n)
         hop_ids = []

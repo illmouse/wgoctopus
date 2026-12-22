@@ -81,6 +81,18 @@ class Node(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
     addresses: Mapped[list["NodeAddress"]] = relationship(cascade="all, delete-orphan", passive_deletes=True, order_by="NodeAddress.id")
 
+class NodeIdentity(Base):
+    __tablename__ = "node_identities"
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True)
+    trusted_host: Mapped[str | None] = mapped_column(String)
+    trusted_port: Mapped[int | None] = mapped_column(Integer)
+    trusted_key: Mapped[str | None] = mapped_column(Text)
+    observed_host: Mapped[str | None] = mapped_column(String)
+    observed_port: Mapped[int | None] = mapped_column(Integer)
+    observed_key: Mapped[str | None] = mapped_column(Text)
+    revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+
+
 class ProvisionHandoff(Base):
     __tablename__ = "provision_handoffs"
     node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True)
@@ -163,6 +175,7 @@ class Placement(Base):
     instance_id: Mapped[int] = mapped_column(ForeignKey("instances.id", ondelete="CASCADE"), nullable=False)
     node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
     role: Mapped[str] = mapped_column(String, nullable=False)
+    bind_ip: Mapped[str | None] = mapped_column(String)
     weight: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
 

@@ -144,7 +144,7 @@
 </dialog>
 {% endmacro %}
 
-{% macro badge(text, kind='muted') %}<span class="badge bg-{% if kind == 'ok' %}success{% elif kind == 'warn' %}warning{% elif kind == 'bad' %}danger{% elif kind == 'info' %}info{% else %}secondary{% endif %}-lt">{{ text }}</span>{% endmacro %}
+{% macro badge(text, kind='muted') %}<span class="badge app-badge bg-{% if kind == 'ok' %}success{% elif kind == 'warn' %}warning{% elif kind == 'bad' %}danger{% elif kind == 'info' %}info{% else %}secondary{% endif %}-lt">{{ text }}</span>{% endmacro %}
 
 {% macro empty_state(text, action_html=none) %}
 <div class="empty"><p class="empty-title">{{ text }}</p>{% if action_html %}<div class="empty-action">{{ action_html|safe }}</div>{% endif %}</div>

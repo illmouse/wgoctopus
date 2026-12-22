@@ -90,8 +90,13 @@ def test_backend_api_edit_rollback_and_hop_revision(tmp_path, crypto, monkeypatc
         with sessions() as s:
             assert s.get(NodeRevision, hid).desired_revision > revision
         assert client.patch(path, json={'backend_ip': '192.0.2.12'}, headers=BEARER).status_code == 200
-        assert client.patch(path, json={'ssh_host': 'node.example'}, headers=BEARER).status_code == 200
-        response = client.patch(path, json={'backend_ip': None}, headers=BEARER)
+        response = client.patch(path, json={'ssh_host': 'node.example'}, headers=BEARER)
+        assert response.status_code == 422
+        node = client.get(path, headers=BEARER).json()
+        assert node['ssh_host'] == '192.0.2.11'
+        assert node['backend_ip'] == '192.0.2.12'
+        assert client.get(links_path, headers=BEARER).json()[0]['backend_ip'] == '192.0.2.12'
+        response = client.patch(path, json={'backend_ip': None, 'ssh_host': 'node.example'}, headers=BEARER)
         assert response.status_code == 422
         assert client.get(path, headers=BEARER).json()['backend_ip'] == '192.0.2.12'
         assert client.patch(path, json={'backend_ip': None, 'ssh_host': '192.0.2.13'}, headers=BEARER).status_code == 200

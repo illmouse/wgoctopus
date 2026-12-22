@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import asyncssh
 import pytest
 from sqlalchemy.orm import sessionmaker
+from test_provision_handoff import approve_fixture
 
 from wgoctopus_orch import provision_cleanup_remote as remote
 from wgoctopus_orch.models import Node, ProvisionHandoff
@@ -34,16 +35,17 @@ async def test_loopback_bundled_engine_reconciles_retry(session, crypto):
                    'authorizedkeyscommand': 'none', 'authorizedkeysfile': ['.ssh/authorized_keys']}}
         factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
         with factory.begin() as s:
-            node = Node(name='loopback', ssh_host='host', ssh_port=22, ssh_user='manager',
+            node = Node(name='loopback', ssh_host='127.0.0.1', ssh_port=22, ssh_user='manager',
                         mgmt_mode='push', agent_token_enc=crypto.encrypt('token'),
                         ssh_public_key=management.export_public_key().decode(),
                         ssh_private_key_enc=crypto.encrypt(management.export_private_key().decode()))
             s.add(node)
             s.flush()
             node_id = node.id
+            approval = approve_fixture(s, node)
             s.add(ProvisionHandoff(node_id=node_id, bootstrap_user='root',
                   bootstrap_public_key=bootstrap.export_public_key().decode(),
-                  bootstrap_auth_method='publickey', status='pending', original_host='host',
+                  bootstrap_auth_method='publickey', status='pending', original_host='127.0.0.1',
                   original_port=22, harden_opt_in=True))
         loader = remote._CAPTURE_LOADER.replace(
             "with core._target('/root/.ssh/authorized_keys')",
@@ -96,7 +98,7 @@ async def test_loopback_bundled_engine_reconciles_retry(session, crypto):
                 read = await client.read_preimage('manager')
                 assert read.preimage == preimage
                 intent = str(uuid.uuid4())
-                proof = FreshManagementProof(node_id, 'host', 22, 'manager', management.get_fingerprint())
+                proof = FreshManagementProof(node_id, '127.0.0.1', 22, 'manager', management.get_fingerprint(), approval)
                 record_cleanup_intent(factory, crypto, node_id, intent, read.preimage, proof, context=context)
                 plan = load_cleanup_recovery(factory, crypto, node_id, intent)
                 assert await client.status(plan) == 'unprepared'

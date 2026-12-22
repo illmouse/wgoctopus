@@ -56,8 +56,36 @@
     <div class="datagrid-item"><div class="datagrid-title">{{ t("nodes.configuration") }}</div><div class="datagrid-content">{{ badge(node.status_labels.config, 'ok' if node.status_labels.config_key == 'node.config.applied' else 'warn' if node.status_labels.config_key in ['node.config.blocked', 'node.config.applying'] else 'muted') }} {{ help_tip(node.status_labels.config_help, label=t('nodes.configuration')) }}{% if node.pinned %} {{ badge(t("node.pinned"), "warn") }}{% endif %}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.revision") }}</div><div class="datagrid-content">{{ node.observed.applied_revision if node.observed else "-" }} / {{ node.desired_revision if node.desired_revision is not none else "-" }}</div></div>
     <div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_seen") }}</div><div class="datagrid-content">{% if node.observed and node.observed.last_seen_at %}{{ timestamp(node.observed.last_seen_at) }}{% else %}—{% endif %}</div></div>
-    {% if node.observed and node.observed.last_error %}<div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_error") }}</div><div class="datagrid-content text-danger">{{ node.observed.last_error }}</div></div>{% endif %}
+    {% if node.observed and node.observed.last_error %}<div class="datagrid-item"><div class="datagrid-title">{{ t("node.last_error") }}</div><div class="datagrid-content text-danger">{{ node.status_labels.connection_help if node.identity_status and not node.identity_status.trusted else node.observed.last_error }}</div></div>{% endif %}
 </div></div></div>
+{% if node.identity_status and not node.identity_status.trusted %}
+<div class="card mb-3"><div class="card-body">
+<h2 class="card-title">{{ t("SSH host identity") }}</h2>
+<p>{{ node.status_labels.connection_help }} {{ t("SSH connection is blocked before SSH; this does not establish that the agent is unreachable.") }}</p>
+<p>{{ t("Address") }}: <code>{{ node.ssh_host }}:{{ node.ssh_port }}</code></p>
+{% if can_provision and node.identity_status.approved.fingerprint %}<p>{{ t("Approved fingerprint") }}: <code>{{ node.identity_status.approved.fingerprint }}</code></p>{% endif %}
+{% if can_provision and node.identity_status.candidate.fingerprint %}<p>{{ t("Observed address") }}: <code>{{ node.identity_status.candidate.host }}:{{ node.identity_status.candidate.port }}</code></p><p>{{ t("Observed fingerprint") }}: <code>{{ node.identity_status.candidate.fingerprint }}</code></p><p>{{ t("SSH identity revision") }}: <code>{{ node.identity_status.revision }}</code></p>{% endif %}
+<p>{{ t("Approval trusts only the SSH host key; it does not override configuration safety checks.") }}</p>
+{% if can_provision %}
+<p>{{ t("Probe observes a host key but does not trust it.") }}</p>
+<form method="post" action="/ui/nodes/{{ node.id }}/identity/probe" class="mb-3">
+  <input type="hidden" name="_csrf" value="{{ info.csrf }}">
+  <button class="btn" type="submit">{{ t("Probe SSH host key") }}</button>
+</form>
+{% if node.identity_status.candidate.fingerprint %}
+<p>{{ t("Independently verify the observed fingerprint for this address before approval.") }}</p>
+<form method="post" action="/ui/nodes/{{ node.id }}/identity/confirm">
+  <input type="hidden" name="_csrf" value="{{ info.csrf }}">
+  <input type="hidden" name="revision" value="{{ node.identity_status.revision }}">
+  <input type="hidden" name="candidate_fingerprint" value="{{ node.identity_status.candidate.fingerprint }}">
+  <label class="form-check mb-3"><input class="form-check-input" type="checkbox" name="verified" required> <span class="form-check-label">{{ t("I independently verified this fingerprint.") }}</span></label>
+  <button class="btn btn-warning" type="submit">{{ t("Approve SSH host key") }}</button>
+</form>
+{% endif %}
+{% endif %}
+</div></div>
+{% endif %}
+{% if node.reconciler and node.reconciler.state == 'BLOCKED_DANGEROUS' %}<p class="text-warning">{{ t("Live change preview unavailable; dangerous apply is disabled.") }}</p>{% endif %}
 <h2 class="mb-3">{{ t("node.addresses") }}</h2>
 <p class="text-secondary">{{ t("node.addresses_hint") }}</p>
 {% call data_table([t("node.address"), t("node.address_interface"), t("node.address_mode"), t("node.address_state"), t("node.address_gateway"), t("node.address_source"), t("common.actions")], label=t("node.addresses")) %}

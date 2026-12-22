@@ -6,15 +6,21 @@ uses the verified snapshot path and retained SSH transport.
 """
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 
 import asyncssh
 from sqlalchemy import select
 
+from . import ssh_identity
 from .models import Node, ProvisionCandidate, ProvisionCleanupIntent, ProvisionHandoff
 from .provision import SshExecutor
 from .provision_bootstrap_cleanup import CleanupRefused, key_identity, plan_key_removal
+from .provision_cleanup_payload import (
+    RecoveryPayload,
+    decode_recovery_payload,
+    encode_recovery_payload,
+)
 
 
 @dataclass(frozen=True)
@@ -24,20 +30,27 @@ class FreshManagementProof:
     port: int
     username: str
     fingerprint: str
+    approval: ssh_identity.ApprovedIdentitySnapshot
 
 
 @dataclass(frozen=True)
 class _CleanupSnapshot:
+    id: int
     ssh_host: str
     ssh_port: int
     ssh_user: str
     ssh_private_key_enc: str = field(repr=False)
     ssh_public_key: str
     handoff: tuple
+    approval: ssh_identity.ApprovedIdentitySnapshot
 
 
-def _snapshot(session, crypto, node_id, content, *, status='pending'):
+def _snapshot(session, crypto, node_id, content, *, status='pending', expected_approval=None):
     node = session.scalar(select(Node).where(Node.id == node_id).with_for_update())
+    try:
+        approval = ssh_identity.load_approved_identity_in_session(session, node, expected_approval)
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise CleanupRefused('approved current node identity is required') from exc
     handoff = session.scalar(select(ProvisionHandoff).where(
         ProvisionHandoff.node_id == node_id).with_for_update())
     if (node is None or handoff is None or handoff.harden_opt_in is not True or
@@ -61,10 +74,10 @@ def _snapshot(session, crypto, node_id, content, *, status='pending'):
         raise CleanupRefused('invalid committed credentials') from exc
     plan_key_removal(content, handoff.bootstrap_public_key, node.ssh_public_key)
     snapshot = _CleanupSnapshot(
-        node.ssh_host, node.ssh_port, node.ssh_user, node.ssh_private_key_enc,
+        node.id, node.ssh_host, node.ssh_port, node.ssh_user, node.ssh_private_key_enc,
         node.ssh_public_key, (handoff.original_host, handoff.original_port,
         handoff.bootstrap_user, handoff.bootstrap_public_key, handoff.bootstrap_auth_method,
-        handoff.status, handoff.harden_opt_in))
+        handoff.status, handoff.harden_opt_in), approval)
     return node, handoff, snapshot, bootstrap_fingerprint, management_fingerprint
 
 
@@ -87,7 +100,9 @@ async def verify_and_record_cleanup_intent(session_factory, crypto, settings, no
         if session.bind.dialect.name == 'sqlite':
             session.connection().exec_driver_sql('BEGIN IMMEDIATE')
         _, _, snapshot, _, _ = _snapshot(session, crypto, node_id, content)
-    await SshExecutor(None, crypto=crypto).verify_management(snapshot, settings)
+    executor = SshExecutor(None, crypto=crypto, session_factory=session_factory,
+                           node=snapshot, approval=snapshot.approval)
+    await executor.verify_management(snapshot, settings)
     record_cleanup_intent(session_factory, crypto, node_id, intent_key, content, None,
                           expected_snapshot=snapshot, context=context)
 
@@ -107,10 +122,11 @@ def record_cleanup_intent(session_factory, crypto, node_id, intent_key, content,
         if expected_snapshot is not None:
             if snapshot != expected_snapshot:
                 raise CleanupRefused('management or handoff context changed during verification')
-            proof = FreshManagementProof(node_id, node.ssh_host, node.ssh_port,
-                                         node.ssh_user, management_fingerprint)
+            if proof is None:
+                proof = FreshManagementProof(node_id, node.ssh_host, node.ssh_port,
+                                             node.ssh_user, management_fingerprint, expected_snapshot.approval)
         if proof != FreshManagementProof(node_id, node.ssh_host, node.ssh_port,
-                                         node.ssh_user, management_fingerprint):
+                                         node.ssh_user, management_fingerprint, snapshot.approval):
             raise CleanupRefused('fresh verification does not match management identity')
         postimage, _ = plan_key_removal(content, handoff.bootstrap_public_key, node.ssh_public_key)
         values = {'intent_key': intent_key, 'original_host': handoff.original_host,
@@ -123,31 +139,23 @@ def record_cleanup_intent(session_factory, crypto, node_id, intent_key, content,
         if intent is None:
             intent = ProvisionCleanupIntent(node_id=node_id, **values)
             if context is not None:
-                import base64
                 keys = [sha256(b' '.join(key_identity(key))).hexdigest()
                         for key in (handoff.bootstrap_public_key, node.ssh_public_key)]
                 identity = {'intent_id': intent_key, 'context': context, 'keys': keys,
                             'pre': values['preimage_digest'], 'post': values['postimage_digest']}
                 try:
-                    payload = _canonical({'version': 1, 'node_id': node_id, **identity,
-                        'preimage': base64.b64encode(content).decode('ascii'),
-                        'postimage': base64.b64encode(postimage).decode('ascii'),
-                        'intent_digest': sha256(_canonical(identity).encode()).hexdigest()})
+                    payload = encode_recovery_payload(crypto, RecoveryPayload(node_id, intent_key, context, tuple(keys), content, postimage, values['preimage_digest'], values['postimage_digest'], sha256(_canonical(identity).encode()).hexdigest(), snapshot.approval))
                 except (ValueError, TypeError, RecursionError):
                     raise CleanupRefused('invalid cleanup recovery context') from None
                 _recovery_plan(session, crypto, intent, payload)
-                intent.recovery_payload_enc = crypto.encrypt(payload)
+                intent.recovery_payload_enc = payload
             session.add(intent)
         elif any(getattr(intent, name) != value for name, value in values.items()):
             raise CleanupRefused('recorded intent context or content changed')
         elif context is not None:
             if not intent.recovery_payload_enc:
                 raise CleanupRefused('missing cleanup recovery payload; manual recovery required')
-            try:
-                payload = crypto.decrypt(intent.recovery_payload_enc)
-            except (ValueError, RuntimeError, TypeError):
-                raise CleanupRefused('invalid cleanup recovery payload') from None
-            if _canonical(_recovery_plan(session, crypto, intent, payload).context) != _canonical(context):
+            if _canonical(_recovery_plan(session, crypto, intent, intent.recovery_payload_enc).context) != _canonical(context):
                 raise CleanupRefused('recorded intent context or content changed')
 
 
@@ -158,29 +166,16 @@ def _canonical(value):
 
 
 def _recovery_plan(session, crypto, intent, payload, *, status='pending'):
-    import base64
-    import binascii
-    import json
-
     from .provision_cleanup_remote import CleanupPlan
 
     try:
-        if len(payload) > 160000:
+        decoded = decode_recovery_payload(crypto, payload)
+        data = asdict(decoded)
+        if decoded.node_id != intent.node_id or decoded.intent_id != intent.intent_key:
             raise ValueError
-        data = json.loads(payload)
-        if (not isinstance(data, dict) or set(data) != {'version', 'node_id', 'intent_id',
-                'context', 'keys', 'preimage', 'postimage', 'pre', 'post', 'intent_digest'}
-                or type(data['version']) is not int or data['version'] != 1
-                or type(data['node_id']) is not int or data['node_id'] != intent.node_id
-                or data['intent_id'] != intent.intent_key or _canonical(data) != payload):
-            raise ValueError
-        pre = base64.b64decode(data['preimage'], validate=True)
-        post = base64.b64decode(data['postimage'], validate=True)
-        if (len(pre) > 48000 or len(post) > 48000
-                or base64.b64encode(pre).decode('ascii') != data['preimage']
-                or base64.b64encode(post).decode('ascii') != data['postimage']):
-            raise ValueError
-        node, handoff, _, bootstrap_fp, management_fp = _snapshot(session, crypto, intent.node_id, pre, status=status)
+        pre, post = decoded.preimage, decoded.postimage
+        node, handoff, _, bootstrap_fp, management_fp = _snapshot(
+            session, crypto, intent.node_id, pre, status=status, expected_approval=decoded.approval)
         expected_post, _ = plan_key_removal(pre, handoff.bootstrap_public_key, node.ssh_public_key)
         keys = [sha256(b' '.join(key_identity(key))).hexdigest()
                 for key in (handoff.bootstrap_public_key, node.ssh_public_key)]
@@ -201,7 +196,7 @@ def _recovery_plan(session, crypto, intent, payload, *, status='pending'):
             raise ValueError
         identity = {'intent_id': intent.intent_key, 'context': context, 'keys': keys,
                     'pre': sha256(pre).hexdigest(), 'post': sha256(post).hexdigest()}
-        if (data['keys'] != keys or data['pre'] != identity['pre'] or data['post'] != identity['post']
+        if (tuple(data['keys']) != tuple(keys) or data['pre'] != identity['pre'] or data['post'] != identity['post']
                 or expected_post != post or data['intent_digest'] != sha256(_canonical(identity).encode()).hexdigest()
                 or (intent.original_host, intent.original_port, intent.bootstrap_user,
                     intent.bootstrap_fingerprint, intent.management_user, intent.management_fingerprint,
@@ -211,9 +206,9 @@ def _recovery_plan(session, crypto, intent, payload, *, status='pending'):
             raise ValueError
         return CleanupPlan(intent.intent_key, data['intent_digest'], context, pre, post,
                            identity['pre'], identity['post'], tuple(keys),
-                           handoff.bootstrap_public_key, node.ssh_public_key)
-    except (ValueError, TypeError, KeyError, binascii.Error, UnicodeError, RecursionError):
-        raise CleanupRefused('invalid cleanup recovery payload') from None
+                           handoff.bootstrap_public_key, node.ssh_public_key, decoded.approval)
+    except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+        raise CleanupRefused('invalid cleanup recovery payload; manual recovery required') from None
 
 
 def load_cleanup_recovery(session_factory, crypto, node_id, intent_key):
@@ -222,16 +217,16 @@ def load_cleanup_recovery(session_factory, crypto, node_id, intent_key):
     with session_factory.begin() as session:
         if session.bind.dialect.name == 'sqlite':
             session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        node = session.scalar(select(Node).where(Node.id == node_id).with_for_update())
+        try:
+            ssh_identity.load_approved_identity_in_session(session, node)
+        except (ValueError, AttributeError, TypeError):
+            raise CleanupRefused('approved current node identity is required; manual recovery required') from None
+        session.scalar(select(ProvisionHandoff).where(ProvisionHandoff.node_id == node_id).with_for_update())
         intent = session.scalar(select(ProvisionCleanupIntent).where(
             ProvisionCleanupIntent.node_id == node_id).with_for_update())
         if intent is None or intent.intent_key != intent_key:
             raise CleanupRefused('cleanup intent identity mismatch')
         if not intent.recovery_payload_enc:
             raise CleanupRefused('missing cleanup recovery payload; manual recovery required')
-        try:
-            if len(intent.recovery_payload_enc) > 220000:
-                raise ValueError
-            payload = crypto.decrypt(intent.recovery_payload_enc)
-        except (ValueError, RuntimeError, TypeError):
-            raise CleanupRefused('invalid cleanup recovery payload') from None
-        return _recovery_plan(session, crypto, intent, payload)
+        return _recovery_plan(session, crypto, intent, intent.recovery_payload_enc)
