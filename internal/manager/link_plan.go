@@ -99,6 +99,29 @@ func (m *Manager) planLinks(v state.State, processes []daemon.ProcessSnapshot, d
 	return result
 }
 
+// planReplacementLinks retains the old observation as a precondition.
+func planReplacementLinks(e *planEnvelope) {
+	for _, in := range e.desired.Interfaces {
+		restart, ok := bindRestartOps(*e, in.Name)
+		if !ok || len(restart) != 2 {
+			continue
+		}
+		for i := range e.links.stages {
+			stage := &e.links.stages[i]
+			if stage.name != in.Name || stage.removal {
+				continue
+			}
+			stage.launchIndex = true
+			var err error
+			stage.effects, err = netsetup.PlanOwnedTUNEnsure(in.Address, in.MTU)
+			if err != nil {
+				stage.reason = "desired_link_configuration_unsupported"
+				e.links.reasons = append(e.links.reasons, stage.reason)
+			}
+		}
+	}
+}
+
 func linkStageNames(stages []linkStage) []string {
 	var names []string
 	for _, stage := range stages {

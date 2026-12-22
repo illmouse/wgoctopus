@@ -101,7 +101,8 @@ async def preview(session, node_id, actor, transport, crypto, store):
             if (plan.get('scope') != 'frozen_node_operations_v1' or
                     plan.get('desired_revision') != desired['revision'] or
                     not isinstance(plan.get('plan_id'), str) or len(plan['plan_id']) != 64 or
-                    not isinstance(plan.get('interfaces'), list)):
+                    not isinstance(plan.get('interfaces'), list) or
+                    not isinstance(plan.get('operations'), list)):
                 raise ReviewRefused('unsupported agent contract')
             check_connection(connection, receipt, identity)
             check_node(session, node_id, location, checksum, desired['revision'], crypto)

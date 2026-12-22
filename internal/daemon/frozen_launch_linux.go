@@ -30,6 +30,14 @@ func (s *Supervisor) CanLaunchFrozen(socketDir string) bool {
 // LaunchFrozen reserves an absent entry and starts an exclusively owned TUN.
 // Errors after launch may leave effects, so the caller must require recovery.
 func (s *Supervisor) LaunchFrozen(ctx context.Context, name string) (LaunchReceipt, error) {
+	return s.LaunchFrozenBound(ctx, name, "")
+}
+
+// LaunchFrozenBound launches with the retained bind address.
+func (s *Supervisor) LaunchFrozenBound(ctx context.Context, name, bindIP string) (LaunchReceipt, error) {
+	if err := validateBindIP(bindIP); err != nil {
+		return LaunchReceipt{}, err
+	}
 	if !validName(name) {
 		return LaunchReceipt{}, errors.New("invalid launch target")
 	}
@@ -44,10 +52,11 @@ func (s *Supervisor) LaunchFrozen(ctx context.Context, name string) (LaunchRecei
 		s.mu.Unlock()
 		return LaunchReceipt{}, errors.New("socket absence unavailable")
 	}
-	e := &entry{}
+	delete(s.stoppedNames, name)
+	e := &entry{bindIP: bindIP}
 	s.items[name] = e
 	s.mu.Unlock()
-	if err := s.launch(name, e); err != nil {
+	if _, err := s.launch(name, e); err != nil {
 		s.mu.Lock()
 		if s.items[name] == e {
 			delete(s.items, name)
@@ -105,6 +114,13 @@ func (s *Supervisor) LaunchFrozen(ctx context.Context, name string) (LaunchRecei
 	if err := s.ValidateLaunchReceipt(receipt); err != nil {
 		return fail(err)
 	}
+	s.mu.Lock()
+	if s.items[name] != e || e.process != launched {
+		s.mu.Unlock()
+		return fail(errors.New("launch process changed before readiness"))
+	}
+	e.ready = true
+	s.mu.Unlock()
 	return receipt, nil
 }
 

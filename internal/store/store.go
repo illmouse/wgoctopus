@@ -58,7 +58,15 @@ func (s Store) writeBytes(b []byte) error {
 	if e = f.Close(); e != nil {
 		return e
 	}
-	return os.Rename(name, filepath.Join(s.Dir, "state.json"))
+	if e = os.Rename(name, filepath.Join(s.Dir, "state.json")); e != nil {
+		return e
+	}
+	d, e := os.Open(s.Dir)
+	if e != nil {
+		return e
+	}
+	defer d.Close()
+	return d.Sync()
 }
 func (s Store) Load() (state.State, error) {
 	b, e := os.ReadFile(filepath.Join(s.Dir, "state.json"))

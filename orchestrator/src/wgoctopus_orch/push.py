@@ -6,11 +6,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 import httpx
+from sqlalchemy import select
 
 from .agent_client import AgentClient, ErrorKind
 from .crypto import Crypto
-from .models import Event, Node, NodeObserved, now_utc
-from .revision_history import checksum_state, current_state
+from .models import Event, Node, NodeObserved, NodeRevision, NodeRevisionHistory, now_utc
+from .revision_history import checksum_state, current_state, load_state
 
 
 class PushStatus(StrEnum):
@@ -118,7 +119,7 @@ async def push_node(session, node_id, *, transport, allow_dangerous=False, crypt
     async with transport.open(node) as connection:
         client = AgentClient(connection)
         try:
-            remote_revision, remote_checksum, _ = await client.get_state()
+            remote_revision, remote_checksum, remote_state, runtime_verified = await client.get_state_with_evidence()
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 401:
                 outcome = PushOutcome(PushStatus.UNAUTHORIZED, desired_revision, error="unauthorized")
@@ -132,6 +133,7 @@ async def push_node(session, node_id, *, transport, allow_dangerous=False, crypt
             _record(session, node, observed, "push.failed", {"error_kind": "unreachable"},
                     error=outcome.error, healthy=False)
             return outcome
+        observed = _record_bind_ack(session, node, observed, remote_revision, remote_checksum, remote_state, crypto, runtime_verified=runtime_verified)
         if remote_revision > desired_revision:
             return PushOutcome(PushStatus.REVISION_AHEAD, desired_revision)
         if remote_revision == desired_revision and not (observed and observed.applied_revision == desired_revision):
@@ -152,7 +154,8 @@ async def push_node(session, node_id, *, transport, allow_dangerous=False, crypt
         result = await client.put_state(desired, allow_dangerous=allow_dangerous)
         if result.ok:
             try:
-                applied_revision, checksum, _ = await client.get_state()
+                applied_revision, checksum, applied_state, runtime_verified = await client.get_state_with_evidence()
+                observed = _record_bind_ack(session, node, observed, applied_revision, checksum, applied_state, crypto, runtime_verified=runtime_verified)
             except (httpx.RequestError, httpx.HTTPStatusError):
                 applied_revision, checksum = desired_revision, None
             _record(session, node, observed, "push.ok", {"revision": desired_revision},
@@ -181,3 +184,64 @@ def _record(session, node, observed, kind, data, *, error=None, healthy=None,
             observed.applied_revision, observed.applied_checksum = applied_revision, applied_checksum
     session.add(Event(kind=kind, subject=str(node.id), data=data))
     session.flush()
+
+
+def _record_bind_ack(session, node, observed, revision, agent_checksum, state, crypto, *, runtime_verified=False):
+    # Every successful observation supersedes previous verification.
+    if observed is not None:
+        observed.bind_ack_revision = None
+        observed.bind_ack_history_id = None
+        observed.bind_ack_history_checksum = None
+        observed.bind_ack_agent_checksum = None
+        observed.bind_ack_map = None
+        session.flush()
+    if runtime_verified is not True:
+        return observed
+    pointer = session.scalar(select(NodeRevision).where(NodeRevision.node_id == node.id).execution_options(populate_existing=True))
+    history = session.scalar(select(NodeRevisionHistory).where(
+        NodeRevisionHistory.node_id == node.id, NodeRevisionHistory.revision == revision,
+    ))
+    if pointer is None or pointer.desired_revision != revision or history is None:
+        return observed
+    if not isinstance(state, dict) or type(state.get("revision")) is not int or state["revision"] != revision:
+        return observed
+    try:
+        snapshot = load_state(history, crypto)
+    except (ValueError, TypeError, RuntimeError):
+        return observed
+    if not isinstance(snapshot, dict) or type(snapshot.get("revision")) is not int or snapshot["revision"] != revision:
+        return observed
+
+    def bindings(payload):
+        interfaces = payload.get("interfaces")
+        if not isinstance(interfaces, list):
+            return None
+        result = {}
+        for interface in interfaces:
+            if not isinstance(interface, dict):
+                return None
+            name = interface.get("name")
+            port = interface.get("listen_port")
+            bind = interface.get("bind_ip")
+            if not isinstance(name, str) or not name or name in result or type(port) is not int:
+                return None
+            if bind is not None and not isinstance(bind, str):
+                return None
+            result[name] = {"bind_ip": bind or None, "listen_port": port}
+        return result
+
+    expected = bindings(snapshot)
+    if expected is None or expected != bindings(state):
+        return observed
+    if observed is None:
+        observed = NodeObserved(node_id=node.id)
+        session.add(observed)
+    if observed.bind_ack_revision is not None and observed.bind_ack_revision > revision:
+        return observed
+    observed.bind_ack_revision = revision
+    observed.bind_ack_history_id = history.id
+    observed.bind_ack_history_checksum = history.checksum
+    observed.bind_ack_agent_checksum = agent_checksum
+    observed.bind_ack_map = expected
+    session.flush()
+    return observed

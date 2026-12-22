@@ -6,12 +6,16 @@ import jsonschema
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .backend import backend_reason, effective_backend_ip
+from .backend import backend_reason, hop_target
 from .config import schema_path
 from .crypto import Crypto
-from .models import HopLink, Instance, Node, NodeAddress, NodeRevision, Peer, Placement, Probe
+from .models import HopLink, Instance, Node, NodeAddress, NodeObserved, NodeRevision, NodeRevisionHistory, Peer, Placement, Probe
 
 PROBE_KEEPALIVE = 5
+
+
+class HopBindUnconfirmed(ValueError):
+    """Hop publication requires a verified backend bind acknowledgement."""
 
 
 def probe_iface_name(probe_id: int) -> str:
@@ -42,8 +46,43 @@ def render_node_state(session: Session, node_id: int, crypto: Crypto | None = No
                 continue
             backend = session.get(Node, active.node_id)
             instance = session.get(Instance, link.instance_id)
-            if backend is not None and backend_reason(backend, node) is None:
-                routes.append({"listen_port": instance.listen_port, "backend_ip": effective_backend_ip(backend),
+            if active.bind_ip is not None or active.bind_ack_required:
+                observed = session.get(NodeObserved, active.node_id)
+                pointer = session.get(NodeRevision, active.node_id)
+                history = (session.get(NodeRevisionHistory, observed.bind_ack_history_id)
+                           if observed and observed.bind_ack_history_id is not None else None)
+                try:
+                    if (not observed or not pointer or not history
+                            or observed.bind_ack_revision != pointer.desired_revision
+                            or history.node_id != active.node_id
+                            or history.revision != pointer.desired_revision
+                            or history.checksum != observed.bind_ack_history_checksum
+                            or not observed.bind_ack_agent_checksum):
+                        raise ValueError("missing or stale acknowledgement")
+                    state = json.loads(str(crypto.decrypt(history.encrypted_state)))
+                    if type(state.get("revision")) is not int or state["revision"] != pointer.desired_revision:
+                        raise ValueError("snapshot revision mismatch")
+                    interfaces = state["interfaces"]
+                    if not isinstance(interfaces, list):
+                        raise ValueError("invalid interfaces")
+                    bindings = {}
+                    for item in interfaces:
+                        name = item.get("name")
+                        port = item.get("listen_port")
+                        bind = item.get("bind_ip")
+                        if (not isinstance(name, str) or not name or name in bindings
+                                or type(port) is not int
+                                or (bind is not None and not isinstance(bind, str))):
+                            raise ValueError("invalid snapshot binding")
+                        bindings[name] = {"bind_ip": bind or None, "listen_port": port}
+                    expected = {"bind_ip": active.bind_ip or None, "listen_port": instance.listen_port}
+                    if bindings.get(instance.name) != expected or observed.bind_ack_map != bindings:
+                        raise ValueError("binding mismatch")
+                except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                    raise HopBindUnconfirmed(f"hop_bind_unconfirmed: instance {instance.name}; {exc}") from exc
+            if backend is not None and backend_reason(backend, node, active.bind_ip) is None:
+                target = hop_target(backend, active.bind_ip)
+                routes.append({"listen_port": instance.listen_port, "backend_ip": target,
                                "backend_port": instance.listen_port, "name": instance.name})
         result = {"revision": revision.desired_revision if revision else 0, "interfaces": [],
                   "hop": {"wan_interface": node.wan_interface, "hop_ip": node.hop_ip,
@@ -69,6 +108,8 @@ def render_node_state(session: Session, node_id: int, crypto: Crypto | None = No
                             if not (key in {f"i{i}" for i in range(1, 6)} and value == "")},
             "peers": [],
         }
+        if placement.bind_ip is not None:
+            interface["bind_ip"] = placement.bind_ip
         for field in ("mtu", "egress_interface", "snat_ip"):
             value = (getattr(node, field) or getattr(instance, field)) if field != "mtu" else instance.mtu
             if value is not None:

@@ -8,6 +8,7 @@ import (
 
 	"github.com/illmouse/wgoctopus/internal/hop"
 	"github.com/illmouse/wgoctopus/internal/netsetup"
+	"github.com/illmouse/wgoctopus/internal/reconcile"
 	"github.com/illmouse/wgoctopus/internal/uapi"
 )
 
@@ -30,6 +31,7 @@ type frozenOperation struct {
 	launch                *frozenLaunch
 	link                  *[]netsetup.LinkEffect
 	uapi                  *uapi.Ops
+	requiresLaunchReceipt bool
 	firewall              *[]netsetup.FirewallChange
 	routing               *netsetup.FrozenRouting
 	hop                   *hop.Plan
@@ -123,14 +125,18 @@ func daemonOp(e planEnvelope, target, stage string) frozenOperation {
 			op.daemon = &copy
 			if stage == "ensure" && copy.startNeeded && !copy.managedEntry {
 				supportedLaunch := false
+				bindIP := ""
 				for _, in := range e.desired.Interfaces {
+					if in.Name == target {
+						bindIP = in.BindIP
+					}
 					if in.Name == target && (in.Mode == "client" || (in.Mode == "" && in.EgressInterface != "" && in.EgressInterface != target)) {
 						supportedLaunch = true
 					}
 				}
 				for _, observation := range e.observations {
 					if observation.name == target && observation.absent {
-						op.launch = &frozenLaunch{target: target}
+						op.launch = &frozenLaunch{target: target, bindIP: bindIP}
 						if supportedLaunch {
 							op.reason = ""
 						}
@@ -144,6 +150,58 @@ func daemonOp(e planEnvelope, target, stage string) frozenOperation {
 		}
 	}
 	return op
+}
+
+func appliedBindIP(e planEnvelope, target string) string {
+	for _, in := range e.lifecycle.persisted.desired.Interfaces {
+		if in.Name == target {
+			return in.BindIP
+		}
+	}
+	return ""
+}
+
+// bindRestartOps retains the observed process and replacement bind.
+func bindRestartOps(e planEnvelope, target string) ([]frozenOperation, bool) {
+	for _, in := range e.desired.Interfaces {
+		if in.Name != target {
+			continue
+		}
+		for _, observation := range e.observations {
+			bind, known := observation.live.Fields["bind_ip"]
+			if observation.name != target || observation.absent {
+				continue
+			}
+			if !known {
+				if in.BindIP != "" || appliedBindIP(e, target) != "" {
+					return []frozenOperation{{kind: frozenDaemon, target: target, stage: "ensure", reason: "bind_observation_unavailable"}}, true
+				}
+				continue
+			}
+			if normalizeBind(bind) == normalizeBind(in.BindIP) {
+				continue
+			}
+			stop := frozenOperation{kind: frozenDaemon, target: target, stage: "remove", reason: "daemon_effect_not_executable"}
+			launch := frozenOperation{kind: frozenDaemon, target: target, stage: "ensure", reason: "daemon_effect_not_executable"}
+			for _, effect := range e.daemonEffects {
+				if effect.name != target || !effect.ensure || !effect.managedEntry || !effect.observed.Running {
+					continue
+				}
+				stopEffect := effect
+				stopEffect.stopCandidate = true
+				stop.daemon, stop.reason = &stopEffect, ""
+				launchEffect := daemonEffect{name: target, ensure: true, startNeeded: true}
+				launch.daemon = &launchEffect
+				launch.launch = &frozenLaunch{target: target, bindIP: in.BindIP}
+				if in.Mode == "client" || (in.Mode == "" && in.EgressInterface != "" && in.EgressInterface != target) {
+					launch.reason = ""
+				}
+				break
+			}
+			return []frozenOperation{stop, launch}, true
+		}
+	}
+	return nil, false
 }
 
 func routingOp(e planEnvelope, target string, removal bool) frozenOperation {
@@ -166,11 +224,20 @@ func routingOp(e planEnvelope, target string, removal bool) frozenOperation {
 	return op
 }
 
-func uapiOp(e planEnvelope, target string) frozenOperation {
+func uapiOp(e planEnvelope, target string, replacement bool) frozenOperation {
 	op := frozenOperation{kind: frozenUAPI, target: target, stage: "apply", reason: "device_plan_unavailable"}
 	for _, o := range e.observations {
 		if o.name == target {
 			ops := cloneOps(o.plan.Ops)
+			if replacement {
+				for _, in := range e.desired.Interfaces {
+					if in.Name == target {
+						ops = cloneOps(reconcile.Plan(in, uapi.Live{}).Ops)
+						op.requiresLaunchReceipt = true
+						break
+					}
+				}
+			}
 			op.uapi, op.reason = &ops, ""
 			break
 		}
@@ -190,7 +257,13 @@ func buildFrozenSequence(e planEnvelope) []frozenOperation {
 	wanted := make(map[string]bool, len(names))
 	for _, name := range names {
 		wanted[name] = true
-		sequence = append(sequence, daemonOp(e, name, "ensure"), linkOp(e, name, false), uapiOp(e, name))
+		restart, replacing := bindRestartOps(e, name)
+		if replacing {
+			sequence = append(sequence, restart...)
+		} else {
+			sequence = append(sequence, daemonOp(e, name, "ensure"))
+		}
+		sequence = append(sequence, linkOp(e, name, false), uapiOp(e, name, replacing))
 		if modes[name] == "client" {
 			sequence = append(sequence, firewallOp(e, "client_remove", name))
 		} else {

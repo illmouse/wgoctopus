@@ -198,6 +198,14 @@ func fakeBoundDaemon(path string) {
 		}
 		if get {
 			fmt.Fprintf(conn, "listen_port=%s\n", port)
+			bind := os.Getenv("WGOCTOPUS_BIND_IP")
+			if bind == "" {
+				bind = "0.0.0.0"
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(path), "bad-readback")); err == nil {
+				bind = "127.0.0.99"
+			}
+			fmt.Fprintf(conn, "bind_ip=%s\n", bind)
 		}
 		fmt.Fprint(conn, "errno=0\n\n")
 		conn.Close()

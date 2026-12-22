@@ -32,8 +32,8 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) (
 			m.recordFrozenFailure("sequence")
 		}
 	}()
-	if m.frozenPartial {
-		return errors.New("previous frozen execution has uncertain effects")
+	if err := m.checkFrozenMarker(); err != nil {
+		return err
 	}
 	if err := validateFrozenSequence(e); err != nil {
 		return err
@@ -122,17 +122,39 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) (
 			return errors.New("invalid frozen store payload")
 		}
 	}
+	if err := createFrozenMarker(fileStore.Store.Dir); err != nil {
+		m.frozenPartial = true
+		return errors.New("cannot persist execution marker")
+	}
 	// External writers can race after preflight; manager locking is process-local.
+	m.stateMu.Lock()
+	m.runtimeVerified = false
+	m.applyVerified = false
+	m.runtimeGeneration++
+	m.applyGeneration++
+	m.restartEligible = nil
+	m.stateMu.Unlock()
 	started = true
 	runner := &checkedFrozenRunner{manager: m, envelope: e, devices: devices, fileStore: fileStore, firewallState: e.firewall.initial}
 	if err := runFrozenSequence(e.sequence, runner); err != nil {
 		return err
+	}
+	if err := removeFrozenMarker(fileStore.Store.Dir); err != nil {
+		return errors.New("cannot durably remove execution marker")
 	}
 	m.stateMu.Lock()
 	m.desired = cloneOperationState(e.desired)
 	m.hopWasApplied = e.desired.Hop != nil
 	m.appliedRevision = int64(e.desired.Revision)
 	m.checksum = e.desiredChecksum
+	m.processEvidence = runner.evidence
+	m.applyVerified = true
+	for name, token := range m.restartEligible {
+		if snapshot, ok := runner.evidence[name]; ok && snapshot.ExitGeneration >= token {
+			delete(m.restartEligible, name)
+		}
+	}
+	m.runtimeVerified = len(m.restartEligible) == 0
 	m.stateMu.Unlock()
 	return nil
 }
@@ -174,11 +196,16 @@ type checkedFrozenRunner struct {
 	devices       map[string]uapi.Device
 	fileStore     FileStore
 	firewallState netsetup.FirewallSnapshot
+	evidence      map[string]daemon.LifecycleSnapshot
 }
 
 func (r *checkedFrozenRunner) launcher() frozenLauncher {
 	return r.manager.Daemons.(*daemon.Supervisor)
 }
+func (r *checkedFrozenRunner) checkLaunch(op frozenOperation) error {
+	return r.manager.preflightFrozenLaunch(op, r.manager.Daemons.(*daemon.Supervisor))
+}
+
 func (r *checkedFrozenRunner) run(op frozenOperation, receipts map[string]daemon.LaunchReceipt) error {
 	switch op.kind {
 	case frozenHop:
@@ -207,6 +234,11 @@ func (r *checkedFrozenRunner) run(op frozenOperation, receipts map[string]daemon
 			return err
 		}
 	case frozenUAPI:
+		if op.requiresLaunchReceipt {
+			if _, ok := receipts[op.target]; !ok {
+				return errors.New("replacement launch receipt unavailable")
+			}
+		}
 		if len(op.uapi.Fields) != 0 || len(op.uapi.Peers) != 0 {
 			device := r.devices[op.target]
 			if receipt, ok := receipts[op.target]; ok {
@@ -219,6 +251,9 @@ func (r *checkedFrozenRunner) run(op frozenOperation, receipts map[string]daemon
 			}
 		}
 	case frozenStore:
+		if err := r.verifyRuntime(receipts); err != nil {
+			return err
+		}
 		if err := r.fileStore.Store.SaveSerialized(op.store.content); err != nil {
 			r.manager.recordFrozenFailure("store")
 			return err

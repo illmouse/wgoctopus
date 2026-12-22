@@ -52,6 +52,7 @@
         return;
       }
       if (data.plan?.scope !== 'frozen_node_operations_v1' || !Array.isArray(data.plan.interfaces) ||
+          !Array.isArray(data.plan.operations) ||
           typeof data.review_token !== 'string' || typeof data.plan_digest !== 'string' ||
           !Number.isFinite(data.expires_in) || data.expires_in <= 0) throw new Error('Unsupported review');
       const display = document.createElement('pre');

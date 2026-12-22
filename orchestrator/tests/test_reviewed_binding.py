@@ -57,7 +57,7 @@ class Transport:
         self.calls.append((path, json))
         if path.endswith('reviewed-plan'):
             data = {'scope': 'frozen_node_operations_v1', 'desired_revision': json['revision'],
-                    'plan_id': 'a' * 64, 'interfaces': [],
+                    'plan_id': 'a' * 64, 'interfaces': [], 'operations': [],
                     'expires_at': (datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat()}
             return httpx.Response(200, json=data, request=httpx.Request(method, 'http://agent' + path))
         if self.after_request:
@@ -164,3 +164,23 @@ async def test_connection_loss_after_success_is_uncertain(setup):
     with pytest.raises(RuntimeError):
         await apply(setup, ticket)
     assert any(e.kind == 'reconcile.review_execution_uncertain' for e in setup[0].events)
+
+@pytest.mark.asyncio
+async def test_review_preserves_bind_input_and_operations(setup):
+    session, state, transport, store = setup
+    state["interfaces"] = [{"name": "wg0", "bind_ip": "192.0.2.10"}]
+    original_request = transport.request
+
+    async def request(method, path, *, json, timeout):
+        response = await original_request(method, path, json=json, timeout=timeout)
+        if path.endswith("reviewed-plan"):
+            plan = response.json()
+            plan["operations"] = [{"kind": "daemon", "daemon": {"action": "launch_create", "bind_ip": json["interfaces"][0]["bind_ip"]}}]
+            return httpx.Response(200, json=plan, request=response.request)
+        return response
+
+    transport.request = request
+    ticket = await issue(setup)
+    assert transport.calls[0][1]["interfaces"][0]["bind_ip"] == "192.0.2.10"
+    assert ticket["plan"]["operations"][0]["daemon"]["bind_ip"] == "192.0.2.10"
+    assert await apply(setup, ticket) == {"status": "applied", "revision": 4}

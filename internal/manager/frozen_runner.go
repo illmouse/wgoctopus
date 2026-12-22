@@ -16,6 +16,11 @@ func runFrozenSequence(sequence []frozenOperation, runner frozenRunner) error {
 			}
 		}
 		if op.kind == frozenDaemon && op.launch != nil {
+			if checker, ok := runner.(interface{ checkLaunch(frozenOperation) error }); ok {
+				if err := checker.checkLaunch(op); err != nil {
+					return err
+				}
+			}
 			if err := consumeFrozenLaunch(op, runner.launcher(), receipts); err != nil {
 				return err
 			}

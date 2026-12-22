@@ -94,6 +94,7 @@ func (m *Manager) collectPlanLocked(v state.State) (planEnvelope, error) {
 		return planEnvelope{}, errors.New("manager state changed during planning")
 	}
 	e := planEnvelope{desired: v, desiredRevision: uint64(v.Revision), desiredChecksum: v.Checksum(), appliedRevision: before.revision, appliedChecksum: before.checksum, lifecycle: lifecycle, intents: intents, devices: devices, observations: observations, daemonEffects: daemonEffects, storeEffect: storeEffect, firewall: firewall, links: links, routing: routing, hop: hop}
+	planReplacementLinks(&e)
 	if err := composeHopFinish(&e); err != nil {
 		return planEnvelope{}, err
 	}
@@ -102,7 +103,7 @@ func (m *Manager) collectPlanLocked(v state.State) (planEnvelope, error) {
 		{domain: "daemon", plannedEffects: []string{"ensure_calls", "managed_start_needed", "managed_removal_candidates"}, reasons: []string{"readiness_unknown", "unmanaged_socket_device_unknown", "removal_inventory_incomplete"}},
 		{domain: "store", plannedEffects: []string{"save_bytes_and_modes"}, reasons: []string{"filesystem_metadata_unobserved", "external_state_not_atomic"}},
 		{domain: "uapi", reasons: []string{"removed_devices_not_observed", "external_state_not_atomic"}},
-		{domain: "link", plannedEffects: linkStageNames(links.stages), reasons: links.reasons},
+		{domain: "link", plannedEffects: linkStageNames(e.links.stages), reasons: e.links.reasons},
 		{domain: "firewall", plannedEffects: firewallStageNames(firewall.stages), reasons: firewall.reasons},
 		{domain: "routing", reasons: routing.reasons},
 		{domain: "hop", complete: hop.complete, reasons: hop.reasons},

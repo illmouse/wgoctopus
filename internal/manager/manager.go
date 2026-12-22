@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
+	"github.com/illmouse/wgoctopus/internal/daemon"
 	"github.com/illmouse/wgoctopus/internal/hop"
 	"github.com/illmouse/wgoctopus/internal/metrics"
 	"github.com/illmouse/wgoctopus/internal/netsetup"
@@ -30,6 +32,14 @@ type Supervisor interface {
 	Names() []string
 	Restarts(string) uint64
 	SetOnRestart(func(string))
+}
+
+type snapshotProvider interface {
+	LifecycleSnapshot(string) daemon.LifecycleSnapshot
+}
+
+func liveSnapshot(s daemon.LifecycleSnapshot) bool {
+	return s.Present && !s.Stopped && s.Running && s.Ready && s.ProcessGeneration != 0
 }
 
 // Store persists the last completely applied state.
@@ -68,6 +78,12 @@ type Manager struct {
 	stateMu             sync.RWMutex
 	desired             state.State
 	appliedRevision     int64
+	runtimeVerified     bool
+	processEvidence     map[string]daemon.LifecycleSnapshot
+	runtimeGeneration   uint64
+	restartEligible     map[string]uint64
+	applyGeneration     uint64
+	applyVerified       bool
 	checksum            string
 	hopWasApplied       bool
 	warnings            []string
@@ -75,6 +91,8 @@ type Manager struct {
 	frozenPartial       bool
 	boundPlans          map[string]retainedPlan
 	routingReservations netsetup.RoutingReservations
+	bootRouting         bool
+	restartBarrier      func()
 }
 
 // FileStore adapts the filesystem store to Manager's presence-aware store API.
@@ -99,11 +117,58 @@ func (m *Manager) Apply(v state.State, allowDangerous bool) error {
 
 // ApplyContext applies a complete desired state, honoring caller cancellation.
 func (m *Manager) ApplyContext(ctx context.Context, v state.State, allowDangerous bool) error {
+	return m.applyContext(ctx, v, allowDangerous, false)
+}
+
+func (m *Manager) applyContext(ctx context.Context, v state.State, allowDangerous, boot bool) (retErr error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.bootRouting = boot
+	defer func() { m.bootRouting = false }()
+	if err := m.checkFrozenMarker(); err != nil {
+		return err
+	}
 	if err := v.Validate(); err != nil {
 		return err
 	}
+	m.stateMu.Lock()
+	m.runtimeVerified = false
+	m.runtimeGeneration++
+	m.applyGeneration++
+	m.applyVerified = false
+	m.restartEligible = nil
+	m.stateMu.Unlock()
+	// A failed apply must not leave a daemon using an unpersisted binding.
+	transitions := make(map[string]bool)
+	defer func() {
+		if retErr == nil || m.Daemons == nil {
+			return
+		}
+		running := make(map[string]bool)
+		for _, name := range m.Daemons.Names() {
+			running[name] = true
+		}
+		m.stateMu.RLock()
+		previous := append([]state.Interface(nil), m.desired.Interfaces...)
+		m.stateMu.RUnlock()
+		for name := range transitions {
+			if running[name] {
+				if err := m.Daemons.Stop(name); err != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("%s bind recovery stop: %w", name, err))
+					continue
+				}
+			}
+			for _, in := range previous {
+				if in.Name == name {
+					if err := m.applyInterface(context.Background(), in, true, false, nil, nil); err != nil {
+						retErr = errors.Join(retErr, fmt.Errorf("%s bind recovery: %w", name, err))
+					}
+					break
+				}
+			}
+		}
+
+	}()
 	interfaces := append([]state.Interface(nil), v.Interfaces...)
 	sort.Slice(interfaces, func(i, j int) bool { return interfaces[i].Name < interfaces[j].Name })
 	var isolationSpecs []netsetup.FirewallSpec
@@ -135,10 +200,11 @@ func (m *Manager) ApplyContext(ctx context.Context, v state.State, allowDangerou
 		}
 	}
 	wanted := make(map[string]bool, len(interfaces))
+	evidence := make(map[string]daemon.LifecycleSnapshot, len(interfaces))
 	var errs []error
 	for _, in := range interfaces {
 		wanted[in.Name] = true
-		if err := m.applyInterface(ctx, in, allowDangerous); err != nil {
+		if err := m.applyInterface(ctx, in, allowDangerous, false, transitions, evidence); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", in.Name, err))
 		}
 	}
@@ -161,7 +227,7 @@ func (m *Manager) ApplyContext(ctx context.Context, v state.State, allowDangerou
 				continue
 			}
 			if m.Router != nil {
-				if err := m.Router.Remove(name); err != nil {
+				if err := m.removeRouting(name); err != nil {
 					errs = append(errs, fmt.Errorf("%s routing removal: %w", name, err))
 					continue
 				}
@@ -214,7 +280,19 @@ func (m *Manager) ApplyContext(ctx context.Context, v state.State, allowDangerou
 	m.desired = v
 	m.hopWasApplied = v.Hop != nil
 	m.appliedRevision = int64(v.Revision)
+	m.processEvidence = evidence
 	m.checksum = v.Checksum()
+	m.applyVerified = true
+	_, tokenCallbacks := m.Daemons.(interface {
+		SetLifecycleCallbacks(func(string, uint64), func(string, uint64))
+	})
+	for name, token := range m.restartEligible {
+		snapshot, verified := evidence[name]
+		if !wanted[name] || (tokenCallbacks && verified && snapshot.ExitGeneration >= token) {
+			delete(m.restartEligible, name)
+		}
+	}
+	m.runtimeVerified = len(m.restartEligible) == 0
 	m.stateMu.Unlock()
 	return nil
 }
@@ -243,23 +321,150 @@ func (m *Manager) HopStats() hop.Stats {
 	return hop.Stats{}
 }
 
-func (m *Manager) applyInterface(ctx context.Context, in state.Interface, allow bool) error {
+func (m *Manager) applyInterface(ctx context.Context, in state.Interface, allow, restarted bool, transitions map[string]bool, evidence map[string]daemon.LifecycleSnapshot) error {
+	dev := uapi.Device(uapi.Client{Socket: filepath.Join(m.socketDir(), in.Name+".sock")})
+	if m.Device != nil {
+		dev = m.Device(in.Name)
+	}
+	requireReadback := in.BindIP != ""
+	m.stateMu.RLock()
+	for _, previous := range m.desired.Interfaces {
+		if previous.Name == in.Name && previous.BindIP != "" {
+			requireReadback = true
+			break
+		}
+	}
+	m.stateMu.RUnlock()
+	started := restarted
 	if m.Daemons != nil {
-		if err := m.Daemons.Start(ctx, in.Name); err != nil {
+		bound, supportsBind := m.Daemons.(interface {
+			StartBound(context.Context, string, string) error
+		})
+		existing := false
+		for _, name := range m.Daemons.Names() {
+			if name == in.Name {
+				existing = true
+				break
+			}
+		}
+		if existing && !restarted {
+			live, err := dev.Get()
+			if err != nil {
+				return err
+			}
+			if normalizeBind(live.Fields["bind_ip"]) != normalizeBind(in.BindIP) {
+				plan := reconcile.Plan(in, live)
+				if !allow {
+					plan.Dangerous = append(plan.Dangerous, "bind_ip")
+					sort.Strings(plan.Dangerous)
+					return &reconcile.DangerousError{Reasons: plan.Dangerous}
+				}
+				requireReadback = true
+				if !supportsBind {
+					return fmt.Errorf("supervisor does not support bind_ip changes")
+				}
+				if err := m.Daemons.Stop(in.Name); err != nil {
+					return err
+				}
+				existing = false
+				if transitions != nil {
+					transitions[in.Name] = true
+				}
+			}
+		}
+		if !existing && transitions != nil {
+			m.stateMu.RLock()
+			previousBind := ""
+			for _, previous := range m.desired.Interfaces {
+				if previous.Name == in.Name {
+					previousBind = previous.BindIP
+					break
+				}
+			}
+			m.stateMu.RUnlock()
+			if normalizeBind(previousBind) != normalizeBind(in.BindIP) {
+				transitions[in.Name] = true
+			}
+		}
+		started = started || !existing
+		if in.BindIP != "" && !supportsBind {
+			return fmt.Errorf("supervisor does not support bind_ip")
+		}
+		var err error
+		if supportsBind {
+			err = bound.StartBound(ctx, in.Name, in.BindIP)
+		} else {
+			err = m.Daemons.Start(ctx, in.Name)
+		}
+		if err != nil {
 			return err
 		}
 	}
 	if m.Links != nil {
 		if err := m.Links.EnsureUp(in.Name, in.Address, in.MTU); err != nil {
+			if requireReadback && started && m.Daemons != nil {
+				if stopErr := m.Daemons.Stop(in.Name); stopErr != nil {
+					err = errors.Join(err, fmt.Errorf("daemon cleanup: %w", stopErr))
+				}
+			}
 			return err
 		}
 	}
-	dev := uapi.Device(uapi.Client{Socket: filepath.Join(m.socketDir(), in.Name+".sock")})
-	if m.Device != nil {
-		dev = m.Device(in.Name)
+	provider, hasSnapshot := m.Daemons.(snapshotProvider)
+	var before daemon.LifecycleSnapshot
+	if hasSnapshot {
+		before = provider.LifecycleSnapshot(in.Name)
+	}
+	if requireReadback {
+		verify := func() error {
+			live, err := dev.Get()
+			if err != nil {
+				return err
+			}
+			// A fresh transport may not have opened its socket yet.
+			if live.Fields["bind_ip"] == "" && started {
+				if err := dev.Set(uapi.Ops{Fields: map[string]string{"listen_port": strconv.Itoa(int(in.ListenPort))}}); err != nil {
+					return err
+				}
+				live, err = dev.Get()
+				if err != nil {
+					return err
+				}
+			}
+			if live.Fields["bind_ip"] == "" || normalizeBind(live.Fields["bind_ip"]) != normalizeBind(in.BindIP) {
+				return fmt.Errorf("bind_ip readback %q does not match %q", live.Fields["bind_ip"], in.BindIP)
+			}
+			return nil
+		}
+		if err := verify(); err != nil {
+			if started && m.Daemons != nil {
+				if stopErr := m.Daemons.Stop(in.Name); stopErr != nil {
+					err = errors.Join(err, fmt.Errorf("daemon cleanup: %w", stopErr))
+				}
+			}
+			return err
+		}
 	}
 	if err := reconcile.Apply(dev, in, allow); err != nil {
 		return err
+	}
+	live, err := dev.Get()
+	if err == nil && ((requireReadback && live.Fields["bind_ip"] == "") || normalizeBind(live.Fields["bind_ip"]) != normalizeBind(in.BindIP)) {
+		err = fmt.Errorf("bind_ip readback %q does not match %q", live.Fields["bind_ip"], in.BindIP)
+	}
+	if err != nil {
+		if requireReadback && started && m.Daemons != nil {
+			if stopErr := m.Daemons.Stop(in.Name); stopErr != nil {
+				err = errors.Join(err, fmt.Errorf("daemon cleanup: %w", stopErr))
+			}
+		}
+		return err
+	}
+	if hasSnapshot && evidence != nil {
+		after := provider.LifecycleSnapshot(in.Name)
+		if liveSnapshot(before) && liveSnapshot(after) && before.ProcessGeneration == after.ProcessGeneration && before.ExitGeneration == after.ExitGeneration {
+			evidence[in.Name] = after
+		}
 	}
 	if m.Firewall != nil {
 		if in.Mode == "client" {
@@ -283,8 +488,18 @@ func (m *Manager) applyInterface(ctx context.Context, in state.Interface, allow 
 	return nil
 }
 
+func normalizeBind(bind string) string {
+	if bind == "0.0.0.0" {
+		return ""
+	}
+	return bind
+}
+
 func (m *Manager) applyRouting(in state.Interface) error {
 	delete(m.routeWarnings, in.Name)
+	if m.bootRouting && m.checkedBootRouter() {
+		return m.applyBootRouting(in)
+	}
 	if in.Mode == "client" {
 		return m.Router.Remove(in.Name)
 	}
@@ -313,17 +528,112 @@ func (m *Manager) socketDir() string {
 // RegisterRestartHandler connects daemon restarts to targeted state reapplication.
 func (m *Manager) RegisterRestartHandler() {
 	if m.Daemons != nil {
+		if notifier, ok := m.Daemons.(interface {
+			SetLifecycleCallbacks(func(string, uint64), func(string, uint64))
+		}); ok {
+			notifier.SetLifecycleCallbacks(m.onDaemonExitToken, m.onRestartToken)
+			return
+		}
+		if notifier, ok := m.Daemons.(interface{ SetOnExit(func(string)) }); ok {
+			notifier.SetOnExit(m.onDaemonExit)
+		}
 		m.Daemons.SetOnRestart(m.OnRestart)
 	}
 }
 
+func (m *Manager) onDaemonExit(name string) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.runtimeGeneration++
+	if m.restartEligible == nil {
+		m.restartEligible = make(map[string]uint64)
+	}
+	m.restartEligible[name] = m.runtimeGeneration
+	m.runtimeVerified = false
+}
+
+func (m *Manager) onDaemonExitToken(name string, token uint64) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	if m.applyVerified {
+		if evidence, ok := m.processEvidence[name]; ok && evidence.ExitGeneration >= token {
+			return
+		}
+		found := false
+		for _, in := range m.desired.Interfaces {
+			if in.Name == name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return
+		}
+	}
+	if m.restartEligible == nil {
+		m.restartEligible = make(map[string]uint64)
+	}
+	if current, ok := m.restartEligible[name]; ok && current >= token {
+		return
+	}
+	m.restartEligible[name] = token
+	m.runtimeVerified = false
+}
+
+func (m *Manager) onRestartToken(name string, token uint64) { m.restart(name, token, true) }
+
 // OnRestart reapplies the last successfully persisted configuration for name.
-func (m *Manager) OnRestart(name string) {
+func (m *Manager) OnRestart(name string) { m.restart(name, 0, false) }
+func (m *Manager) restart(name string, token uint64, tokenAware bool) {
+	// Never wait for mu while holding stateMu: Apply holds mu before stateMu.
+	m.stateMu.Lock()
+	exitGeneration, eligible := m.restartEligible[name]
+	applyGeneration := m.applyGeneration
+	if tokenAware && (!eligible || exitGeneration != token) {
+		m.stateMu.Unlock()
+		return
+	}
+	if !eligible {
+		m.runtimeVerified = false
+		m.applyVerified = false
+	}
+	m.stateMu.Unlock()
+	// Allow tests to hold a callback after its generation snapshot.
+	if m.restartBarrier != nil {
+		m.restartBarrier()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, in := range m.desired.Interfaces {
+	m.stateMu.RLock()
+	current, pending := m.restartEligible[name]
+	valid := m.applyGeneration == applyGeneration && (!eligible || (pending && current == exitGeneration))
+	interfaces := append([]state.Interface(nil), m.desired.Interfaces...)
+	m.stateMu.RUnlock()
+	if !valid {
+		return
+	}
+	for _, in := range interfaces {
 		if in.Name == name {
-			_ = m.applyInterface(context.Background(), in, false)
+			evidence := make(map[string]daemon.LifecycleSnapshot)
+			if err := m.applyInterface(context.Background(), in, false, true, nil, evidence); err != nil {
+				slog.Error("daemon restart reapply failed", "interface", name, "error", err)
+				return
+			}
+			m.stateMu.Lock()
+			if eligible && m.restartEligible[name] == exitGeneration && m.applyGeneration == applyGeneration {
+				delete(m.restartEligible, name)
+				if _, ok := m.Daemons.(snapshotProvider); ok {
+					delete(m.processEvidence, name)
+					if snapshot, ok := evidence[name]; ok {
+						if m.processEvidence == nil {
+							m.processEvidence = make(map[string]daemon.LifecycleSnapshot)
+						}
+						m.processEvidence[name] = snapshot
+					}
+				}
+				m.runtimeVerified = m.applyVerified && len(m.restartEligible) == 0
+			}
+			m.stateMu.Unlock()
 			return
 		}
 	}
@@ -331,6 +641,12 @@ func (m *Manager) OnRestart(name string) {
 
 // Boot loads persisted state and retries failed application until success or cancellation.
 func (m *Manager) Boot(ctx context.Context, interval time.Duration) error {
+	m.mu.Lock()
+	err := m.checkFrozenMarker()
+	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	if m.Store == nil {
 		return nil
 	}
@@ -346,10 +662,11 @@ func (m *Manager) Boot(ctx context.Context, interval time.Duration) error {
 	m.hopWasApplied = v.Hop != nil
 	m.appliedRevision = int64(v.Revision)
 	m.checksum = v.Checksum()
+	m.runtimeVerified = false
 	m.stateMu.Unlock()
 	m.mu.Unlock()
 	for {
-		if err := m.ApplyContext(ctx, v, true); err == nil {
+		if err := m.applyContext(ctx, v, true, true); err == nil {
 			return nil
 		}
 		var wait <-chan time.Time
@@ -393,6 +710,24 @@ func (m *Manager) Applied() state.State {
 	m.stateMu.RLock()
 	defer m.stateMu.RUnlock()
 	return m.desired
+}
+
+// StateSnapshot returns the state, revision, and runtime evidence atomically.
+func (m *Manager) StateSnapshot() (state.State, int64, bool) {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	verified := m.runtimeVerified
+	if provider, ok := m.Daemons.(snapshotProvider); ok && verified {
+		for _, in := range m.desired.Interfaces {
+			evidence, found := m.processEvidence[in.Name]
+			current := provider.LifecycleSnapshot(in.Name)
+			if !found || !liveSnapshot(current) || current.ProcessGeneration != evidence.ProcessGeneration || current.ExitGeneration != evidence.ExitGeneration {
+				verified = false
+				break
+			}
+		}
+	}
+	return m.desired, m.appliedRevision, verified
 }
 
 // TryKeep runs fn only when no interface apply is in progress.

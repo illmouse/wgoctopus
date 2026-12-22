@@ -81,6 +81,18 @@ class Node(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
     addresses: Mapped[list["NodeAddress"]] = relationship(cascade="all, delete-orphan", passive_deletes=True, order_by="NodeAddress.id")
 
+class NodeIdentity(Base):
+    __tablename__ = "node_identities"
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True)
+    trusted_host: Mapped[str | None] = mapped_column(String)
+    trusted_port: Mapped[int | None] = mapped_column(Integer)
+    trusted_key: Mapped[str | None] = mapped_column(Text)
+    observed_host: Mapped[str | None] = mapped_column(String)
+    observed_port: Mapped[int | None] = mapped_column(Integer)
+    observed_key: Mapped[str | None] = mapped_column(Text)
+    revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+
+
 class ProvisionHandoff(Base):
     __tablename__ = "provision_handoffs"
     node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True)
@@ -163,6 +175,8 @@ class Placement(Base):
     instance_id: Mapped[int] = mapped_column(ForeignKey("instances.id", ondelete="CASCADE"), nullable=False)
     node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
     role: Mapped[str] = mapped_column(String, nullable=False)
+    bind_ip: Mapped[str | None] = mapped_column(String)
+    bind_ack_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     weight: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
 
@@ -248,6 +262,11 @@ class NodeObserved(Base):
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     applied_revision: Mapped[int | None] = mapped_column(Integer)
     applied_checksum: Mapped[str | None] = mapped_column(String(64))
+    bind_ack_revision: Mapped[int | None] = mapped_column(Integer)
+    bind_ack_history_id: Mapped[int | None] = mapped_column(ForeignKey("node_revision_history.id", ondelete="SET NULL"))
+    bind_ack_history_checksum: Mapped[str | None] = mapped_column(String(64))
+    bind_ack_agent_checksum: Mapped[str | None] = mapped_column(String(64))
+    bind_ack_map: Mapped[dict | None] = mapped_column(JSON)
     healthy: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text)
     state: Mapped[str | None] = mapped_column(String)

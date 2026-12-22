@@ -14,6 +14,7 @@ import (
 type ReviewedDaemon struct {
 	Action   string                 `json:"action"`
 	Observed daemon.ProcessSnapshot `json:"observed"`
+	BindIP   *string                `json:"bind_ip,omitempty"`
 }
 
 type ReviewedStore struct {
@@ -72,6 +73,10 @@ func reviewedOperations(e planEnvelope) []ReviewedOperation {
 				action = "unsupported_start"
 			}
 			display.Daemon = &ReviewedDaemon{Action: action, Observed: op.daemon.observed}
+			if op.launch != nil {
+				bindIP := op.launch.bindIP
+				display.Daemon.BindIP = &bindIP
+			}
 		}
 		if op.uapi != nil {
 			display.UAPI = reviewedUAPI(*op.uapi)

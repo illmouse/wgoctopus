@@ -33,7 +33,7 @@ def pick_candidate(session, instance_id, from_node_id, statuses, scrapes):
         state = statuses.get(placement.node_id)
         observed = session.get(NodeObserved, placement.node_id)
         if (node and node.kind == "awg" and node.enabled and state and not _is_unhealthy(observed) and
-                all(backend_reason(node, hop) is None for hop in hops) and
+                all(backend_reason(node, hop, placement.bind_ip) is None for hop in hops) and
                 _status_value(state) == "IN_SYNC" and scrape and scrape.ok and
                 (interface := scrape.interfaces.get(session.get(Instance, instance_id).name)) and
                 interface.get("up", False)):

@@ -48,9 +48,56 @@ type Config struct {
 // Supervisor manages one amneziawg-go subprocess per interface.
 type Supervisor struct {
 	Config
-	mu      sync.Mutex
-	items   map[string]*entry
-	stopped bool
+	mu                sync.Mutex
+	items             map[string]*entry
+	stopped           bool
+	onExit            func(string)
+	onExitToken       func(string, uint64)
+	onRestartToken    func(string, uint64)
+	exitToken         uint64
+	processGeneration uint64
+	lastExit          map[string]uint64
+	stoppedNames      map[string]bool
+}
+
+// LifecycleSnapshot is a copy of the state for one name. Ready indicates only
+// socket connectivity, not configuration reconciliation. Generations are
+// supervisor-wide monotonic counters; zero means no corresponding event.
+type LifecycleSnapshot struct {
+	Present           bool
+	Stopped           bool
+	Running           bool
+	Ready             bool
+	ProcessGeneration uint64
+	ExitGeneration    uint64
+}
+
+// Snapshot returns lifecycle state independently of callback delivery. An
+// absent name retains its last exit generation; compare generations around readback.
+func (s *Supervisor) LifecycleSnapshot(name string) LifecycleSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.items[name]; e != nil {
+		return LifecycleSnapshot{Present: true, Stopped: s.stoppedNames[name], Running: e.process != nil, Ready: e.ready, ProcessGeneration: e.processGeneration, ExitGeneration: s.lastExit[name]}
+	}
+	return LifecycleSnapshot{Stopped: s.stoppedNames[name], ExitGeneration: s.lastExit[name]}
+}
+
+// SetLifecycleCallbacks registers token callbacks separately from legacy hooks.
+// Tokens increase per unexpected exit; a ready replacement gets its exit token.
+// Callbacks run outside the lock and can overlap or arrive late.
+func (s *Supervisor) SetLifecycleCallbacks(onExit, onRestart func(string, uint64)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onExitToken = onExit
+	s.onRestartToken = onRestart
+}
+
+// SetOnExit registers a callback for unexpected daemon exits.
+func (s *Supervisor) SetOnExit(callback func(string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onExit = callback
 }
 
 // SetOnRestart sets the callback invoked after a restarted daemon becomes ready.
@@ -61,11 +108,14 @@ func (s *Supervisor) SetOnRestart(callback func(string)) {
 }
 
 type entry struct {
-	process  Process
-	done     chan struct{}
-	cancel   context.CancelFunc
-	started  time.Time
-	restarts uint64
+	bindIP            string
+	process           Process
+	done              chan struct{}
+	cancel            context.CancelFunc
+	started           time.Time
+	restarts          uint64
+	processGeneration uint64
+	ready             bool
 }
 
 type execRunner struct{ ownedTUN bool }
@@ -172,6 +222,11 @@ func (s *Supervisor) defaults() {
 
 // Start launches name and waits for its UAPI socket to accept a connection.
 func (s *Supervisor) Start(ctx context.Context, name string) error {
+	return s.StartBound(ctx, name, "")
+}
+
+// StartBound launches a daemon bound to a local IP address.
+func (s *Supervisor) StartBound(ctx context.Context, name, bindIP string) error {
 	s.mu.Lock()
 	s.defaults()
 	if s.stopped {
@@ -179,6 +234,10 @@ func (s *Supervisor) Start(ctx context.Context, name string) error {
 		return errors.New("supervisor stopped")
 	}
 	if e := s.items[name]; e != nil {
+		if e.bindIP != bindIP {
+			s.mu.Unlock()
+			return fmt.Errorf("daemon %s already has bind IP %q, requested %q", name, e.bindIP, bindIP)
+		}
 		done := e.done
 		s.mu.Unlock()
 		select {
@@ -190,18 +249,28 @@ func (s *Supervisor) Start(ctx context.Context, name string) error {
 			return nil
 		}
 	}
-	e := &entry{}
+	if err := validateBindIP(bindIP); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	delete(s.stoppedNames, name)
+	e := &entry{bindIP: bindIP}
 	s.items[name] = e
 	s.mu.Unlock()
 	if !validName(name) {
 		s.mu.Lock()
-		delete(s.items, name)
+		if s.items[name] == e {
+			delete(s.items, name)
+		}
 		s.mu.Unlock()
 		return fmt.Errorf("invalid interface name %q", name)
 	}
-	if err := s.launch(name, e); err != nil {
+	p, err := s.launch(name, e)
+	if err != nil {
 		s.mu.Lock()
-		delete(s.items, name)
+		if s.items[name] == e {
+			delete(s.items, name)
+		}
 		s.mu.Unlock()
 		return err
 	}
@@ -212,6 +281,13 @@ func (s *Supervisor) Start(ctx context.Context, name string) error {
 	for {
 		if c, err := net.DialTimeout("unix", filepath.Join(s.SockDir, name+".sock"), 50*time.Millisecond); err == nil {
 			_ = c.Close()
+			s.mu.Lock()
+			if s.items[name] != e || e.process != p {
+				s.mu.Unlock()
+				return fmt.Errorf("daemon %s exited before socket became ready", name)
+			}
+			e.ready = true
+			s.mu.Unlock()
 			return nil
 		}
 		select {
@@ -228,34 +304,47 @@ func (s *Supervisor) Start(ctx context.Context, name string) error {
 	}
 }
 
-func (s *Supervisor) environment() []string {
+func (s *Supervisor) environment(bindIP string) []string {
 	path := os.Getenv("PATH")
 	env := []string{}
 	if path != "" {
 		env = append(env, "PATH="+path)
 	}
-	env = append(env, "WG_PROCESS_FOREGROUND=1")
+	env = append(env, "WG_PROCESS_FOREGROUND=1", "WGOCTOPUS_BIND_IP="+bindIP)
 	if s.LogLevel != "" {
 		env = append(env, "LOG_LEVEL="+s.LogLevel)
 	}
 	return env
 }
 
-func (s *Supervisor) launch(name string, e *entry) error {
-	p, err := s.Runner.Start(s.BinPath, []string{"-f", name}, s.environment())
+func (s *Supervisor) launch(name string, e *entry) (Process, error) {
+	s.mu.Lock()
+	generation := e.processGeneration
+	s.mu.Unlock()
+	p, err := s.Runner.Start(s.BinPath, []string{"-f", name}, s.environment(e.bindIP))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.mu.Lock()
+	if s.items[name] != e || e.process != nil || e.processGeneration != generation {
+		s.mu.Unlock()
+		cancel()
+		_ = p.Kill()
+		_ = p.Wait()
+		return nil, fmt.Errorf("daemon %s launch superseded", name)
+	}
 	e.process = p
+	s.processGeneration++
+	e.processGeneration = s.processGeneration
+	e.ready = false
 	e.done = make(chan struct{})
 	e.cancel = cancel
 	e.started = s.Clock.Now()
 	done := e.done
 	s.mu.Unlock()
 	go s.monitor(name, e, p, done, ctx)
-	return nil
+	return p, nil
 }
 
 func (s *Supervisor) monitor(name string, e *entry, p Process, done chan struct{}, ctx context.Context) {
@@ -267,20 +356,34 @@ func (s *Supervisor) monitor(name string, e *entry, p Process, done chan struct{
 		return
 	}
 	e.process = nil
+	e.ready = false
 	if ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
+	s.exitToken++
+	token := s.exitToken
+	if s.lastExit == nil {
+		s.lastExit = make(map[string]uint64)
+	}
+	s.lastExit[name] = token
+	onExit, onExitToken := s.onExit, s.onExitToken
 	if s.Clock.Now().Sub(e.started) >= 60*time.Second {
 		e.restarts = 0
 	}
 	e.restarts++
 	n := e.restarts
 	s.mu.Unlock()
-	go s.restart(name, e, ctx, n)
+	if onExit != nil {
+		onExit(name)
+	}
+	if onExitToken != nil {
+		onExitToken(name, token)
+	}
+	go s.restart(name, e, ctx, n, token)
 }
 
-func (s *Supervisor) restart(name string, e *entry, ctx context.Context, n uint64) {
+func (s *Supervisor) restart(name string, e *entry, ctx context.Context, n, token uint64) {
 	delay := time.Second
 	for i := uint64(1); i < n && delay < 30*time.Second; i++ {
 		delay *= 2
@@ -298,9 +401,21 @@ func (s *Supervisor) restart(name string, e *entry, ctx context.Context, n uint6
 		if !valid {
 			return
 		}
-		if err := s.launch(name, e); err == nil {
-			if s.waitSocket(ctx, name) == nil && s.OnRestart != nil {
-				s.OnRestart(name)
+		if p, err := s.launch(name, e); err == nil {
+			if s.waitSocket(ctx, name) == nil {
+				s.mu.Lock()
+				valid := s.items[name] == e && e.process == p && ctx.Err() == nil
+				if valid {
+					e.ready = true
+				}
+				onRestart, onRestartToken := s.OnRestart, s.onRestartToken
+				s.mu.Unlock()
+				if valid && onRestart != nil {
+					onRestart(name)
+				}
+				if valid && onRestartToken != nil {
+					onRestartToken(name, token)
+				}
 			}
 			return
 		}
@@ -338,6 +453,12 @@ func (s *Supervisor) Stop(name string) error {
 	s.mu.Lock()
 	s.defaults()
 	e := s.items[name]
+	if e != nil {
+		if s.stoppedNames == nil {
+			s.stoppedNames = make(map[string]bool)
+		}
+		s.stoppedNames[name] = true
+	}
 	if e == nil {
 		s.mu.Unlock()
 		err := os.Remove(filepath.Join(s.SockDir, name+".sock"))
@@ -360,6 +481,7 @@ func (s *Supervisor) Stop(name string) error {
 		return err
 	}
 	e.process = nil
+	e.ready = false
 	s.mu.Unlock()
 	if err := p.Signal(syscall.SIGTERM); err != nil {
 		_ = p.Kill()
@@ -433,4 +555,25 @@ func (s *Supervisor) StopAll() error {
 // Validate interface names before constructing socket paths or process arguments.
 func validName(name string) bool {
 	return name != "" && filepath.Base(name) == name && name != "." && name != ".."
+}
+
+func validateBindIP(bindIP string) error {
+	if bindIP == "" {
+		return nil
+	}
+	ip := net.ParseIP(bindIP)
+	if ip == nil {
+		return fmt.Errorf("invalid bind IP %q", bindIP)
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return fmt.Errorf("list local addresses: %w", err)
+	}
+	for _, addr := range addrs {
+		localIP, _, err := net.ParseCIDR(addr.String())
+		if err == nil && localIP.Equal(ip) {
+			return nil
+		}
+	}
+	return fmt.Errorf("bind IP %q is not a local address", bindIP)
 }

@@ -11,6 +11,7 @@ The orchestrator keeps encrypted rendered-state snapshots for published revision
 - `interfaces[].name` — device/interface name; must be unique within the array.
 - `mode` — optional interface mode. Omit for server mode; `client` selects client mode.
 - `listen_port` — UDP listen port, 1–65535. Port `0` is allowed only in client mode and lets the daemon choose a random port.
+- `bind_ip` — optional canonical unicast IPv4 address from the placement; omitted when unset. This is a partial contract stage: socket binding and fail-closed manager behavior are not implemented. It is independent of SNAT and routing.
 - `private_key` — base64 encoding of exactly 32 key bytes; secret.
 - `address` — interface address in CIDR notation.
 - `mtu` — optional link MTU (576–9000); omitted or zero uses the default.

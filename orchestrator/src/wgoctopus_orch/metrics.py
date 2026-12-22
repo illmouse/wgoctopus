@@ -155,7 +155,7 @@ def render_metrics(session: Session, reconciler=None, version="0.1.0", now=None,
         instance = session.get(Instance, link.instance_id)
         active = active_placement(session, link.instance_id)
         backend = session.get(Node, active.node_id) if active else None
-        if hop and instance and backend and backend_reason(backend, hop) is None:
+        if hop and instance and backend and backend_reason(backend, hop, active.bind_ip) is None:
             sample("wgoctopus_hop_route", {"hop": hop.name, "instance": instance.name, "port": instance.listen_port}, 1)
     family("wgoctopus_events_total", "counter", "Persisted event count by kind.")
     # One statement reads live rows and the pruned-event fold, so a concurrent

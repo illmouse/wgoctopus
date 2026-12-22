@@ -7,7 +7,7 @@ import (
 )
 
 func (m *Manager) preflightDomains(e planEnvelope) error {
-	for _, op := range e.sequence {
+	for i, op := range e.sequence {
 		switch op.kind {
 		case frozenDaemon:
 			supervisor, ok := m.Daemons.(*daemon.Supervisor)
@@ -18,7 +18,11 @@ func (m *Manager) preflightDomains(e planEnvelope) error {
 				if !supervisor.CanLaunchFrozen(m.socketDir()) {
 					return errors.New("owned launch unavailable")
 				}
-				if err := m.preflightFrozenLaunch(op, supervisor); err != nil {
+				var stop *frozenOperation
+				if i > 0 {
+					stop = &e.sequence[i-1]
+				}
+				if err := m.preflightReplacementOrLaunch(op, stop, supervisor); err != nil {
 					return err
 				}
 				continue

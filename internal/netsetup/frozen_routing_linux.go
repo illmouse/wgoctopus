@@ -4,6 +4,7 @@ package netsetup
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"reflect"
 	"sync"
@@ -136,7 +137,10 @@ func (r *RoutingReservations) Execute(p FrozenRouting) error {
 	// A second pure plan must have no remaining changes before publishing receipt.
 	sup, look := RoutePriorities(after.Table)
 	verify, err := planRouting(after, after.Spec, after.Ensure, &verifiedRoutingInventory{provenance: "empty_scope_process_reservation", exclusive: true, name: after.Name, table: after.Table, suppressPriority: sup, lookupPriority: look})
-	if err != nil || len(verify.Changes) != 0 {
+	if err != nil {
+		return fmt.Errorf("routing postcondition mismatch: %w", err)
+	}
+	if len(verify.Changes) != 0 {
 		return errors.New("routing postcondition mismatch")
 	}
 	r.owners[after.Table] = routingReservation{name: after.Name, rules: after.Rules, routes: after.Routes}
@@ -147,3 +151,6 @@ func (r *RoutingReservations) Execute(p FrozenRouting) error {
 func (p FrozenRouting) Operations() any {
 	return append([]routingChange(nil), p.plan.Changes...)
 }
+
+// Warning reports a skipped source-routing configuration.
+func (p FrozenRouting) Warning() string { return p.plan.Warning }

@@ -119,6 +119,8 @@ tr[data-table-static]{background:var(--tblr-bg-surface-secondary)}
 .row-actions>*{flex:none}
 .row-actions.flex-wrap{flex-wrap:wrap}
 .data-table:has(.row-actions) td:last-child{white-space:nowrap;overflow-wrap:normal}
+/* Dialog content is prose, not a row action. */
+.row-actions dialog.app-dialog{white-space:normal;overflow-wrap:anywhere}
 .row-menu{position:relative;display:inline-block}
 .row-menu>summary{list-style:none;cursor:pointer;user-select:none}
 .row-menu>summary::-webkit-details-marker{display:none}

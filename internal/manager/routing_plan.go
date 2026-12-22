@@ -1,6 +1,8 @@
 package manager
 
 import (
+	"fmt"
+	"log/slog"
 	"net/netip"
 	"sort"
 
@@ -110,4 +112,58 @@ func (m *Manager) planRouting(v state.State, processes []daemon.ProcessSnapshot,
 		observe(netsetup.RouteSpec{Name: name}, false, true)
 	}
 	return result
+}
+
+func (m *Manager) checkedBootRouter() bool {
+	router, ok := m.Router.(netsetup.Router)
+	if !ok {
+		return false
+	}
+	_, ok = router.Ops.(netsetup.NetlinkRoutes)
+	return ok
+}
+
+func (m *Manager) removeRouting(name string) error {
+	if m.bootRouting && m.checkedBootRouter() {
+		return m.executeBootRouting(netsetup.RouteSpec{Name: name}, false)
+	}
+	return m.Router.Remove(name)
+}
+
+func (m *Manager) applyBootRouting(in state.Interface) error {
+	spec := netsetup.RouteSpec{Name: in.Name}
+	ensure := in.Mode != "client"
+	if ensure {
+		prefix, err := netip.ParsePrefix(in.Address)
+		if err != nil {
+			return err
+		}
+		spec.ClientSubnet, spec.EgressIface, spec.SNATIP, spec.Gateway = prefix.Masked().String(), in.EgressInterface, in.SNATIP, in.EgressGateway
+	}
+	return m.executeBootRouting(spec, ensure)
+}
+
+func (m *Manager) executeBootRouting(spec netsetup.RouteSpec, ensure bool) error {
+	if ensure && spec.SNATIP != "" && spec.EgressIface == "" {
+		return fmt.Errorf("boot routing requires explicit egress interface")
+	}
+	observation, err := netsetup.ObserveRouting(spec, ensure)
+	if err != nil {
+		return err
+	}
+	plan, err := m.routingReservations.Compile(observation, spec, ensure)
+	if err != nil {
+		return err
+	}
+	if err := m.routingReservations.Execute(plan); err != nil {
+		return err
+	}
+	if warning := plan.Warning(); warning != "" {
+		slog.Warn("source routing warning", "warning", warning)
+		if m.routeWarnings == nil {
+			m.routeWarnings = map[string]string{}
+		}
+		m.routeWarnings[spec.Name] = warning
+	}
+	return nil
 }

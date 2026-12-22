@@ -16,10 +16,10 @@ from .agent_client import AgentClient
 from .agent_metrics import extract_peer_stats, parse_agent_metrics
 from .device_stats import mark_node_stats_stale, record_peer_scrape
 from .health import record_connectivity_event
-from .models import Event, Instance, Node, NodeObserved, Peer, Probe, now_utc
+from .models import Event, HopLink, Instance, Node, NodeObserved, Peer, Placement, Probe, now_utc
 from .probe_status import ProbeState, ProbeStatusTracker
 from .push import PushOutcome, PushStatus, push_node
-from .renderer import probe_iface_name
+from .renderer import HopBindUnconfirmed, probe_iface_name
 from .ssh_pool import SshBackoffError
 
 log = logging.getLogger(__name__)
@@ -99,7 +99,37 @@ class Reconciler:
             self._forced.add(node_id)
         self._kick.set()
 
+    def _publish_ready_hops(self):
+        # The placement marker survives restart, unlike an in-memory callback.
+        from .service import bump_revision
+
+        published = []
+        with self.session_factory() as session:
+            if session.get_bind().dialect.name == "sqlite":
+                # SQLite must start a real outer transaction before the first SAVEPOINT.
+                session.connection().exec_driver_sql("BEGIN")
+            hop_ids = session.scalars(
+                select(HopLink.hop_id).join(Placement, Placement.instance_id == HopLink.instance_id)
+                .where(Placement.role == "active", Placement.bind_ack_required.is_(True)).distinct()
+            ).all()
+            for hop_id in hop_ids:
+                try:
+                    if bump_revision(session, hop_id, self.crypto, reason="placement.bind_acknowledged"):
+                        published.append(hop_id)
+                except HopBindUnconfirmed:
+                    continue
+            session.commit()
+        for hop_id in published:
+            self.kick(hop_id, force=True)
+
+    def _retry_ready_hops(self):
+        try:
+            self._publish_ready_hops()
+        except Exception:  # Retry from durable placement state on the next pass.
+            log.exception("Failed to publish ready hops")
+
     async def reconcile_once(self, node_ids=None):
+        self._retry_ready_hops()
         with self.session_factory() as session:
             query = select(Node.id)
             if node_ids is not None:
@@ -129,6 +159,7 @@ class Reconciler:
                 return ident, await self._one(ident)
 
         pairs = await asyncio.gather(*(run(i) for i in ids))
+        self._retry_ready_hops()
         return {i: outcome for i, outcome in pairs if outcome is not None}
 
     async def _one(self, ident, allow_dangerous=False):
@@ -370,8 +401,8 @@ class Reconciler:
         self._loop = asyncio.get_running_loop()
         self._loop_thread_id = threading.get_ident()
         while not stop_event.is_set():
-            await self.reconcile_once()
             self._kick.clear()
+            await self.reconcile_once()
             waiter = asyncio.create_task(self._kick.wait())
             stopper = asyncio.create_task(stop_event.wait())
             done, pending = await asyncio.wait((waiter, stopper), timeout=self.settings.reconcile_interval,

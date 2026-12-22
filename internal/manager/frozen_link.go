@@ -52,7 +52,7 @@ func (m *Manager) preflightLink(e planEnvelope, op frozenOperation) error {
 		return errors.New("invalid link identity")
 	}
 	if stage.launchIndex {
-		if stage.exists || op.stage != "ensure" {
+		if op.stage != "ensure" {
 			return errors.New("invalid launch link reference")
 		}
 		launches := 0
@@ -72,7 +72,7 @@ func (m *Manager) preflightLink(e planEnvelope, op frozenOperation) error {
 	if err != nil || exists != stage.exists || (exists && !reflect.DeepEqual(live, stage.observed)) {
 		return errors.New("stale link")
 	}
-	if len(*op.link) != 0 && !stage.launchIndex {
+	if stage.exists && (len(*op.link) != 0 || stage.launchIndex) {
 		supervisor, ok := m.Daemons.(*daemon.Supervisor)
 		if !ok || !supervisor.OwnsLink(op.target, stage.observed.Index) {
 			return errors.New("link ownership unverified")

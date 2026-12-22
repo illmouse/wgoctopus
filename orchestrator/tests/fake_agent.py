@@ -9,6 +9,7 @@ class FakeAgent:
         self.token, self.delay = token, delay
         self.metrics_text, self.metrics_status, self.metrics_delay = metrics_text, metrics_status, metrics_delay
         self.requests, self.state = [], {"revision": 0, "interfaces": []}
+        self.runtime_verified = False
         self._server = None
         self.port = 0
 
@@ -55,6 +56,7 @@ class FakeAgent:
                 checksum_state = json.loads(json.dumps(self.state))
                 checksum_state.pop("revision", None)
                 data = {"revision": self.state["revision"], "checksum": hashlib.sha256(json.dumps(checksum_state, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), "state": clean}
+                data["runtime_verified"] = self.runtime_verified
                 payload, content_type = json.dumps(data).encode(), "application/json"
             elif parsed.path == "/v1/state" and method == "PUT":
                 if not isinstance(body, dict) or type(body.get("revision")) is not int:
@@ -77,6 +79,7 @@ class FakeAgent:
                         status, payload, content_type = 409, json.dumps({"error":"dangerous change", "reasons":reasons}).encode(), "application/json"
                     else:
                         self.state = body
+                        self.runtime_verified = True
                         status = 204
             else:
                 status, payload = 404, b"not found"

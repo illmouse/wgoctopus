@@ -5,6 +5,8 @@ ARG VERSION=dev
 RUN apk add --no-cache git
 RUN git clone --depth 1 --branch "$AWG_GO_REF" https://github.com/amnezia-vpn/amneziawg-go /src
 WORKDIR /src
+COPY agent/patches/0001-wgoctopus-bind-ip.patch /tmp/wgoctopus-bind-ip.patch
+RUN git apply --check /tmp/wgoctopus-bind-ip.patch && git apply /tmp/wgoctopus-bind-ip.patch
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/amneziawg-go ./
 
 FROM golang:1.25-alpine AS builder

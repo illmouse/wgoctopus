@@ -63,7 +63,6 @@ func planRouting(s routingSnapshot, spec RouteSpec, ensure bool, inventory *veri
 		}
 		expected := netlink.NewRule()
 		expected.Priority, expected.Table, expected.Src, expected.Family = r.Priority, r.Table, r.Src, r.Family
-		expected.Type = unix.RTN_UNICAST
 		if r.Priority == sup {
 			expected.SuppressPrefixlen = 0
 		}

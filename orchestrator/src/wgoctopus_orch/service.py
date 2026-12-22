@@ -31,7 +31,7 @@ from .models import (
     User,
     now_utc,
 )
-from .renderer import render_node_state
+from .renderer import HopBindUnconfirmed, render_node_state
 from .revision_history import record_revision
 
 PROBE_OWNER = "__probe__"
@@ -403,7 +403,10 @@ def revision_keep() -> int:
 
 def _bump_hops(session, instance_id, crypto=None, *, actor="system", reason="publish"):
     for hop_id in session.scalars(select(HopLink.hop_id).where(HopLink.instance_id == instance_id)):
-        bump_revision(session, hop_id, crypto, actor=actor, reason=reason)
+        try:
+            bump_revision(session, hop_id, crypto, actor=actor, reason=reason)
+        except HopBindUnconfirmed:
+            continue
     _bump_probe_runners(session, instance_id=instance_id, crypto=crypto)
 
 
@@ -419,30 +422,77 @@ def _bump_probe_runners(session, *, instance_id=None, hop_id=None, runner_node_i
         bump_revision(session, node_id, crypto)
 
 
-def place(session: Session, instance_id, node_id, role="active", weight=1, crypto=None):
+def place(session: Session, instance_id, node_id, role="active", weight=1, crypto=None, *, bind_ip=None):
     if role not in {"active", "standby"}:
         raise ValueError("role must be 'active' or 'standby'")
     with _transaction(session):
+        validate_placement_bind(session, node_id, bind_ip)
         node = session.get(Node, node_id)
-        if node is not None and node.kind == "hop":
+        if node.kind == "hop":
             raise ValueError("cannot place an instance on a hop node")
         if session.scalar(select(Probe.id).where(Probe.instance_id == instance_id, Probe.runner_node_id == node_id)):
             raise ValueError("node runs a probe of this instance; it cannot also host the instance")
         if role == 'active':
-            require_instance_backend(session, instance_id, node)
+            require_instance_backend(session, instance_id, node, bind_ip)
         from .networks import check_node_subnets
 
         instance = session.get(Instance, instance_id)
         if instance is None:
             raise ValueError(f"unknown instance {instance_id}")
         check_node_subnets(session, node_id, instance)
-        placement = Placement(instance_id=instance_id, node_id=node_id, role=role, weight=weight)
+        placement = Placement(instance_id=instance_id, node_id=node_id, role=role, weight=weight,
+                              bind_ip=bind_ip, bind_ack_required=bind_ip is not None)
         session.add(placement)
         session.flush()
         _event(session, "placement.created", f"{instance_id}:{node_id}", {"role": role, "weight": weight})
     bump_revision(session, node_id, crypto)
     _bump_hops(session, instance_id, crypto)
     return placement
+
+
+
+def validate_placement_bind(session: Session, node_id, bind_ip):
+    node = session.get(Node, node_id)
+    if node is None:
+        raise ValueError(f"unknown node {node_id}")
+    if node.kind == "hop":
+        raise ValueError("cannot place an instance on a hop node")
+    if bind_ip is None:
+        return
+    try:
+        if not isinstance(bind_ip, str):
+            raise ValueError
+        ip = ipaddress.IPv4Address(bind_ip)
+        if (str(ip) != bind_ip or ip.is_unspecified or ip.is_loopback or
+                ip.is_multicast or ip.is_link_local or int(ip) == 0xffffffff):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ValueError("bind_ip must be a canonical unicast IPv4 address") from None
+    if not session.scalar(select(NodeAddress.id).where(
+            NodeAddress.node_id == node_id, NodeAddress.address == bind_ip)):
+        raise ValueError("bind_ip must be registered on the placement node")
+
+
+def set_placement_bind(session: Session, instance_id, node_id, bind_ip, crypto=None, *, actor="system"):
+    """Set bind and publish changed node and hop state; return whether it changed."""
+    with _transaction(session):
+        validate_placement_bind(session, node_id, bind_ip)
+        placement = session.scalar(select(Placement).where(
+            Placement.instance_id == instance_id, Placement.node_id == node_id))
+        if placement is None:
+            raise ValueError("unknown placement")
+        if placement.bind_ip == bind_ip:
+            return False
+        if placement.role == "active":
+            require_instance_backend(session, instance_id, session.get(Node, node_id), bind_ip)
+        placement.bind_ip = bind_ip
+        placement.bind_ack_required = True
+        session.flush()
+        _event(session, "placement.bind_changed", f"{instance_id}:{node_id}",
+               {"bind_ip": bind_ip, "actor": actor})
+        bump_revision(session, node_id, crypto, actor=actor, reason="placement.bind_changed")
+        _bump_hops(session, instance_id, crypto, actor=actor, reason="placement.bind_changed")
+        return True
 
 
 def create_hop_link(session: Session, hop_id, instance_id, crypto=None):
@@ -454,7 +504,7 @@ def create_hop_link(session: Session, hop_id, instance_id, crypto=None):
 
         active = active_placement(session, instance_id)
         if active is not None:
-            require_backend(session.get(Node, active.node_id), hop)
+            require_backend(session.get(Node, active.node_id), hop, active.bind_ip)
         link = HopLink(hop_id=hop_id, instance_id=instance_id)
         session.add(link)
         session.flush()
@@ -540,7 +590,7 @@ def switch_active(
             raise ValueError("node has no placement for instance")
         if any(session.get(Node, item.node_id).pinned for item in placements):
             raise ValueError("cannot switch placement while a node is pinned")
-        require_instance_backend(session, instance_id, session.get(Node, node_id))
+        require_instance_backend(session, instance_id, session.get(Node, node_id), target.bind_ip)
         previous = sorted((p for p in placements if p.role == "active"), key=lambda p: (-p.weight, p.node_id))
         old_node = session.get(Node, previous[0].node_id) if previous else None
         for placement in placements:

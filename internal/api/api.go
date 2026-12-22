@@ -89,9 +89,21 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		applied := s.currentState()
+		var applied state.State
+		var revision uint64
+		verified := false
+		if source, ok := s.Applier.(interface {
+			StateSnapshot() (state.State, int64, bool)
+		}); ok {
+			var appliedRevision int64
+			applied, appliedRevision, verified = source.StateSnapshot()
+			revision = uint64(appliedRevision)
+		} else {
+			applied = s.currentState()
+			revision = applied.Revision
+		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"revision": applied.Revision, "checksum": applied.Checksum(), "state": applied})
+		json.NewEncoder(w).Encode(map[string]any{"revision": revision, "checksum": applied.Checksum(), "state": applied, "runtime_verified": verified})
 	case http.MethodPut:
 		var v state.State
 		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))

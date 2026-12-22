@@ -40,7 +40,7 @@
   <div class="form-errors error" role="alert"></div>
   <input type="hidden" name="_csrf" value="{{ info.csrf }}">
   {% call form_field(t("failover.instance"), "instance_id") %}<select class="form-select" name="instance_id" required>{% for item in instances %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
-  {% call form_field(t("failover.target_node"), "node_id") %}<select class="form-select" name="node_id" required>{% for item in nodes if item.kind == 'awg' %}<option value="{{ item.id }}">{{ item.name }} - {{ item.backend_ip_effective or t('backend.source.missing') }} ({{ t('backend.source.' ~ item.backend_ip_source) }})</option>{% endfor %}</select>{% endcall %}
+  {% call form_field(t("failover.target_node"), "node_id") %}<select class="form-select" name="node_id" required>{% for item in nodes if item.kind == 'awg' %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select>{% endcall %}
   <input type="hidden" name="confirm" value="yes">
   <div class="dialog-actions"><button type="submit" class="btn btn-primary">{{ t("failover.switch_now") }}</button><button type="button" class="btn" data-close-dialog>{{ t("common.cancel") }}</button></div>
 </form>{% endcall %}

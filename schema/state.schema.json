@@ -45,6 +45,7 @@
         "name": {"type": "string", "minLength": 1, "maxLength": 15, "pattern": "^[A-Za-z0-9_=+.-]+$", "description": "Must be unique among interfaces on this node."},
         "mode": {"type": "string", "enum": ["client"], "description": "Omit for server mode; client enables an ephemeral listen port."},
         "listen_port": {"type": "integer", "minimum": 0, "maximum": 65535, "description": "Port 0 is allowed only when mode is client."},
+        "bind_ip": {"type":"string","format":"ipv4","not":{"pattern":"^(127\\.|22[4-9]\\.|23[0-9]\\.|0\\.0\\.0\\.0$|255\\.255\\.255\\.255$)"}},
         "private_key": {"$ref": "#/$defs/key"},
         "address": {"$ref": "#/$defs/cidr"},
         "mtu": {"type":"integer","minimum":576,"maximum":9000},
