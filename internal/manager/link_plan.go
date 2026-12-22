@@ -10,12 +10,13 @@ import (
 
 // These observations are conditional on preceding daemon, routing and firewall operations.
 type linkStage struct {
-	name     string
-	removal  bool
-	exists   bool
-	observed netsetup.LinkSnapshot
-	effects  []netsetup.LinkEffect
-	reason   string
+	name        string
+	removal     bool
+	launchIndex bool
+	exists      bool
+	observed    netsetup.LinkSnapshot
+	effects     []netsetup.LinkEffect
+	reason      string
 }
 
 type linkObservation struct {
@@ -45,7 +46,12 @@ func (m *Manager) planLinks(v state.State, processes []daemon.ProcessSnapshot, d
 		stage := linkStage{name: in.Name}
 		snapshot := snapshots[in.Name]
 		if snapshot == nil {
-			stage.reason = "desired_link_observation_unavailable"
+			stage.launchIndex = true
+			var err error
+			stage.effects, err = netsetup.PlanOwnedTUNEnsure(in.Address, in.MTU)
+			if err != nil {
+				stage.reason = "desired_link_configuration_unsupported"
+			}
 		} else {
 			stage.exists = true
 			stage.observed = *snapshot

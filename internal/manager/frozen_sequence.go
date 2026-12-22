@@ -27,10 +27,11 @@ type frozenOperation struct {
 	kind                  frozenKind
 	target, stage, reason string
 	daemon                *daemonEffect
+	launch                *frozenLaunch
 	link                  *[]netsetup.LinkEffect
 	uapi                  *uapi.Ops
 	firewall              *[]netsetup.FirewallChange
-	routing               *netsetup.RouteSpec
+	routing               *netsetup.FrozenRouting
 	hop                   *hop.Plan
 	store                 *storeEffect
 }
@@ -120,6 +121,25 @@ func daemonOp(e planEnvelope, target, stage string) frozenOperation {
 		if effect.name == target && ((stage == "ensure" && effect.ensure) || (stage == "remove" && effect.stopCandidate)) {
 			copy := effect
 			op.daemon = &copy
+			if stage == "ensure" && copy.startNeeded && !copy.managedEntry {
+				supportedLaunch := false
+				for _, in := range e.desired.Interfaces {
+					if in.Name == target && (in.Mode == "client" || (in.Mode == "" && in.EgressInterface != "" && in.EgressInterface != target)) {
+						supportedLaunch = true
+					}
+				}
+				for _, observation := range e.observations {
+					if observation.name == target && observation.absent {
+						op.launch = &frozenLaunch{target: target}
+						if supportedLaunch {
+							op.reason = ""
+						}
+					}
+				}
+			}
+			if copy.managedEntry && copy.observed.Running && !copy.startNeeded {
+				op.reason = ""
+			}
 			break
 		}
 	}
@@ -133,8 +153,10 @@ func routingOp(e planEnvelope, target string, removal bool) frozenOperation {
 	}
 	for _, s := range e.routing.stages {
 		if s.name == target && s.removal == removal {
-			spec := s.spec
-			op.routing = &spec
+			op.routing = s.frozen
+			if s.frozen != nil {
+				op.reason = ""
+			}
 			if s.reason != "" {
 				op.reason = s.reason
 			}
@@ -200,7 +222,7 @@ func buildFrozenSequence(e planEnvelope) []frozenOperation {
 			plan.IPTables[i] = append([]string(nil), plan.IPTables[i]...)
 		}
 		plan.Conntrack = append([]hop.ConntrackIntent(nil), plan.Conntrack...)
-		hopOp.hop, hopOp.reason = &plan, "hop_effect_not_executable"
+		hopOp.hop, hopOp.reason = &plan, ""
 	} else if !e.hop.complete {
 		hopOp.reason = "hop_stage_unavailable"
 	}
@@ -220,7 +242,7 @@ func validateFrozenSequence(e planEnvelope) error {
 			return errors.New("blocked frozen operation")
 		}
 		switch op.kind {
-		case frozenUAPI, frozenStore, frozenLink:
+		case frozenUAPI, frozenStore, frozenLink, frozenFirewall, frozenDaemon, frozenRouting, frozenHop:
 		default:
 			return errors.New("unsupported frozen operation")
 		}

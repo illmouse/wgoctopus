@@ -38,6 +38,7 @@ type Sleeper interface {
 type Config struct {
 	BinPath, SockDir, LogLevel string
 	StartTimeout, StopGrace    time.Duration
+	OwnedTUN                   bool
 	Runner                     Runner
 	Clock                      Clock
 	Sleeper                    Sleeper
@@ -67,19 +68,36 @@ type entry struct {
 	restarts uint64
 }
 
-type execRunner struct{}
+type execRunner struct{ ownedTUN bool }
 type execProcess struct {
 	cmd           *exec.Cmd
 	startTicks    uint64
 	procDir       *os.File
+	ownedTUN      *os.File
+	ownedIndex    int
 	observationMu sync.Mutex
 	reaped        bool
 }
 
-func (execRunner) Start(name string, args, env []string) (Process, error) {
+func (r execRunner) Start(name string, args, env []string) (Process, error) {
 	c := exec.Command(name, args...)
 	c.Env = env
+	var tun *os.File
+	var index int
+	if r.ownedTUN {
+		if len(args) == 0 {
+			return nil, errors.New("owned TUN launch requires interface argument")
+		}
+		var err error
+		tun, index, err = prepareOwnedTUN(c, args[len(args)-1])
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err := c.Start(); err != nil {
+		if tun != nil {
+			tun.Close()
+		}
 		return nil, err
 	}
 	// The child cannot be reaped before the monitor calls Wait.
@@ -88,12 +106,16 @@ func (execRunner) Start(name string, args, env []string) (Process, error) {
 	if procDir != nil {
 		ticks, _, _ = processStat(procDir)
 	}
-	return &execProcess{cmd: c, startTicks: ticks, procDir: procDir}, nil
+	return &execProcess{cmd: c, startTicks: ticks, procDir: procDir, ownedTUN: tun, ownedIndex: index}, nil
 }
 func (p *execProcess) Wait() error {
 	err := p.cmd.Wait()
 	p.observationMu.Lock()
 	p.reaped = true
+	if p.ownedTUN != nil {
+		p.ownedTUN.Close()
+		p.ownedTUN = nil
+	}
 	if p.procDir != nil {
 		_ = p.procDir.Close()
 		p.procDir = nil
@@ -135,7 +157,7 @@ func (s *Supervisor) defaults() {
 		s.StopGrace = 3 * time.Second
 	}
 	if s.Runner == nil {
-		s.Runner = execRunner{}
+		s.Runner = execRunner{ownedTUN: s.OwnedTUN}
 	}
 	if s.Clock == nil {
 		s.Clock = realClock{}

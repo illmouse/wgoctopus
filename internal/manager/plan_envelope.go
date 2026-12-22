@@ -8,9 +8,10 @@ import (
 )
 
 type deviceObservation struct {
-	name string
-	live uapi.Live
-	plan reconcile.PlanResult
+	name   string
+	absent bool
+	live   uapi.Live
+	plan   reconcile.PlanResult
 }
 
 func (deviceObservation) String() string   { return "[redacted]" }
@@ -80,7 +81,7 @@ func (m *Manager) collectPlanLocked(v state.State) (planEnvelope, error) {
 	}
 	daemonEffects := planDaemonEffects(v, lifecycle.processes)
 	var observations []deviceObservation
-	devices, err := m.previewDevicesLocked(v, &observations)
+	devices, err := m.previewDevicesLocked(v, lifecycle.processes, &observations)
 	if err != nil {
 		return planEnvelope{}, errors.New("device snapshot unavailable")
 	}
@@ -93,6 +94,9 @@ func (m *Manager) collectPlanLocked(v state.State) (planEnvelope, error) {
 		return planEnvelope{}, errors.New("manager state changed during planning")
 	}
 	e := planEnvelope{desired: v, desiredRevision: uint64(v.Revision), desiredChecksum: v.Checksum(), appliedRevision: before.revision, appliedChecksum: before.checksum, lifecycle: lifecycle, intents: intents, devices: devices, observations: observations, daemonEffects: daemonEffects, storeEffect: storeEffect, firewall: firewall, links: links, routing: routing, hop: hop}
+	if err := composeHopFinish(&e); err != nil {
+		return planEnvelope{}, err
+	}
 	e.sequence = buildFrozenSequence(e)
 	e.domains = []planDomain{
 		{domain: "daemon", plannedEffects: []string{"ensure_calls", "managed_start_needed", "managed_removal_candidates"}, reasons: []string{"readiness_unknown", "unmanaged_socket_device_unknown", "removal_inventory_incomplete"}},

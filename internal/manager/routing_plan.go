@@ -15,6 +15,7 @@ type routingStage struct {
 	spec        netsetup.RouteSpec
 	observation netsetup.RoutingObservation
 	observed    bool
+	frozen      *netsetup.FrozenRouting
 	reason      string
 }
 
@@ -62,7 +63,11 @@ func (m *Manager) planRouting(v state.State, processes []daemon.ProcessSnapshot,
 					stage.reason = "routing_snapshot_unsupported_or_unavailable"
 				} else {
 					stage.observation, stage.observed = snapshot, true
-					if netsetup.PlanObservedRouting(snapshot, spec, ensure) != nil {
+					frozen, planErr := m.routingReservations.Compile(snapshot, spec, ensure)
+					if planErr == nil {
+						stage.frozen = &frozen
+					}
+					if planErr != nil {
 						stage.reason = "exclusive_routing_table_and_priority_ownership_unverified"
 					}
 				}

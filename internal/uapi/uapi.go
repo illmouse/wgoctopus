@@ -57,6 +57,8 @@ type Device interface {
 type Client struct {
 	Socket  string
 	Timeout time.Duration
+	// ValidateConn runs before any protocol bytes.
+	ValidateConn func(*net.UnixConn) error
 }
 
 // Parse decodes a WireGuard UAPI response into canonical live state.
@@ -155,10 +157,15 @@ func keyHex(s string) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 func decode64(s string) ([]byte, error) { return base64.StdEncoding.DecodeString(s) }
+
+var serializedFields = []string{"private_key", "listen_port", "jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5", "header_protection_key", "content_padding_addition", "rekey_after_time", "rekey_timeout", "reject_after_time", "keepalive_timeout", "max_handshake_attempts", "random_trailers", "disable_cookies"}
+
+// SerializedFields returns the supported interface fields in wire order.
+func SerializedFields() []string { return append([]string(nil), serializedFields...) }
+
 func Serialize(o Ops) (string, error) {
 	var b strings.Builder
-	keys := []string{"private_key", "listen_port", "jc", "jmin", "jmax", "s1", "s2", "s3", "s4", "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5", "header_protection_key", "content_padding_addition", "rekey_after_time", "rekey_timeout", "reject_after_time", "keepalive_timeout", "max_handshake_attempts", "random_trailers", "disable_cookies"}
-	for _, k := range keys {
+	for _, k := range serializedFields {
 		if v, ok := o.Fields[k]; ok {
 			if k == "private_key" || k == "header_protection_key" {
 				if k == "header_protection_key" && (v == "" || strings.Trim(v, "0") == "") {
@@ -252,6 +259,15 @@ func (c Client) request(req string, get bool) (Live, error) {
 		return Live{}, e
 	}
 	defer conn.Close()
+	if c.ValidateConn != nil {
+		unixConn, ok := conn.(*net.UnixConn)
+		if !ok {
+			return Live{}, fmt.Errorf("unexpected socket type")
+		}
+		if err := c.ValidateConn(unixConn); err != nil {
+			return Live{}, err
+		}
+	}
 	timeout := c.Timeout
 	if timeout == 0 {
 		timeout = 5 * time.Second

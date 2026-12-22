@@ -9,11 +9,13 @@ import (
 )
 
 type hopObservation struct {
-	snapshot hop.Snapshot
-	plan     hop.Plan
-	reasons  []string
-	complete bool
-	planned  bool
+	snapshot          hop.Snapshot
+	executionSnapshot hop.Snapshot
+	flows             []hop.FlowIdentity
+	plan              hop.Plan
+	reasons           []string
+	complete          bool
+	planned           bool
 }
 
 func (hopObservation) String() string   { return "[redacted]" }
@@ -48,9 +50,15 @@ func (m *Manager) planHop(v state.State, previouslyApplied bool, firewall firewa
 	snapshot.IPv4Filter = firewall.beforeFinish.IPv4Filter
 	snapshot.IPv4NAT = firewall.beforeFinish.IPv4NAT
 	snapshot.IPv4Forward = firewall.beforeFinish.IPv4Forward
+	result.executionSnapshot = snapshot
 	result.plan, err = hop.PlanSnapshot(snapshot, v.Hop)
 	if err != nil {
 		result.reasons = append(result.reasons, "hop_effects_unsupported")
+		return result
+	}
+	result.flows, err = hop.FreezeConntrack(result.plan.Conntrack)
+	if err != nil {
+		result.reasons = append(result.reasons, "conntrack_membership_unavailable")
 		return result
 	}
 	result.planned = true

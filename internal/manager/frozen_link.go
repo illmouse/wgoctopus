@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 
+	"github.com/illmouse/wgoctopus/internal/daemon"
 	"github.com/illmouse/wgoctopus/internal/netsetup"
 )
 
@@ -50,26 +51,60 @@ func (m *Manager) preflightLink(e planEnvelope, op frozenOperation) error {
 	if stage.exists && stage.observed.Index <= 0 {
 		return errors.New("invalid link identity")
 	}
-	if !stage.exists && (op.stage != "remove" || len(*op.link) != 0) {
+	if stage.launchIndex {
+		if stage.exists || op.stage != "ensure" {
+			return errors.New("invalid launch link reference")
+		}
+		launches := 0
+		for _, candidate := range e.sequence {
+			if candidate.kind == frozenDaemon && candidate.target == op.target && candidate.launch != nil {
+				launches++
+			}
+		}
+		if launches != 1 {
+			return errors.New("ambiguous launch link reference")
+		}
+	}
+	if !stage.exists && !stage.launchIndex && (op.stage != "remove" || len(*op.link) != 0) {
 		return errors.New("missing link target")
 	}
 	live, exists, err := backend.Observe(op.target)
 	if err != nil || exists != stage.exists || (exists && !reflect.DeepEqual(live, stage.observed)) {
 		return errors.New("stale link")
 	}
-	// Neither supervisor membership nor simulated firewall tags prove link ownership.
-	if len(*op.link) != 0 {
-		return errors.New("link ownership unverified")
+	if len(*op.link) != 0 && !stage.launchIndex {
+		supervisor, ok := m.Daemons.(*daemon.Supervisor)
+		if !ok || !supervisor.OwnsLink(op.target, stage.observed.Index) {
+			return errors.New("link ownership unverified")
+		}
 	}
 	return nil
 }
 
-func (m *Manager) dispatchLink(e planEnvelope, op frozenOperation) error {
+func (m *Manager) dispatchLink(e planEnvelope, op frozenOperation, receipts map[string]daemon.LaunchReceipt) error {
 	backend := m.Links.(netsetup.Netlink)
 	for _, stage := range e.links.stages {
 		if stage.name == op.target && stage.removal == (op.stage == "remove") {
+			index := stage.observed.Index
+			if stage.launchIndex {
+				receipt, ok := receipts[op.target]
+				if !ok || receipt.Process.Name != op.target || receipt.LinkIndex <= 0 {
+					return errors.New("launch link identity unavailable")
+				}
+				index = receipt.LinkIndex
+				live, exists, err := backend.Observe(op.target)
+				if err != nil || !exists || netsetup.ValidateOwnedTUNBaseline(live, index) != nil {
+					return errors.New("launch link baseline mismatch")
+				}
+			}
+			if len(*op.link) != 0 {
+				supervisor, ok := m.Daemons.(*daemon.Supervisor)
+				if !ok || !supervisor.OwnsLink(op.target, index) {
+					return errors.New("link ownership unverified")
+				}
+			}
 			for _, effect := range *op.link {
-				if err := backend.ApplyFrozenLink(op.target, stage.observed.Index, effect); err != nil {
+				if err := backend.ApplyFrozenLink(op.target, index, effect); err != nil {
 					m.recordFrozenFailure("link")
 					return err
 				}

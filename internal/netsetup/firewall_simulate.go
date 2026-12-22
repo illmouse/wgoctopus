@@ -91,6 +91,29 @@ func simulateFirewallChange(snapshot *FirewallSnapshot, change FirewallChange) e
 	if !exists {
 		return fmt.Errorf("missing firewall chain %s", chain)
 	}
+	if op == "-F" {
+		if len(args) != 2 || table.Policies[chain] != "" {
+			return fmt.Errorf("invalid chain flush")
+		}
+		table.Chains[chain] = nil
+		return nil
+	}
+	if op == "-X" {
+		if len(args) != 2 || table.Policies[chain] != "" || len(rules) != 0 {
+			return fmt.Errorf("invalid chain deletion")
+		}
+		for _, other := range table.Chains {
+			for _, rule := range other {
+				for i := 2; i+1 < len(rule); i++ {
+					if (rule[i] == "-j" || rule[i] == "-g") && rule[i+1] == chain {
+						return fmt.Errorf("chain is referenced")
+					}
+				}
+			}
+		}
+		delete(table.Chains, chain)
+		return nil
+	}
 	if op != "-A" && op != "-I" && op != "-D" {
 		return fmt.Errorf("unsupported firewall operation: %v", change.Args)
 	}
@@ -119,7 +142,7 @@ func simulateFirewallChange(snapshot *FirewallSnapshot, change FirewallChange) e
 	}
 	for i := 0; i < len(rest); i += 2 {
 		switch rest[i] {
-		case "-s", "-d", "-i", "-o", "-m", "--comment", "--ctstate", "-j", "--to-source":
+		case "-s", "-d", "-i", "-o", "-m", "--comment", "--ctstate", "-j", "--to-source", "-p", "--dport", "--sport", "--ctorigdst", "--ctorigdstport", "--to-destination":
 		default:
 			return fmt.Errorf("unsupported rule option: %s", rest[i])
 		}

@@ -119,6 +119,19 @@
 <p class="mt-2" role="status" aria-live="polite" data-diagnostic-status></p><div data-diagnostic-result></div>
 </div></div>
 {% endif %}
+{% if can_provision and reviewed_execution_enabled %}
+<div class="card mb-3" data-reviewed-plan data-preview-url="/v1/nodes/{{ node.id }}/dangerous-preview" data-approval-url="/v1/nodes/{{ node.id }}/dangerous-approval" data-loading="{{ t('review.loading') }}" data-ready="{{ t('review.ready') }}" data-expired="{{ t('review.expired') }}" data-unavailable="{{ t('review.unavailable') }}" data-refused="{{ t('review.refused') }}" data-uncertain="{{ t('review.uncertain') }}" data-applied="{{ t('review.applied') }}">
+<div class="card-body"><h2 class="card-title">{{ t('review.title') }}</h2>
+<p>{{ t('review.warning') }}</p>
+<button type="button" class="btn" data-review-request>{{ t('review.request') }}</button>
+<p class="mt-2" role="status" aria-live="polite" data-review-status></p>
+<div data-review-result></div>
+<label class="form-check mt-3"><input type="checkbox" class="form-check-input" data-review-ack><span class="form-check-label">{{ t('review.ack') }}</span></label>
+<button type="button" class="btn btn-outline-danger mt-2" data-review-confirm hidden disabled>{{ t('review.confirm') }}</button>
+<noscript><p>{{ t('diagnostic.javascript') }}</p></noscript>
+</div></div>
+<script src="/static/reviewed.js" defer></script>
+{% endif %}
 <h2 class="mb-3">{{ t("node.revisions") }}</h2>
 {% call data_table([t("node.revision"), t("node.revision_time"), t("node.revision_actor"), t("node.revision_reason"), t("node.revision_summary"), t("common.actions")], label=t("node.revisions")) %}
 {% for revision in revisions %}

@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"path/filepath"
 	"reflect"
 
+	"github.com/illmouse/wgoctopus/internal/daemon"
+	"github.com/illmouse/wgoctopus/internal/netsetup"
 	"github.com/illmouse/wgoctopus/internal/uapi"
 )
 
@@ -19,20 +22,21 @@ func (m *Manager) executeFrozen(e planEnvelope, expected managerVersion) error {
 	return m.executeFrozenLocked(e, expected)
 }
 
-// executeFrozenLocked is the mutation primitive for a future complete plan.
+// executeFrozenLocked executes a consumed server-owned reviewed plan.
 // The caller must own m.mu and consume a server-owned, identity-bound approval
-// before calling it. The current collector never produces an authoritative
-// envelope, so no existing endpoint can reach these mutations.
-func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) error {
+// before calling it. All preflight validation precedes the first mutation.
+func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) (result error) {
+	started := false
+	defer func() {
+		if result != nil && started && !m.frozenPartial {
+			m.recordFrozenFailure("sequence")
+		}
+	}()
 	if m.frozenPartial {
 		return errors.New("previous frozen execution has uncertain effects")
 	}
 	if err := validateFrozenSequence(e); err != nil {
 		return err
-	}
-	// This primitive cannot stand in for the side effects of configured managers.
-	if m.Daemons != nil || m.Firewall != nil || m.Router != nil || m.Hop != nil {
-		return errors.New("unsupported manager effects")
 	}
 	if !e.authoritative || len(e.domains) == 0 {
 		return errors.New("incomplete plan")
@@ -42,7 +46,7 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 			return errors.New("incomplete plan")
 		}
 		// Other domains need their own exact executor before they are enabled.
-		if domain.domain != "uapi" && domain.domain != "store" && domain.domain != "link" {
+		if domain.domain != "uapi" && domain.domain != "store" && domain.domain != "link" && domain.domain != "firewall" && domain.domain != "daemon" && domain.domain != "routing" && domain.domain != "hop" {
 			return errors.New("unsupported plan domain")
 		}
 	}
@@ -59,6 +63,17 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 	persisted, err := fileStore.snapshot()
 	if err != nil || !reflect.DeepEqual(persisted, e.lifecycle.persisted) {
 		return errors.New("stale store")
+	}
+	if m.Firewall != nil {
+		if err := m.preflightFirewall(e); err != nil {
+			return err
+		}
+	}
+	if err := m.preflightHop(e); err != nil {
+		return err
+	}
+	if err := m.preflightDomains(e); err != nil {
+		return err
 	}
 	linkCovered := false
 	for _, op := range e.sequence {
@@ -78,9 +93,21 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 		if m.Device != nil {
 			device = m.Device(observation.name)
 		}
-		live, err := device.Get()
-		if err != nil || !reflect.DeepEqual(live, observation.live) {
-			return errors.New("stale device")
+		absenceConfirmed := false
+		if observation.absent {
+			for _, op := range e.sequence {
+				if op.kind == frozenDaemon && op.target == observation.name && op.launch != nil {
+					absenceConfirmed = true
+				}
+			}
+		}
+		if !absenceConfirmed {
+			live, err := device.Get()
+			current := planEnvelope{observations: []deviceObservation{{live: live}}}
+			normalizeBoundObservation(&current)
+			if err != nil || !reflect.DeepEqual(current.observations[0].live, observation.live) {
+				return errors.New("stale device")
+			}
 		}
 		if _, exists := devices[observation.name]; exists {
 			return errors.New("ambiguous device target")
@@ -96,25 +123,10 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) e
 		}
 	}
 	// External writers can race after preflight; manager locking is process-local.
-	for _, op := range e.sequence {
-		switch op.kind {
-		case frozenLink:
-			if err := m.dispatchLink(e, op); err != nil {
-				return err
-			}
-		case frozenUAPI:
-			if len(op.uapi.Fields) != 0 || len(op.uapi.Peers) != 0 {
-				if err := devices[op.target].Set(*op.uapi); err != nil {
-					m.recordFrozenFailure("uapi")
-					return err
-				}
-			}
-		case frozenStore:
-			if err := fileStore.Store.SaveSerialized(op.store.content); err != nil {
-				m.recordFrozenFailure("store")
-				return err
-			}
-		}
+	started = true
+	runner := &checkedFrozenRunner{manager: m, envelope: e, devices: devices, fileStore: fileStore, firewallState: e.firewall.initial}
+	if err := runFrozenSequence(e.sequence, runner); err != nil {
+		return err
 	}
 	m.stateMu.Lock()
 	m.desired = cloneOperationState(e.desired)
@@ -154,4 +166,63 @@ func (m *Manager) recordFrozenFailure(domain string) {
 	m.frozenPartial = true
 	m.warnings = append(m.warnings, "frozen execution failed; live state may be partially changed")
 	slog.Error("frozen execution failed with uncertain effects", "domain", domain)
+}
+
+type checkedFrozenRunner struct {
+	manager       *Manager
+	envelope      planEnvelope
+	devices       map[string]uapi.Device
+	fileStore     FileStore
+	firewallState netsetup.FirewallSnapshot
+}
+
+func (r *checkedFrozenRunner) launcher() frozenLauncher {
+	return r.manager.Daemons.(*daemon.Supervisor)
+}
+func (r *checkedFrozenRunner) run(op frozenOperation, receipts map[string]daemon.LaunchReceipt) error {
+	switch op.kind {
+	case frozenHop:
+		var err error
+		r.firewallState, err = r.manager.dispatchHop(r.envelope, op, r.firewallState)
+		if err != nil {
+			return err
+		}
+	case frozenDaemon:
+		if err := r.manager.dispatchDaemon(op); err != nil {
+			return err
+		}
+	case frozenRouting:
+		if err := r.manager.dispatchRouting(op); err != nil {
+			return err
+		}
+	case frozenFirewall:
+		backend := r.manager.Firewall.(netsetup.IPTables)
+		if err := backend.ApplyFrozenFirewall(r.firewallState, *op.firewall); err != nil {
+			r.manager.recordFrozenFailure("firewall")
+			return err
+		}
+		r.firewallState, _ = netsetup.ValidateFrozenFirewall(r.firewallState, *op.firewall)
+	case frozenLink:
+		if err := r.manager.dispatchLink(r.envelope, op, receipts); err != nil {
+			return err
+		}
+	case frozenUAPI:
+		if len(op.uapi.Fields) != 0 || len(op.uapi.Peers) != 0 {
+			device := r.devices[op.target]
+			if receipt, ok := receipts[op.target]; ok {
+				supervisor := r.manager.Daemons.(*daemon.Supervisor)
+				device = uapi.Client{Socket: filepath.Join(r.manager.socketDir(), op.target+".sock"), ValidateConn: func(conn *net.UnixConn) error { return supervisor.ValidateLaunchConn(receipt, conn) }}
+			}
+			if err := device.Set(*op.uapi); err != nil {
+				r.manager.recordFrozenFailure("uapi")
+				return err
+			}
+		}
+	case frozenStore:
+		if err := r.fileStore.Store.SaveSerialized(op.store.content); err != nil {
+			r.manager.recordFrozenFailure("store")
+			return err
+		}
+	}
+	return nil
 }

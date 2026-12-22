@@ -1142,6 +1142,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             diff_revision=diff, diff_changes=diff_changes,
             agent_images=images, agent_delivery_default=provision().settings.agent_delivery_mode,
             can_provision=webauth.has_role(info.role, "admin"), scan=scan,
+            reviewed_execution_enabled=os.getenv("WGOCTOPUS_REVIEWED_EXECUTION", "").lower() == "true",
         )
 
     @app.post("/ui/nodes/{node_id}/addresses/scan", include_in_schema=False)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"reflect"
 
 	"github.com/vishvananda/netlink"
 )
@@ -65,4 +66,22 @@ func PlanLinkEnsure(snapshot LinkSnapshot, address string, mtu int) ([]LinkEffec
 		effects = append(effects, LinkEffect{Kind: "set_up"})
 	}
 	return effects, nil
+}
+
+// OwnedTUNBaseline models the supported AWG daemon's inherited-TUN state
+// after initialization, apart from the launch-assigned index. The pinned daemon
+// sets MTU 1420 before opening its UAPI socket.
+func OwnedTUNBaseline(index int) LinkSnapshot {
+	return LinkSnapshot{Index: index, MTU: 1420, IPv4Addresses: []string{}, addresses: []netlink.Addr{}}
+}
+
+func ValidateOwnedTUNBaseline(snapshot LinkSnapshot, index int) error {
+	if index <= 0 || !reflect.DeepEqual(snapshot, OwnedTUNBaseline(index)) {
+		return fmt.Errorf("owned TUN baseline mismatch")
+	}
+	return nil
+}
+
+func PlanOwnedTUNEnsure(address string, mtu int) ([]LinkEffect, error) {
+	return PlanLinkEnsure(OwnedTUNBaseline(1), address, mtu)
 }

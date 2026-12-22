@@ -23,17 +23,18 @@ type Applier interface{ Apply(state.State, bool) error }
 type MetricsCollector interface{ Render(context.Context) []byte }
 
 type Server struct {
-	Token        string
-	AllowMetrics bool
-	Metrics      func() string
-	Collector    MetricsCollector
-	Applier      Applier
-	HopEnabled   bool
-	Apply        func(state.State, bool) error // Deprecated: use Applier.
-	ApplyTimeout time.Duration
-	applyMu      sync.Mutex
-	mu           sync.RWMutex
-	applied      state.State
+	Token            string
+	AllowMetrics     bool
+	Metrics          func() string
+	Collector        MetricsCollector
+	Applier          Applier
+	HopEnabled       bool
+	DangerousEnabled bool                          // Default-off reviewed execution gate.
+	Apply            func(state.State, bool) error // Deprecated: use Applier.
+	ApplyTimeout     time.Duration
+	applyMu          sync.Mutex
+	mu               sync.RWMutex
+	applied          state.State
 }
 
 type stateSource interface{ Applied() state.State }
@@ -73,6 +74,8 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("/v1/state", s.state)
 	m.HandleFunc("/v1/device-preview", s.devicePreview)
 	m.HandleFunc("/v1/plan-diagnostic", s.planDiagnostic)
+	m.HandleFunc("/v1/reviewed-plan", s.boundPlan)
+	m.HandleFunc("/v1/reviewed-execute", s.boundPlan)
 	return m
 }
 func (s *Server) auth(r *http.Request) bool {
@@ -105,7 +108,10 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "hop mode is disabled on this agent (start with --hop-enabled)", 422)
 			return
 		}
-		force := r.URL.Query().Get("allow_dangerous") == "true"
+		if r.URL.Query().Get("allow_dangerous") == "true" {
+			http.Error(w, "legacy dangerous override is disabled; use reviewed execution", http.StatusConflict)
+			return
+		}
 		s.applyMu.Lock()
 		defer s.applyMu.Unlock()
 		applied := s.currentState()
@@ -118,9 +124,9 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 			var e error
 			done := make(chan error, 1)
 			if apply != nil {
-				go func() { done <- apply.Apply(v, force) }()
+				go func() { done <- apply.Apply(v, false) }()
 			} else {
-				go func() { done <- s.Apply(v, force) }()
+				go func() { done <- s.Apply(v, false) }()
 			}
 			timeout := s.ApplyTimeout
 			if timeout <= 0 {

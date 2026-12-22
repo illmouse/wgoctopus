@@ -40,6 +40,7 @@ type config struct {
 	Token                                                     secret
 	StateDir, DaemonBin, SockDir, IPTablesBin, LogLevel       string
 	MetricsPublic, AllowPublicListen, ShowVersion, HopEnabled bool
+	ReviewedExecution                                         bool
 	ApplyTimeout                                              time.Duration
 	KeeperInterval                                            time.Duration
 	KeeperDisable                                             bool
@@ -57,6 +58,7 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	fs.StringVar(&c.DaemonBin, "daemon-bin", "amneziawg-go", "AWG daemon executable")
 	fs.StringVar(&c.SockDir, "sock-dir", "/var/run/amneziawg", "AWG UAPI socket directory")
 	fs.StringVar(&c.IPTablesBin, "iptables-bin", "iptables", "iptables executable")
+	fs.BoolVar(&c.ReviewedExecution, "reviewed-execution", strings.EqualFold(getenv("WGOCTOPUS_REVIEWED_EXECUTION"), "true"), "enable frozen reviewed node transactions (requires separate acceptance)")
 	fs.BoolVar(&c.HopEnabled, "hop-enabled", strings.EqualFold(getenv("WGOCTOPUS_HOP_ENABLED"), "true"), "enable hop forwarding mode")
 	fs.StringVar(&c.PullServer, "pull-server", getenv("WGOCTOPUS_PULL_SERVER"), "SSH reverse tunnel server")
 	fs.StringVar(&c.PullUser, "pull-user", getenv("WGOCTOPUS_PULL_USER"), "SSH user")
@@ -175,7 +177,7 @@ func run(ctx context.Context, cfg config) error {
 	if cfg.HopEnabled {
 		collector.HopStats = mgr.HopStats
 	}
-	srv := &api.Server{Token: string(cfg.Token), AllowMetrics: cfg.MetricsPublic, Applier: mgr, Collector: collector, HopEnabled: cfg.HopEnabled, ApplyTimeout: cfg.ApplyTimeout}
+	srv := &api.Server{Token: string(cfg.Token), AllowMetrics: cfg.MetricsPublic, Applier: mgr, Collector: collector, HopEnabled: cfg.HopEnabled, DangerousEnabled: cfg.ReviewedExecution, ApplyTimeout: cfg.ApplyTimeout}
 	httpSrv := &http.Server{Addr: cfg.Listen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	bootCtx, cancelBoot := context.WithCancel(ctx)
 	defer cancelBoot()

@@ -64,15 +64,17 @@ type Manager struct {
 	Hop       HopApplier
 	Router    PolicyRouter
 
-	mu              sync.Mutex
-	stateMu         sync.RWMutex
-	desired         state.State
-	appliedRevision int64
-	checksum        string
-	hopWasApplied   bool
-	warnings        []string
-	routeWarnings   map[string]string
-	frozenPartial   bool
+	mu                  sync.Mutex
+	stateMu             sync.RWMutex
+	desired             state.State
+	appliedRevision     int64
+	checksum            string
+	hopWasApplied       bool
+	warnings            []string
+	routeWarnings       map[string]string
+	frozenPartial       bool
+	boundPlans          map[string]retainedPlan
+	routingReservations netsetup.RoutingReservations
 }
 
 // FileStore adapts the filesystem store to Manager's presence-aware store API.

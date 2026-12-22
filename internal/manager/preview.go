@@ -3,7 +3,10 @@ package manager
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
+
+	"github.com/illmouse/wgoctopus/internal/daemon"
 	"sort"
 
 	"github.com/illmouse/wgoctopus/internal/netsetup"
@@ -43,7 +46,7 @@ func (m *Manager) PreviewDevices(v state.State) ([]DevicePreview, error) {
 	return envelope.devices, nil
 }
 
-func (m *Manager) previewDevicesLocked(v state.State, observations *[]deviceObservation) ([]DevicePreview, error) {
+func (m *Manager) previewDevicesLocked(v state.State, processes []daemon.ProcessSnapshot, observations *[]deviceObservation) ([]DevicePreview, error) {
 	if err := v.Validate(); err != nil {
 		return nil, err
 	}
@@ -56,8 +59,16 @@ func (m *Manager) previewDevicesLocked(v state.State, observations *[]deviceObse
 			dev = m.Device(in.Name)
 		}
 		live, err := dev.Get()
+		absent := false
 		if err != nil {
-			return nil, errors.New("live device unavailable")
+			reader, ok := m.Links.(interface {
+				Observe(string) (netsetup.LinkSnapshot, bool, error)
+			})
+			if !ok || !deviceAuthoritativelyAbsent(in.Name, m.socketDir(), processes, reader.Observe, os.Stat, os.Lstat) {
+				return nil, errors.New("live device unavailable")
+			}
+			live = uapi.Live{}
+			absent = true
 		}
 		// Copy backend-owned maps and slices before retaining an observation.
 		data, err := json.Marshal(live)
@@ -70,12 +81,12 @@ func (m *Manager) previewDevicesLocked(v state.State, observations *[]deviceObse
 		}
 		live = frozen
 		plan := reconcile.Plan(in, live)
-		*observations = append(*observations, deviceObservation{name: in.Name, live: live, plan: plan})
+		*observations = append(*observations, deviceObservation{name: in.Name, live: live, plan: plan, absent: absent})
 		p := DevicePreview{Interface: in.Name, Fields: map[string]string{}, Peers: []PeerPreview{}, Dangerous: plan.Dangerous}
 		if m.Links == nil {
 			return nil, errors.New("link snapshot unavailable")
 		}
-		{
+		if !absent {
 			reader, ok := m.Links.(interface {
 				Snapshot(string) (netsetup.LinkSnapshot, error)
 			})
@@ -102,4 +113,25 @@ func (m *Manager) previewDevicesLocked(v state.State, observations *[]deviceObse
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// Independent supervisor, kernel-link and filesystem evidence is required.
+func deviceAuthoritativelyAbsent(name, socketDir string, processes []daemon.ProcessSnapshot,
+	observe func(string) (netsetup.LinkSnapshot, bool, error),
+	stat, lstat func(string) (os.FileInfo, error)) bool {
+	for _, process := range processes {
+		if process.Name == name {
+			return false
+		}
+	}
+	_, exists, err := observe(name)
+	if err != nil || exists {
+		return false
+	}
+	dir, err := stat(socketDir)
+	if err != nil || !dir.IsDir() {
+		return false
+	}
+	_, err = lstat(filepath.Join(socketDir, name+".sock"))
+	return errors.Is(err, os.ErrNotExist)
 }

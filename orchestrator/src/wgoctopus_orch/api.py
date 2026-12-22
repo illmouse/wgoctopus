@@ -2080,12 +2080,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         return {"status": "preview_unavailable", "approval_available": False,
                 "node_id": ident, "actor": actor, "connection": identity, "diagnostic": plan}
 
-    @app.post("/v1/nodes/{ident}/dangerous-approval")
-    async def dangerous_approval(ident: int, actor=Depends(token_admin), s: Session = Depends(db)):
-        if not s.get(Node, ident):
-            raise HTTPException(404, "unknown node")
-        raise HTTPException(409, detail={"code": "preview_unavailable",
-                                         "message": "Verified execution is unavailable"})
+    from .reviewed_routes import register_reviewed_routes
+    register_reviewed_routes(app, token_admin, db, cipher)
 
     @app.post("/v1/nodes/{ident}/device-preview")
     async def device_preview(ident: int, response: Response, actor=Depends(token_admin), s: Session = Depends(db)):
