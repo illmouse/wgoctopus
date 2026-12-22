@@ -362,6 +362,7 @@ class ProvisionRunner:
             checkpoint = s.get(ProvisionHandoff, node.id)
             recovering = bool(checkpoint and checkpoint.status == "pending")
             completed_handoff = bool(checkpoint and checkpoint.status == "completed")
+            manual_handoff = bool(checkpoint and checkpoint.status == "manual_action")
             node_po = dict(node.provision_options or {})
             stored_ssh_user = node.ssh_user
             login = None if node.ssh_private_key_enc else (options.get("login_user") or node_po.get("login_user"))
@@ -370,6 +371,8 @@ class ProvisionRunner:
         subject = snapshot["name"]
         self._event("provision.started", subject, {"job_id": job_id})
         try:
+            if manual_handoff:
+                raise ProvisionError("manual handoff identity cannot be verified; manual reconciliation required")
             if completed_handoff:
                 with self.session_factory.begin() as s:
                     if s.bind.dialect.name == "sqlite":

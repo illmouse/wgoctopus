@@ -189,6 +189,44 @@ def test_unverified_auth_does_not_checkpoint_configured_key(setup_runner, auth_m
         assert checkpoint.status == 'manual_action'
 
 
+@pytest.mark.parametrize('options', [{}, {'harden': True}, {'harden': False}])
+def test_manual_handoff_retry_does_not_dispatch_installer(setup_runner, options):
+    factory, runner, executor, node_id = setup_runner
+    executor.bootstrap_auth_method = 'password'
+    job = runner.create_job(node_id, {})
+    asyncio.run(runner.run_job(job))
+    with factory() as s:
+        checkpoint = s.get(ProvisionHandoff, node_id)
+        node = s.get(Node, node_id)
+        assert checkpoint.status == 'manual_action'
+        handoff = (checkpoint.bootstrap_user, checkpoint.bootstrap_public_key,
+                   checkpoint.bootstrap_auth_method, checkpoint.status, checkpoint.original_host,
+                   checkpoint.original_port, checkpoint.harden_opt_in)
+        credentials = (node.ssh_user, node.ssh_private_key_enc, node.ssh_public_key, node.ssh_password_enc)
+    commands = list(executor.commands)
+    verifications = executor.verifications
+
+    def reject_connection(*_args):
+        pytest.fail('manual handoff retry opened an executor')
+
+    runner.executor_factory = reject_connection
+    retry = runner.create_job(node_id, options)
+    asyncio.run(runner.run_job(retry))
+    with factory() as s:
+        checkpoint = s.get(ProvisionHandoff, node_id)
+        node = s.get(Node, node_id)
+        assert (checkpoint.bootstrap_user, checkpoint.bootstrap_public_key,
+                checkpoint.bootstrap_auth_method, checkpoint.status, checkpoint.original_host,
+                checkpoint.original_port, checkpoint.harden_opt_in) == handoff
+        assert (node.ssh_user, node.ssh_private_key_enc, node.ssh_public_key, node.ssh_password_enc) == credentials
+        assert s.get(ProvisionCandidate, node_id) is None
+        result = s.get(ProvisionJob, retry)
+        assert result.state == 'failed'
+        assert 'manual reconciliation required' in result.error
+    assert executor.commands == commands
+    assert executor.verifications == verifications
+
+
 def test_same_user_protects_original_key(setup_runner):
     factory, runner, executor, node_id = setup_runner
     executor.bootstrap_user = 'wgoctopus'
