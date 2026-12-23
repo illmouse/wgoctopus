@@ -1417,6 +1417,8 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         info, denied = check(request, "admin", write=True, page=False)
         if denied:
             return denied
+        if getattr(app.state, "observation_only", False):
+            return message(request, info, 409, "Provisioning is disabled in observation-only mode.")
         form = await form_data(request)
         with sessions() as s:
             node = node_view(s, node_id)
@@ -1455,6 +1457,8 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         info, denied = check(request, "admin", write=True, page=False)
         if denied:
             return denied
+        if getattr(app.state, "observation_only", False):
+            return message(request, info, 409, "Provisioning is disabled in observation-only mode.")
         form = await form_data(request)
         try:
             with sessions.begin() as s:

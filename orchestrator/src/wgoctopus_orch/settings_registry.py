@@ -236,6 +236,7 @@ SPECS: tuple[Spec, ...] = (
     _s("ssh_connect_timeout", "float", 15, parse=_float, group="ssh", restart_required=True),
     _s("agent_request_timeout", "float", 30, parse=_float, group="agent", restart_required=True),
     _s("reconcile_interval", "float", 30, parse=_float, group="reconcile", restart_required=True),
+    _s("reconcile_observation_only", "bool", False, parse=_lower_bool, group="reconcile", restart_required=True),
     _s("health_interval", "float", 15, parse=_float, group="health", restart_required=True),
     _s("health_fail_threshold", "int", 3, parse=_int, group="health", restart_required=True),
     _s("reconcile_concurrency", "int", 4, parse=_int, group="reconcile", restart_required=True),

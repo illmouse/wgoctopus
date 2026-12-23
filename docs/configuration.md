@@ -1,5 +1,12 @@
 # Configuration
 
+## Observation-only reconciliation
+
+Set `WGOCTOPUS_RECONCILE_OBSERVATION_ONLY=true` to opt in at startup. The reconciler reads agent state and metrics, including for pinned nodes, without applying desired state or publishing bind acknowledgements. It reports `DRIFT` when the observed revision differs from the desired revision or a known applied checksum changes; `OBSERVED` means no such difference was detected, not that runtime state is verified or in sync. State and outcome metrics are memory-only and reset on restart. A missing baseline cannot establish checksum drift.
+
+Observations require a current verified SSH identity receipt for the node. Direct transport, SSH TOFU, a pull listener, and startup bootstrap apply conflict with this mode and prevent startup. Unverified or unavailable nodes remain `UNKNOWN`. Background provisioning, provisioning recovery, automatic SSH key rotation, failover evaluation and confirmation, probe evaluation, and reviewed execution through the reconciler are disabled. Agent metrics and local observation/statistics records may still be written. This is a reconciliation safeguard, not a global read-only API: some independent administrative configuration and maintenance operations remain available and must be controlled separately. Restart to change the mode. Startup resolves this setting after bootstrap seeding; environment values take precedence. If startup bootstrap seeds observation-only, startup fails because bootstrap apply conflicts with the mode. The seed has already been committed: disable startup bootstrap apply before restarting.
+
+
 The rules are in [architecture.md](architecture.md#configuration-principle): everything is configurable in the UI; ENV values are shown but locked; BOOTSTRAP only seeds; precedence is `env` > database > default.
 
 This page classifies the current settings (audit of 2026-12-02) and describes the planned implementation. **Status: partly implemented.** Steps 1 to 4 of the plan below (registry, storage, live accessor, bootstrap seeding) are done (roadmap 8a.2). Settings are still read once at startup, from ENV only, except the failover group, which already reads and writes the `settings` table. Settings are read through the live accessor; bootstrap `settings.values` seeds the database once.

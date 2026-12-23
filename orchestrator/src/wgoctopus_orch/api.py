@@ -532,6 +532,17 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             except Exception:  # an unmigrated or unavailable database is reported by the readiness checks
                 log.exception("could not adopt a legacy API token hash")
             alert_settings.attach_db(sessions, cipher)
+            def validate_observation_mode():
+                if not alert_settings.reconcile_observation_only:
+                    return
+                if reconciler is not None or pull_server is not None:
+                    raise ValueError("observation-only reconciliation requires the built-in reconciler and no pull server")
+                if (alert_settings.transport != "ssh" or alert_settings.ssh_tofu or
+                        alert_settings.pull_listen or
+                        (alert_settings.bootstrap_file and alert_settings.bootstrap_apply)):
+                    raise ValueError("observation-only reconciliation requires pinned SSH, no pull listener, and no bootstrap apply")
+
+            validate_observation_mode()
             service.set_revision_keep_source(lambda: alert_settings.revision_history_keep)
             if alert_settings.web_enabled and alert_settings.web_admin_password:
                 with sessions.begin() as session:
@@ -564,11 +575,16 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                     paths = exc.errors if isinstance(exc, bootstrap.BootstrapError) else ["/"]
                     log.error("Bootstrap failed at paths: %s", ", ".join(paths))
                     raise
+            # Bootstrap may seed and reload settings. Freeze the effective mode only afterwards.
+            validate_observation_mode()
+            observation_only = alert_settings.reconcile_observation_only
+            app.state.observation_only = observation_only
             app.state.provision = provision or ProvisionRunner(sessions, cipher, alert_settings)
             try:
-                app.state.provision.recover_interrupted()
-                if enabled:
-                    app.state.provision.auto_provision()
+                if not observation_only:
+                    app.state.provision.recover_interrupted()
+                    if enabled:
+                        app.state.provision.auto_provision()
             except Exception as exc:
                 log.error("Provisioning startup failed (%s)", type(exc).__name__)
             if pull_server is not None:
@@ -600,15 +616,15 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             task = asyncio.create_task(app.state.reconciler.run(stop)) if app.state.reconciler else None
             transport_factory = getattr(app.state.reconciler, "transport_factory", None)
             health_checker = (HealthChecker(sessions, transport_factory, alert_settings)
-                              if transport_factory else None)
+                              if transport_factory and not observation_only else None)
             app.state.health_checker = health_checker
             health_task = asyncio.create_task(health_checker.run(stop)) if health_checker else None
             ssh_pool = getattr(app.state.reconciler, "ssh_pool", None)
             watchdog_task = (asyncio.create_task(ssh_pool.run_watchdog(stop, sessions))
                              if ssh_pool and alert_settings.ssh_watchdog_interval > 0 else None)
             alert_task = asyncio.create_task(app.state.alerts.run(stop)) if app.state.alerts else None
-            app.state.failover = failover
-            if app.state.failover is None and app.state.reconciler:
+            app.state.failover = None if observation_only else failover
+            if not observation_only and app.state.failover is None and app.state.reconciler:
                 app.state.failover = build_failover(sessions, app.state.reconciler, alert_settings,
                     on_executed=lambda instance_id, node_id: kick_for_failover(instance_id, node_id))
             async def failover_loop():
@@ -623,9 +639,12 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                     except TimeoutError:
                         pass
             failover_task = asyncio.create_task(failover_loop()) if app.state.failover else None
-            rotation_task = asyncio.create_task(
+            rotation_task = (asyncio.create_task(
                 key_rotation.rotation_loop(stop, alert_settings, cipher, sessions))
-            if bot is not None:
+                if not observation_only else None)
+            if observation_only:
+                app.state.telegram_bot = None
+            elif bot is not None:
                 app.state.telegram_bot = bot
             elif alert_settings.telegram_buttons_enabled and app.state.failover:
                 from .telegram_bot import TelegramBot
@@ -1585,6 +1604,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @app.post("/v1/nodes/{ident}/provision",dependencies=[Depends(auth)],status_code=202)
     async def start_provision(ident:int,body:ProvisionIn=Body(default=ProvisionIn()),s:Session=Depends(db)):
+        if getattr(app.state, "observation_only", False):
+            raise HTTPException(409, "provisioning disabled in observation-only mode")
         n=s.get(Node,ident)
         if not n: raise HTTPException(404,"unknown node")
         options={**{k: v for k, v in (n.provision_options or {}).items()
@@ -2179,12 +2200,16 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @app.post("/v1/nodes/rotate-ssh-keys",dependencies=[Depends(auth)])
     async def rotate_ssh_keys():
+        if app.state.observation_only:
+            raise HTTPException(409, "SSH key rotation disabled in observation-only mode")
         results=await key_rotation.rotate_all_nodes(alert_settings,cipher,sessions,actor="api")
         rotated=sum(r["status"]=="rotated" for r in results)
         return {"results":results,"rotated":rotated,"failed":len(results)-rotated}
 
     @app.post("/v1/nodes/{ident}/rotate-ssh-key",dependencies=[Depends(auth)])
     async def rotate_ssh_key(ident:int):
+        if app.state.observation_only:
+            raise HTTPException(409, "SSH key rotation disabled in observation-only mode")
         try:
             return await key_rotation.rotate_node_ssh_key(ident,alert_settings,cipher,sessions,actor="api")
         except key_rotation.KeyRotationError as exc:

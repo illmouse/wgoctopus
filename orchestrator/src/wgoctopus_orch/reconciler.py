@@ -16,7 +16,7 @@ from .agent_client import AgentClient
 from .agent_metrics import extract_peer_stats, parse_agent_metrics
 from .device_stats import mark_node_stats_stale, record_peer_scrape
 from .health import record_connectivity_event
-from .models import Event, HopLink, Instance, Node, NodeObserved, Peer, Placement, Probe, now_utc
+from .models import Event, HopLink, Instance, Node, NodeObserved, NodeRevision, Peer, Placement, Probe, now_utc
 from .probe_status import ProbeState, ProbeStatusTracker
 from .push import PushOutcome, PushStatus, push_node
 from .renderer import HopBindUnconfirmed, probe_iface_name
@@ -36,6 +36,8 @@ class NodeState(StrEnum):
     BLOCKED_AUTH = "BLOCKED_AUTH"
     DISABLED = "DISABLED"
     UNKNOWN = "UNKNOWN"
+    DRIFT = "DRIFT"
+    OBSERVED = "OBSERVED"
 
 
 @dataclass
@@ -69,6 +71,7 @@ class Reconciler:
         self.session_factory, self.transport_factory, self.settings = session_factory, transport_factory, settings
         self.clock, self.sleep, self.random_fn = clock, sleep, random_fn
         self.crypto = crypto
+        self.observation_only = getattr(settings, "reconcile_observation_only", False)
         self._status, self._next = {}, {}
         try:
             with self.session_factory() as session:
@@ -129,7 +132,8 @@ class Reconciler:
             log.exception("Failed to publish ready hops")
 
     async def reconcile_once(self, node_ids=None):
-        self._retry_ready_hops()
+        if not self.observation_only:
+            self._retry_ready_hops()
         with self.session_factory() as session:
             query = select(Node.id)
             if node_ids is not None:
@@ -159,7 +163,8 @@ class Reconciler:
                 return ident, await self._one(ident)
 
         pairs = await asyncio.gather(*(run(i) for i in ids))
-        self._retry_ready_hops()
+        if not self.observation_only:
+            self._retry_ready_hops()
         return {i: outcome for i, outcome in pairs if outcome is not None}
 
     async def _one(self, ident, allow_dangerous=False):
@@ -173,6 +178,8 @@ class Reconciler:
             lock.release()
 
     async def _push_one(self, ident, allow_dangerous=False):
+        if self.observation_only:
+            return await self._observe_one(ident)
         previous = self._status.get(ident, NodeStatus())
         started = datetime.now().astimezone()
         push_started = self.clock()
@@ -254,6 +261,47 @@ class Reconciler:
         # Expose monotonic retry deadlines as UTC timestamps only where meaningful.
         return outcome
 
+    async def _observe_one(self, ident):
+        started = datetime.now().astimezone()
+        state = NodeState.UNKNOWN
+        outcome = PushOutcome(PushStatus.FAILED, error="observation unavailable")
+        try:
+            with self.session_factory() as session:
+                node = session.get(Node, ident)
+                if node is None or not node.enabled:
+                    return PushOutcome(PushStatus.SKIPPED_DISABLED)
+                revision = session.get(NodeRevision, ident)
+                observed = session.get(NodeObserved, ident)
+                async with self.transport_factory(node).open(node) as conn:
+                    self._require_observation_identity(conn, node)
+                    remote_revision, checksum, _ = await asyncio.wait_for(
+                        AgentClient(conn).get_state(), timeout=self.settings.reconcile_node_timeout)
+                    self._require_observation_identity(conn, node)
+                if type(remote_revision) is not int or remote_revision < 0:
+                    raise ValueError("invalid agent revision")
+                drift = revision is not None and revision.desired_revision != remote_revision
+                if (observed and observed.applied_revision == remote_revision and
+                        observed.applied_checksum and checksum != observed.applied_checksum):
+                    drift = True
+                state = NodeState.DRIFT if drift else NodeState.OBSERVED
+                outcome = PushOutcome(PushStatus.UP_TO_DATE, remote_revision,
+                                      error="remote state drift" if drift else None)
+        except Exception as exc:
+            log.debug("Observation failed for node %s (%s)", ident, type(exc).__name__)
+        self._status[ident] = NodeStatus(state=state, last_attempt_at=started, last_outcome=outcome)
+        self._outcomes[outcome.status.value] = self._outcomes.get(outcome.status.value, 0) + 1
+        if state in {NodeState.OBSERVED, NodeState.DRIFT}:
+            await self._scrape(ident)
+        return outcome
+
+    @staticmethod
+    def _require_observation_identity(conn, node):
+        receipt = conn.verified_identity_receipt()
+        address = (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port, node.mgmt_mode)
+        if (receipt is None or receipt.node_key != node.id or receipt.address != address or
+                not conn.diagnostic_connection_current()):
+            raise ValueError("verified node identity required")
+
     async def _scrape(self, ident):
         if not getattr(self.settings, "scrape_enabled", True):
             return
@@ -266,11 +314,15 @@ class Reconciler:
                 transport = self.transport_factory(node)
                 async def fetch():
                     async with transport.open(node) as conn:
+                        if self.observation_only:
+                            self._require_observation_identity(conn, node)
                         text = await AgentClient(conn, timeout=getattr(
                             self.settings, "scrape_timeout", 10)).metrics_text()
                         samples = parse_agent_metrics(text)
                         if not samples:
                             raise ValueError("metrics response contains no valid samples")
+                        if self.observation_only:
+                            self._require_observation_identity(conn, node)
                     with self.session_factory() as seen_session:
                         observed = seen_session.get(NodeObserved, ident)
                         if observed is None:
@@ -303,7 +355,8 @@ class Reconciler:
             self._scrapes[ident] = Scrape(at, False,
                                           previous.interfaces if previous else {},
                                           previous.peers if previous else {})
-        self._evaluate_probes(ident)
+        if not self.observation_only:
+            self._evaluate_probes(ident)
 
     def _evaluate_probes(self, node_id):
         with self.session_factory() as session:
@@ -365,6 +418,8 @@ class Reconciler:
         return result
 
     async def apply_dangerous(self, node_id):
+        if self.observation_only:
+            return PushOutcome(PushStatus.FAILED, error="apply disabled in observation-only mode")
         self._event(node_id, "reconcile.dangerous_override_refused", {"code": "preview_unavailable"})
         return PushOutcome(PushStatus.FAILED, code="preview_unavailable",
                            error="A live apply preview and bound approval are required before dangerous changes can be applied.")

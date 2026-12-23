@@ -18,6 +18,9 @@ def register_reviewed_routes(app, admin, db, crypto):
         session.commit()
 
     def gate(session, node_id, actor):
+        if getattr(app.state, 'observation_only', False):
+            refused(session, node_id, actor, 'observation_only')
+            raise HTTPException(409, detail={'code': 'observation_only'})
         if os.getenv('WGOCTOPUS_REVIEWED_EXECUTION', '').lower() != 'true':
             refused(session, node_id, actor, 'reviewed_execution_disabled')
             raise HTTPException(409, detail={'code': 'reviewed_execution_disabled'})

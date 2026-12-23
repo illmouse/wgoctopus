@@ -81,11 +81,9 @@ async def test_mixed_agent_upgrade_keeps_legacy_route_but_blocks_unverified_bind
     bound = current_state(session, node.id, crypto)
     with pytest.raises(HopBindUnconfirmed):
         render_node_state(session, hop.id, crypto)
-    # An old agent may accept the state yet omit runtime verification entirely.
-    legacy_applied = response(bound)
-    del legacy_applied[1]['runtime_verified']
-    outcome = await push_node(session, node.id, transport=Transport([applied, (204, None), legacy_applied]), crypto=crypto)
-    assert outcome.status == PushStatus.OK
+    # The legacy write is blocked before an old agent can accept it.
+    outcome = await push_node(session, node.id, transport=Transport([applied]), crypto=crypto)
+    assert outcome.status == PushStatus.BLOCKED_DANGEROUS
     observed = session.get(NodeObserved, node.id)
     assert observed is None or observed.bind_ack_revision is None
     with pytest.raises(HopBindUnconfirmed):
@@ -102,8 +100,8 @@ async def test_old_agent_rejecting_bind_keeps_hop_blocked(session, crypto):
     hop, node, instance = setup_route(session, crypto, bind_ip='192.0.2.11')
     old = response({'revision': 0, 'interfaces': []})
     del old[1]['runtime_verified']
-    result = await push_node(session, node.id, transport=Transport([old, (422, {'error': 'unsupported bind_ip'})]), crypto=crypto)
-    assert result.status == PushStatus.INVALID
+    result = await push_node(session, node.id, transport=Transport([old]), crypto=crypto)
+    assert result.status == PushStatus.BLOCKED_DANGEROUS
     observed = session.get(NodeObserved, node.id)
     assert observed is None or observed.bind_ack_revision is None
     with pytest.raises(HopBindUnconfirmed):

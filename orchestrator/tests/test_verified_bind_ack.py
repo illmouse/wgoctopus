@@ -119,7 +119,8 @@ async def test_legacy_delivery_without_bind_or_evidence(session, crypto):
 @pytest.mark.asyncio
 async def test_put_fallback_preserves_legacy_success_without_ack(session, crypto):
     node, desired = setup_node(session, crypto)
-    old = {'revision': 0, 'interfaces': []}
+    old = copy.deepcopy(desired)
+    old['revision'] = 0
     failure = httpx.ConnectError('offline', request=httpx.Request('GET', 'http://agent/v1/state'))
     result = await push_node(session, node.id, transport=Transport([response(old), (204, None), failure]), crypto=crypto)
     assert result.status == PushStatus.OK
@@ -130,7 +131,9 @@ async def test_put_fallback_preserves_legacy_success_without_ack(session, crypto
 @pytest.mark.asyncio
 async def test_put_followed_by_get_records_ack(session, crypto):
     node, desired = setup_node(session, crypto)
-    result = await push_node(session, node.id, transport=Transport([response({'revision': 0, 'interfaces': []}), (204, None), response(desired)]), crypto=crypto)
+    old = copy.deepcopy(desired)
+    old['revision'] = 0
+    result = await push_node(session, node.id, transport=Transport([response(old), (204, None), response(desired)]), crypto=crypto)
     assert result.status == PushStatus.OK
     assert session.get(NodeObserved, node.id).bind_ack_revision == desired['revision']
 

@@ -104,6 +104,28 @@ async def preview_node_devices(session, node_id, *, transport, crypto=None):
         return await AgentClient(connection).preview_devices(desired)
 
 
+def _bindings(payload, revision):
+    if not isinstance(payload, dict) or type(payload.get("revision")) is not int or payload["revision"] != revision:
+        return None
+    interfaces = payload.get("interfaces")
+    # Go encodes a nil interface slice as null.
+    if interfaces is None and "interfaces" in payload:
+        interfaces = []
+    if not isinstance(interfaces, list):
+        return None
+    result = {}
+    for interface in interfaces:
+        if not isinstance(interface, dict):
+            return None
+        name, bind = interface.get("name"), interface.get("bind_ip")
+        if not isinstance(name, str) or not name or name in result:
+            return None
+        if bind is not None and not isinstance(bind, str):
+            return None
+        result[name] = bind or None
+    return result
+
+
 async def push_node(session, node_id, *, transport, allow_dangerous=False, crypto=None):
     crypto = crypto or Crypto()
     node = session.get(Node, node_id)
@@ -128,10 +150,18 @@ async def push_node(session, node_id, *, transport, allow_dangerous=False, crypt
             outcome = PushOutcome(PushStatus.FAILED, desired_revision, error="agent request failed")
             _record(session, node, observed, "push.failed", {"error_kind": ErrorKind.OTHER.value}, error=outcome.error)
             return outcome
+        except (ValueError, TypeError, AttributeError):
+            outcome = PushOutcome(PushStatus.FAILED, desired_revision, error="invalid agent state")
+            _record(session, node, observed, "push.failed", {"error_kind": ErrorKind.OTHER.value}, error=outcome.error)
+            return outcome
         except httpx.RequestError:
             outcome = PushOutcome(PushStatus.FAILED, desired_revision, error="agent unreachable")
             _record(session, node, observed, "push.failed", {"error_kind": "unreachable"},
                     error=outcome.error, healthy=False)
+            return outcome
+        if type(remote_revision) is not int or remote_revision < 0:
+            outcome = PushOutcome(PushStatus.FAILED, desired_revision, error="invalid agent state")
+            _record(session, node, observed, "push.failed", {"error_kind": ErrorKind.OTHER.value}, error=outcome.error)
             return outcome
         observed = _record_bind_ack(session, node, observed, remote_revision, remote_checksum, remote_state, crypto, runtime_verified=runtime_verified)
         if remote_revision > desired_revision:
@@ -151,6 +181,14 @@ async def push_node(session, node_id, *, transport, allow_dangerous=False, crypt
             # agents reject it as stale, so report it rather than auto-correct.
             _record(session, node, observed, "node.drift", {"revision": desired_revision})
             return PushOutcome(PushStatus.UP_TO_DATE, desired_revision, error="remote state drift")
+        remote_bindings = _bindings(remote_state, remote_revision)
+        desired_bindings = _bindings(desired, desired_revision)
+        if (remote_bindings is None or desired_bindings is None or
+                {name: bind for name, bind in remote_bindings.items() if bind} !=
+                {name: bind for name, bind in desired_bindings.items() if bind}):
+            message = "bind transition or unknown state requires reviewed execution"
+            _record(session, node, observed, "push.failed", {"error_kind": ErrorKind.DANGEROUS.value}, error=message)
+            return PushOutcome(PushStatus.BLOCKED_DANGEROUS, desired_revision, ["bind_ip"], message)
         result = await client.put_state(desired, allow_dangerous=allow_dangerous)
         if result.ok:
             try:

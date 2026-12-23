@@ -161,7 +161,8 @@ async def test_new_observation_revokes_prior_ack_and_verified_get_regrants(sessi
 
     remote = copy.deepcopy(desired)
     remote['revision'] += 1 if observation == 'ahead' else -1
-    remote['interfaces'][0]['bind_ip'] = '192.0.2.12'
+    if observation == 'ahead':
+        remote['interfaces'][0]['bind_ip'] = '192.0.2.12'
     replies = [response(remote, runtime_verified=False)]
     if observation == 'behind_rejected':
         replies.append((422, {}))

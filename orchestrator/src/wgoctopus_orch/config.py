@@ -43,6 +43,7 @@ class Settings:
     ssh_connect_timeout: float = 15
     agent_request_timeout: float = 30
     reconcile_interval: float = 30
+    reconcile_observation_only: bool = False
     health_interval: float = 15
     health_fail_threshold: int = 3
     reconcile_concurrency: int = 4
