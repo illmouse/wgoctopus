@@ -40,7 +40,7 @@ type config struct {
 	Token                                                     secret
 	StateDir, DaemonBin, SockDir, IPTablesBin, LogLevel       string
 	MetricsPublic, AllowPublicListen, ShowVersion, HopEnabled bool
-	ReviewedExecution                                         bool
+	ReviewedExecution, OwnedTUN                               bool
 	ApplyTimeout                                              time.Duration
 	KeeperInterval                                            time.Duration
 	KeeperDisable                                             bool
@@ -56,6 +56,7 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	tokenFile := fs.String("token-file", "", "read bearer token from file")
 	fs.StringVar(&c.StateDir, "state-dir", getenvDefault(getenv, "WGOCTOPUS_STATE_DIR", "/var/lib/wgoctopus"), "state directory")
 	fs.StringVar(&c.DaemonBin, "daemon-bin", "amneziawg-go", "AWG daemon executable")
+	fs.BoolVar(&c.OwnedTUN, "owned-tun", strings.EqualFold(getenv("WGOCTOPUS_OWNED_TUN"), "true"), "create and own daemon TUN interfaces (requires compatible daemon)")
 	fs.StringVar(&c.SockDir, "sock-dir", "/var/run/amneziawg", "AWG UAPI socket directory")
 	fs.StringVar(&c.IPTablesBin, "iptables-bin", "iptables", "iptables executable")
 	fs.BoolVar(&c.ReviewedExecution, "reviewed-execution", strings.EqualFold(getenv("WGOCTOPUS_REVIEWED_EXECUTION"), "true"), "enable frozen reviewed node transactions (requires separate acceptance)")
@@ -141,13 +142,17 @@ func main() {
 	}
 }
 
+func (c config) supervisor() *daemon.Supervisor {
+	return &daemon.Supervisor{Config: daemon.Config{BinPath: c.DaemonBin, SockDir: c.SockDir, OwnedTUN: c.OwnedTUN}}
+}
+
 func run(ctx context.Context, cfg config) error {
 	var level slog.LevelVar
 	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
 		return err
 	}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: &level})))
-	sup := &daemon.Supervisor{Config: daemon.Config{BinPath: cfg.DaemonBin, SockDir: cfg.SockDir}}
+	sup := cfg.supervisor()
 	link := netsetup.Netlink{}
 	fw := netsetup.NewNetlinkIPTables(cfg.IPTablesBin)
 	mgr := &manager.Manager{Daemons: sup, Links: link, Firewall: fw, Router: netsetup.Router{Ops: netsetup.NetlinkRoutes{}, DefaultEgress: link.DefaultRouteInterface}, Store: manager.FileStore{Store: store.Store{Dir: cfg.StateDir}}, SocketDir: cfg.SockDir}

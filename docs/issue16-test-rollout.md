@@ -126,3 +126,27 @@ can remain populated, so do not treat it as verified after a downgrade. Preserve
 the pre-rollback database snapshot, saved plan and review/audit evidence
 separately; restore the matching pre-upgrade snapshot and re-establish identity
 and verification before further changes.
+
+## Agent startup for reviewed owned launches
+
+The production agent defaults to its legacy daemon lifecycle. For a fresh,
+separately authorized test deployment using the bundled `amneziawg-go` image,
+opt in to exclusive inherited-TUN ownership and independently enable reviewed
+execution, for example:
+
+```sh
+docker run --rm --network host --cap-add NET_ADMIN --device /dev/net/tun \
+  -v /path/to/token:/run/token:ro -v /path/to/state:/var/lib/wgoctopus \
+  wgoctopus-agent:dev --listen 127.0.0.1:18080 --token-file /run/token \
+  --owned-tun --reviewed-execution
+```
+
+Alternatively set `WGOCTOPUS_OWNED_TUN=true` and
+`WGOCTOPUS_REVIEWED_EXECUTION=true` in the container environment. Flags override
+environment defaults. The supervisor creates an exclusive non-persistent TUN
+and passes its descriptor to a compatible daemon; it retains the descriptor
+until the child is reaped. Existing or foreign interfaces are not adopted.
+This changes the lifecycle for all daemon launches by that agent, so use a
+compatible daemon and a clean, isolated state when evaluating it. The option
+does not enable reviewed execution or bypass review, ownership, or freshness
+checks; existing state and foreign resources still require those checks.
