@@ -22,7 +22,7 @@ from .models import Node, now_utc
 from .provision import ProvisionError, open_executor
 from .provision_steps import restricted_authorized_keys, sh
 from .service import _event
-from .transport import host_key_client
+from . import ssh_identity
 
 log = logging.getLogger("wgoctopus.key_rotation")
 
@@ -86,15 +86,14 @@ def _remove_command(user: str, keypart: str) -> str:
     )
 
 
-async def _verify_new_key(snapshot, settings, private_text: str) -> None:
+async def _verify_new_key(snapshot, settings, private_text: str, session_factory, identity) -> None:
     """Prove the new key can log in, or raise ``verify_failed``."""
     try:
         key = asyncssh.import_private_key(private_text)
-        conn = await asyncssh.connect(
-            snapshot.ssh_host, port=snapshot.ssh_port, username=snapshot.ssh_user,
-            client_keys=[key], known_hosts=(), client_factory=host_key_client(snapshot, settings),
-            connect_timeout=settings.ssh_connect_timeout)
-    except (OSError, TimeoutError, asyncssh.Error) as exc:
+        conn = await ssh_identity.connect_approved(
+            session_factory, snapshot, identity, username=snapshot.ssh_user,
+            client_keys=[key], connect_timeout=settings.ssh_connect_timeout)
+    except (OSError, TimeoutError, asyncssh.Error, ValueError) as exc:
         raise KeyRotationError("verify_failed") from exc
     command = "id -u" if snapshot.ssh_user == "root" else "sudo -n true"
     try:
@@ -138,10 +137,10 @@ async def rotate_node_ssh_key(node_id: int, settings, crypto, session_factory, *
             executor = await open_executor(snapshot, settings, crypto, session_factory)
             line = restricted_authorized_keys(public_line, snapshot.agent_port)
             await executor.run(_append_command(snapshot.ssh_user), stdin=line.encode())
-        except (ProvisionError, OSError, TimeoutError, asyncssh.Error) as exc:
+        except (ProvisionError, OSError, TimeoutError, asyncssh.Error, ValueError) as exc:
             raise KeyRotationError("unreachable") from exc
         try:
-            await _verify_new_key(snapshot, settings, private_text)
+            await _verify_new_key(snapshot, settings, private_text, session_factory, executor.identity)
         except KeyRotationError:
             try:  # the old key still works; drop the unproven new line and leave the database alone
                 await executor.run(_remove_command(snapshot.ssh_user, key_part(public_line)))
@@ -151,9 +150,17 @@ async def rotate_node_ssh_key(node_id: int, settings, crypto, session_factory, *
         # Commit the swap before removing the old line: this is the point of no return.
         rotated_at = now_utc()
         with session_factory.begin() as session:
+            if session.bind.dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             node = session.get(Node, node_id)
             if node is None:
                 raise KeyRotationError("not_found")
+            try:
+                ssh_identity.load_approved_identity_in_session(session, snapshot, executor.identity)
+            except ValueError as exc:
+                raise KeyRotationError("identity_changed") from exc
+            if any(getattr(node, field) != getattr(snapshot, field) for field in SNAPSHOT_FIELDS):
+                raise KeyRotationError("identity_changed")
             node.ssh_private_key_enc = crypto.encrypt(private_text)
             node.ssh_public_key = public_line
             node.ssh_key_rotated_at = rotated_at

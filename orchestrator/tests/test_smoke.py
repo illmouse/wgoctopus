@@ -590,3 +590,29 @@ def test_dashboard_queue_is_role_scoped(ui, crypto):
             assert f"/ui/failover#proposal-{proposal_id}" in page.text
             assert "Review failover" in page.text
             assert "private_applicant" not in page.text and "request_id=" not in page.text
+
+def test_node_identity_admin_session_and_actor(ui):
+    import asyncssh
+    from wgoctopus_orch import node_identity
+
+    client, sessions = ui
+    node_id = add_node(client)['id']
+    url = f'/v1/nodes/{node_id}/identity'
+    assert client.get(url).status_code == 401
+    assert login(client, 'ops').status_code == 200
+    assert client.get(url).status_code == 403
+    assert login(client).status_code == 200
+    assert client.get(url).status_code == 200
+    assert client.post(url + '/probe').status_code == 403
+    assert client.post(url + '/confirm', json={}).status_code == 403
+    key = asyncssh.generate_private_key('ssh-ed25519')
+    with sessions.begin() as s:
+        node_identity.record_observation(s, node_id, '127.0.0.1', 22, key.export_public_key(), 0)
+    csrf = client.get('/auth/me').json()['csrf_token']
+    body = {'revision': 1, 'fingerprint': key.get_fingerprint()}
+    assert client.post(url + '/confirm', json=body, headers={'X-CSRF-Token': csrf}).status_code == 200
+    assert client.post(url + '/confirm', json=body, headers={'X-CSRF-Token': csrf}).status_code == 409
+    with sessions() as s:
+        event = s.query(Event).filter_by(kind='node.identity.confirmed', subject=str(node_id)).one()
+        assert event.data['actor'] == 'admin'
+    assert client.get(url, headers=BEARER).status_code == 200

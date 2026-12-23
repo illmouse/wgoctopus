@@ -14,7 +14,7 @@ def test_options_validation():
         provision.validate_options({'bootstrap_auth_policy': 'other'})
 
 
-def test_real_keyonly_connection(monkeypatch):
+def test_real_keyonly_connection(monkeypatch, approved_ssh_node):
     async def scenario():
         expected = asyncssh.generate_private_key('ssh-ed25519')
         host_key = asyncssh.generate_private_key('ssh-ed25519')
@@ -46,15 +46,11 @@ def test_real_keyonly_connection(monkeypatch):
                                ssh_private_key_enc=None)
         settings = SimpleNamespace(ssh_connect_timeout=5)
         crypto = SimpleNamespace(decrypt=lambda _: 'password')
-        class Client(asyncssh.SSHClient):
-            def validate_host_public_key(self, host, addr, port, key):
-                return key.get_fingerprint() == host_key.get_fingerprint()
-
-        monkeypatch.setattr(provision, 'host_key_client', lambda *_: Client)
+        factory, node = approved_ssh_node(node, host_key)
         monkeypatch.setattr(provision.ssh_keys, 'resolve_client_key',
                             lambda *_: SimpleNamespace(key=expected))
         try:
-            executor = await provision.open_executor(node, settings, crypto, bootstrap_auth_policy='keyonly')
+            executor = await provision.open_executor(node, settings, crypto, factory, bootstrap_auth_policy='keyonly')
             assert executor.bootstrap_auth_method == 'publickey'
             assert asyncssh.import_public_key(executor.bootstrap_public_key).get_fingerprint() == expected.get_fingerprint()
             await executor.close()
@@ -65,7 +61,7 @@ def test_real_keyonly_connection(monkeypatch):
             monkeypatch.setattr(provision.ssh_keys, 'resolve_client_key',
                                 lambda *_: SimpleNamespace(key=wrong))
             with pytest.raises(asyncssh.PermissionDenied):
-                await provision.open_executor(node, settings, crypto, bootstrap_auth_policy='keyonly')
+                await provision.open_executor(node, settings, crypto, factory, bootstrap_auth_policy='keyonly')
             assert offered == [('login', 'bootstrap'), ('key', wrong.get_fingerprint())]
         finally:
             listener.close()
@@ -81,7 +77,7 @@ def test_no_resolved_key_never_connects(monkeypatch):
         asyncio.run(provision.open_executor(node, None, object(), bootstrap_auth_policy='keyonly'))
 
 
-def test_keyonly_rejects_no_auth_server(monkeypatch, session, crypto):
+def test_keyonly_rejects_no_auth_server(monkeypatch, session, crypto, approved_ssh_node):
     from sqlalchemy.orm import sessionmaker
 
     from wgoctopus_orch.models import Node, ProvisionCandidate, ProvisionHandoff, ProvisionJob
@@ -96,10 +92,6 @@ def test_keyonly_rejects_no_auth_server(monkeypatch, session, crypto):
                 attempts.append(username)
                 return False
 
-        class Client(asyncssh.SSHClient):
-            def validate_host_public_key(self, host, addr, port, key):
-                return key.get_fingerprint() == host_key.get_fingerprint()
-
         listener = await asyncssh.listen('127.0.0.1', 0, server_factory=Server,
                                          server_host_keys=[host_key])
         factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
@@ -110,9 +102,9 @@ def test_keyonly_rejects_no_auth_server(monkeypatch, session, crypto):
             s.add(node)
             s.flush()
             node_id = node.id
-        monkeypatch.setattr(provision, 'host_key_client', lambda *_: Client)
         monkeypatch.setattr(provision.ssh_keys, 'resolve_client_key',
                             lambda *_: SimpleNamespace(key=key))
+        factory, node = approved_ssh_node(node, host_key)
         settings = SimpleNamespace(ssh_connect_timeout=5)
         runner = provision.ProvisionRunner(factory, crypto, settings, steps=[])
         try:
@@ -130,7 +122,7 @@ def test_keyonly_rejects_no_auth_server(monkeypatch, session, crypto):
     asyncio.run(scenario())
 
 
-def test_keyonly_ignores_hostile_ssh_config(monkeypatch, tmp_path):
+def test_keyonly_ignores_hostile_ssh_config(monkeypatch, tmp_path, approved_ssh_node):
     async def scenario():
         expected = asyncssh.generate_private_key('ssh-ed25519')
         wrong = asyncssh.generate_private_key('ssh-ed25519')
@@ -165,22 +157,18 @@ def test_keyonly_ignores_hostile_ssh_config(monkeypatch, tmp_path):
                 offered.append(key.get_fingerprint())
                 return key.get_fingerprint() == expected.get_fingerprint()
 
-        class Client(asyncssh.SSHClient):
-            def validate_host_public_key(self, host, addr, port, key):
-                return key.get_fingerprint() == host_key.get_fingerprint()
-
         listener = await asyncssh.listen('127.0.0.1', 0, server_factory=Server,
                                          server_host_keys=[host_key])
         node = SimpleNamespace(ssh_host='127.0.0.1', ssh_port=listener.get_port(),
                                ssh_user='bootstrap', ssh_password_enc=None,
                                ssh_private_key_enc=None)
-        monkeypatch.setattr(provision, 'host_key_client', lambda *_: Client)
         monkeypatch.setattr(provision.ssh_keys, 'resolve_client_key',
                             lambda *_: SimpleNamespace(key=expected))
+        factory, node = approved_ssh_node(node, host_key)
         monkeypatch.setattr(asyncssh, 'connect', capture_connect)
         try:
             executor = await provision.open_executor(
-                node, SimpleNamespace(ssh_connect_timeout=5), object(),
+                node, SimpleNamespace(ssh_connect_timeout=5), object(), factory,
                 bootstrap_auth_policy='keyonly')
             await executor.close()
             assert options[0]['config'] is None

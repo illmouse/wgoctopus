@@ -42,6 +42,25 @@ def test_populated_0033_upgrade_preserves_bind_and_observations(tmp_path):
             assert conn.execute(text('SELECT applied_revision, applied_checksum, healthy, last_error, bind_ack_revision, bind_ack_history_id, bind_ack_history_checksum, bind_ack_agent_checksum, bind_ack_map FROM node_observed')).one() == (7, 'old-checksum', 1, 'old-error', None, None, None, None, None)
             assert conn.execute(text('SELECT trusted_host, trusted_port, trusted_key, revision FROM node_identities')).one() == ('old-host', 22, 'host-key', 2)
             assert conn.execute(text('PRAGMA foreign_key_check')).all() == []
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE placements SET bind_ack_required = 1"))
+            conn.execute(text("UPDATE node_observed SET bind_ack_revision = 7, bind_ack_history_checksum = 'history', bind_ack_agent_checksum = 'agent', bind_ack_map = :value"), {'value': '{"1": "192.0.2.11"}'})
+        command.downgrade(config, '0033_node_identity_bind')
+        with engine.connect() as conn:
+            assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar_one() == '0033_node_identity_bind'
+            assert conn.execute(text('SELECT bind_ip, weight FROM placements')).one() == ('192.0.2.11', 3)
+            assert conn.execute(text('SELECT applied_revision, applied_checksum, healthy, last_error FROM node_observed')).one() == (7, 'old-checksum', 1, 'old-error')
+            assert conn.execute(text('SELECT trusted_host, trusted_port, trusted_key, revision FROM node_identities')).one() == ('old-host', 22, 'host-key', 2)
+            assert 'bind_ack_required' not in {row.name for row in conn.execute(text('PRAGMA table_info(placements)'))}
+            assert not any(row.name.startswith('bind_ack_') for row in conn.execute(text('PRAGMA table_info(node_observed)')))
+            assert conn.execute(text('PRAGMA foreign_key_check')).all() == []
+        command.upgrade(config, '0035_verified_bind_ack')
+        with engine.connect() as conn:
+            assert conn.execute(text('SELECT version_num FROM alembic_version')).scalar_one() == '0035_verified_bind_ack'
+            assert conn.execute(text('SELECT bind_ip, bind_ack_required, weight FROM placements')).one() == ('192.0.2.11', 0, 3)
+            assert conn.execute(text('SELECT applied_revision, applied_checksum, healthy, last_error, bind_ack_revision, bind_ack_history_id, bind_ack_history_checksum, bind_ack_agent_checksum, bind_ack_map FROM node_observed')).one() == (7, 'old-checksum', 1, 'old-error', None, None, None, None, None)
+            assert conn.execute(text('SELECT trusted_host, trusted_port, trusted_key, revision FROM node_identities')).one() == ('old-host', 22, 'host-key', 2)
+            assert conn.execute(text('PRAGMA foreign_key_check')).all() == []
     finally:
         engine.dispose()
 

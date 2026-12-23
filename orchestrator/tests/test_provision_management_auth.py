@@ -7,7 +7,7 @@ import pytest
 from wgoctopus_orch import provision
 
 
-def test_management_keyonly_loopback(monkeypatch, tmp_path):
+def test_management_keyonly_loopback(monkeypatch, tmp_path, approved_ssh_node):
     async def scenario():
         expected = asyncssh.generate_private_key('ssh-ed25519')
         wrong = asyncssh.generate_private_key('ssh-ed25519')
@@ -36,10 +36,6 @@ def test_management_keyonly_loopback(monkeypatch, tmp_path):
                 attempts.append(('password', username))
                 return True
 
-        class Client(asyncssh.SSHClient):
-            def validate_host_public_key(self, host, addr, port, key):
-                return key.get_fingerprint() == host_key.get_fingerprint()
-
         def capture(*args, **kwargs):
             options.append(kwargs)
             return real_connect(*args, **kwargs)
@@ -56,11 +52,12 @@ def test_management_keyonly_loopback(monkeypatch, tmp_path):
         wrong.write_private_key(str(wrong_path))
         (ssh_dir / 'config').write_text(f'Host *\n  IdentityFile {wrong_path}\n')
         monkeypatch.setenv('HOME', str(tmp_path))
-        monkeypatch.setattr(provision, 'host_key_client', lambda *_: Client)
         monkeypatch.setattr(asyncssh, 'connect', capture)
         node = SimpleNamespace(ssh_host='127.0.0.1', ssh_port=listener.get_port(),
                                ssh_user='management', ssh_private_key_enc=expected.export_private_key())
-        executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value))
+        factory, node = approved_ssh_node(node, host_key)
+        identity = provision.ssh_identity.load_approved_identity(factory, node)
+        executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value), session_factory=factory, identity=identity)
         settings = SimpleNamespace(ssh_connect_timeout=5)
         try:
             await executor.verify_management(node, settings)
@@ -91,7 +88,7 @@ def test_management_keyonly_loopback(monkeypatch, tmp_path):
     asyncio.run(scenario())
 
 
-def test_management_rejects_none_auth(monkeypatch):
+def test_management_rejects_none_auth(monkeypatch, approved_ssh_node):
     async def scenario():
         key = asyncssh.generate_private_key('ssh-ed25519')
         host_key = asyncssh.generate_private_key('ssh-ed25519')
@@ -100,16 +97,13 @@ def test_management_rejects_none_auth(monkeypatch):
             def begin_auth(self, username):
                 return False
 
-        class Client(asyncssh.SSHClient):
-            def validate_host_public_key(self, host, addr, port, key):
-                return key.get_fingerprint() == host_key.get_fingerprint()
-
         listener = await asyncssh.listen('127.0.0.1', 0, server_factory=Server,
                                          server_host_keys=[host_key])
-        monkeypatch.setattr(provision, 'host_key_client', lambda *_: Client)
         node = SimpleNamespace(ssh_host='127.0.0.1', ssh_port=listener.get_port(),
                                ssh_user='management', ssh_private_key_enc=key.export_private_key())
-        executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value))
+        factory, node = approved_ssh_node(node, host_key)
+        identity = provision.ssh_identity.load_approved_identity(factory, node)
+        executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value), session_factory=factory, identity=identity)
         try:
             with pytest.raises(asyncssh.PermissionDenied):
                 await executor.verify_management(node, SimpleNamespace(ssh_connect_timeout=5))
@@ -122,7 +116,7 @@ def test_management_rejects_none_auth(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('cancelled', [False, True])
-async def test_management_closes_connection_on_command_failure(monkeypatch, cancelled):
+async def test_management_closes_connection_on_command_failure(monkeypatch, cancelled, approved_ssh_node):
     from unittest.mock import AsyncMock, Mock
 
     key = asyncssh.generate_private_key('ssh-ed25519')
@@ -132,10 +126,12 @@ async def test_management_closes_connection_on_command_failure(monkeypatch, canc
     else:
         conn.run.return_value = SimpleNamespace(exit_status=1)
     monkeypatch.setattr(asyncssh, 'connect', AsyncMock(return_value=conn))
-    monkeypatch.setattr(provision, 'host_key_client', lambda *_: None)
-    node = SimpleNamespace(ssh_host='host', ssh_port=22, ssh_user='manager',
+    node = SimpleNamespace(ssh_host='127.0.0.1', ssh_port=22, ssh_user='manager',
                            ssh_private_key_enc=key.export_private_key())
-    executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value))
+    host_key = asyncssh.generate_private_key('ssh-ed25519')
+    factory, node = approved_ssh_node(node, host_key)
+    identity = provision.ssh_identity.load_approved_identity(factory, node)
+    executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value), session_factory=factory, identity=identity)
     with pytest.raises(asyncio.CancelledError if cancelled else provision.ProvisionError):
         await executor.verify_management(node, SimpleNamespace(ssh_connect_timeout=5))
     conn.close.assert_called_once_with()

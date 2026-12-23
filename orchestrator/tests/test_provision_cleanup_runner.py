@@ -4,6 +4,7 @@ import asyncssh
 import pytest
 from sqlalchemy import event
 from sqlalchemy.orm import Session, sessionmaker
+from test_provision_user_install import first_install  # noqa: F401
 
 from wgoctopus_orch.models import (
     Node,
@@ -604,3 +605,54 @@ def test_fail2ban_registered_step_runs_after_handoff(setup, enabled):
         rows = s.query(ProvisionStep).filter_by(job_id=job).order_by(ProvisionStep.seq).all()
         assert rows[-1].state == ('ok' if enabled else 'skipped')
     assert any('install -y fail2ban' in cmd for cmd in ssh.commands) is enabled
+
+
+def test_retry_after_refused_cleanup_preserves_handoff_journal(setup, first_install, monkeypatch):
+    import json
+    import shlex
+
+    from wgoctopus_orch.provision_cleanup_remote import SshCleanupClient
+
+    factory, runner, ssh, node_id = setup
+    helper, parent, commands = first_install
+    original_run = ssh.run
+    original_read = SshCleanupClient.read_preimage
+    installed_keys = []
+
+    async def install_with_journal(cmd, **kwargs):
+        if cmd.startswith('python3 -c '):
+            installed_keys.append(kwargs['stdin'])
+            helper.create(shlex.split(cmd)[-1], kwargs['stdin'])
+            return ExecResult(0, '', '')
+        return await original_run(cmd, **kwargs)
+
+    async def refused(client, user):
+        raise ProvisionError('remote operation refused')
+
+    ssh.run = install_with_journal
+    monkeypatch.setattr(SshCleanupClient, 'read_preimage', refused)
+    first = run(runner, node_id, True)
+    journal_path = parent.parent / 'state/wgoctopus.json'
+    journal = journal_path.read_bytes()
+    assert json.loads(journal)['phase'] == 'handoff'
+    with factory() as s:
+        assert s.get(ProvisionJob, first).state == 'failed'
+        assert s.get(ProvisionHandoff, node_id).status == 'pending'
+        key = s.get(Node, node_id).ssh_private_key_enc
+        assert s.get(ProvisionCandidate, node_id) is None
+    with pytest.raises(ValueError, match='nonretryable phase'):
+        helper.create('wgoctopus', installed_keys[0])
+    assert journal_path.read_bytes() == journal
+
+    monkeypatch.setattr(SshCleanupClient, 'read_preimage', original_read)
+    retry = run(runner, node_id, True)
+    with factory() as s:
+        assert s.get(ProvisionJob, retry).state == 'succeeded'
+        assert s.get(ProvisionHandoff, node_id).status == 'completed'
+        assert s.get(Node, node_id).ssh_private_key_enc == key
+        assert s.get(ProvisionCandidate, node_id) is None
+    assert len(installed_keys) == 1
+    assert journal_path.read_bytes() == journal
+    assert (parent / 'wgoctopus/.ssh/authorized_keys').read_bytes() == installed_keys[0]
+    assert sum(c[0] == 'useradd' and c[1] != '-D' for c in commands) == 1
+    assert ssh.applies == 1

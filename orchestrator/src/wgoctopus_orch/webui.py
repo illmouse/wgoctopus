@@ -14,6 +14,7 @@ from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode
 
+import httpx
 import qrcode
 from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -27,6 +28,8 @@ from sqlalchemy.exc import IntegrityError
 from . import (
     agent_images,
     api_tokens,
+    node_identity,
+    ssh_identity,
     awgcps,
     awgparams,
     service,
@@ -161,9 +164,29 @@ def build_env():
     return env
 
 
+def node_identity_view(session, item):
+    if item.get("mgmt_mode") == "pull":
+        return None
+    node = session.get(Node, item["id"])
+    identity = session.get(NodeIdentity, item["id"])
+    status = node_identity.identity_status(node, identity)
+    status["code"] = None if status["trusted"] else ssh_identity.identity_failure(node, identity).code
+    return status
+
+
+IDENTITY_UI = {
+    "identity_approval_required": "SSH host identity approval is required; no approved key is stored.",
+    "identity_observation_required": "SSH host key observation is missing.",
+    "identity_mismatch": "The observed SSH host key differs from the approved key.",
+    "identity_changed": "The SSH address or identity has changed since verification.",
+}
+
+
 def node_status_labels(node):
     observed = node.get("observed") or {}
     reconciler = node.get("reconciler") or {}
+    identity = node.get("identity_status") or {}
+    code = identity.get("code")
     connection = node.get("connection") or "unknown"
     connection = connection if connection in NODE_CONNECTION_LABEL_KEYS else "unknown"
     state = reconciler.get("state") or observed.get("state") or "UNKNOWN"
@@ -173,15 +196,21 @@ def node_status_labels(node):
     outcome = reconciler.get("last_outcome")
     if isinstance(outcome, dict) and outcome.get("reasons"):
         reason = "; ".join(outcome["reasons"])
+    detail = reconciler.get("last_outcome_detail") or {}
+    reason = reason or IDENTITY_UI.get(detail.get("code"))
     reason = reason or observed.get("last_error")
     if not reason and state in NODE_CONFIG_REASON_KEYS:
         reason = t(NODE_CONFIG_REASON_KEYS[state])
     reason = reason or t("node.config.reason.unknown")
     config_key = NODE_CONFIG_LABEL_KEYS[state]
+    identity_message = t(IDENTITY_UI[code]) if code in IDENTITY_UI else None
+    recheck = identity.get("trusted") and detail.get("code") in IDENTITY_UI
+    if recheck:
+        reason = t("Last attempt: {reason} Host key approved; awaiting a new reconciliation result", reason=reason)
     return {
-        "connection": t(NODE_CONNECTION_LABEL_KEYS[connection]),
-        "connection_help": t(NODE_CONNECTION_HELP_KEYS[connection]),
-        "connection_key": connection,
+        "connection": t("SSH trust required") if identity_message else t("SSH recheck pending") if recheck else t(NODE_CONNECTION_LABEL_KEYS[connection]),
+        "connection_help": identity_message or (t("The host key is approved. A new SSH attempt has not yet replaced the last identity failure; approval does not establish connectivity.") if recheck else t(NODE_CONNECTION_HELP_KEYS[connection])),
+        "connection_key": "auth_failed" if identity_message else "unknown" if recheck else connection,
         "config": t(config_key, reason=reason) if config_key == "node.config.blocked" else t(config_key),
         "config_help": t(
             NODE_CONFIG_HELP_KEYS[state], reason=reason
@@ -925,6 +954,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 if tables:
                     node_rows = nodes(s)
                     for item in node_rows:
+                        item["identity_status"] = node_identity_view(s, item)
                         item["status_labels"] = node_status_labels(item)
                     node_names = {n["id"]: n["name"] for n in node_rows}
                     node_states = {
@@ -1041,6 +1071,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         with sessions() as s:
             items = nodes(s)
             for item in items:
+                item["identity_status"] = node_identity_view(s, item)
                 item["status_labels"] = node_status_labels(item)
             return {"nodes": items}
 
@@ -1126,6 +1157,8 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
     def render_node(node_id, request, info, diff=None, scan=None):
         with sessions.begin() as s:
             node = node_view(s, node_id)
+            if node:
+                node["identity_status"] = node_identity_view(s, node)
             revisions = node_revisions(s, node_id) if node and node_revisions else []
             diff_changes = None
             if diff is not None and node_revision_diff and revisions:
@@ -1146,6 +1179,44 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             can_provision=webauth.has_role(info.role, "admin"), scan=scan,
             reviewed_execution_enabled=os.getenv("WGOCTOPUS_REVIEWED_EXECUTION", "").lower() == "true",
         )
+
+    async def identity_action(node_id, request, action):
+        info, denied = check(request, "admin", page=False)
+        if denied:
+            return denied
+        form = await form_data(request)
+        if not valid_csrf(request, info, form):
+            return Response(status_code=403, headers=SECURITY_HEADERS)
+        payload = None
+        if action == "confirm":
+            if form.get("verified") != "on":
+                return message(request, info, 422, t("Independently verify the fingerprint before approval."))
+            try:
+                revision = int(form.get("revision", ""))
+                fingerprint = str(form.get("candidate_fingerprint", ""))
+                if revision < 0 or not fingerprint:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return message(request, info, 422, t("Invalid reviewed identity. Reload and verify again."))
+            payload = {"revision": revision, "fingerprint": fingerprint}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://internal") as client:
+            response = await client.post(
+                f"/v1/nodes/{node_id}/identity/{action}", json=payload,
+                headers={"cookie": request.headers.get("cookie", ""), "x-csrf-token": info.csrf},
+            )
+        if response.status_code == 409:
+            return message(request, info, 409, t("SSH identity changed. Reload the node page and independently verify the fingerprint again."))
+        if response.is_error:
+            return message(request, info, response.status_code, t("SSH identity action failed. Reload the node page and try again."))
+        return RedirectResponse(f"/ui/nodes/{node_id}", status_code=303, headers=SECURITY_HEADERS)
+
+    @app.post("/ui/nodes/{node_id}/identity/probe", include_in_schema=False)
+    async def node_identity_probe(node_id: int, request: Request):
+        return await identity_action(node_id, request, "probe")
+
+    @app.post("/ui/nodes/{node_id}/identity/confirm", include_in_schema=False)
+    async def node_identity_confirm(node_id: int, request: Request):
+        return await identity_action(node_id, request, "confirm")
 
     @app.post("/ui/nodes/{node_id}/addresses/scan", include_in_schema=False)
     async def node_address_scan(node_id: int, request: Request):
@@ -1351,7 +1422,8 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             node = node_view(s, node_id)
         if node is None:
             return Response(status_code=404, headers=SECURITY_HEADERS)
-        options = {k: v for k, v in (node["provision"] or {}).items() if k != "auto"}
+        options = {k: v for k, v in (node["provision"] or {}).items()
+                   if k not in ("auto", "approved_host_fingerprint")}
         if form.get("delivery_mode"):
             options["delivery_mode"] = form["delivery_mode"]
         if form.get("agent_image_id"):
@@ -1390,7 +1462,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 if node is None:
                     return Response(status_code=404, headers=SECURITY_HEADERS)
                 options = {key: value for key, value in (node.provision_options or {}).items()
-                           if key != "auto"}
+                           if key not in ("auto", "approved_host_fingerprint")}
                 if form.get("agent_image_id"):
                     options["agent_image_id"] = form["agent_image_id"]
                     node.provision_options = {**(node.provision_options or {}),

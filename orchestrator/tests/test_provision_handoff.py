@@ -228,3 +228,43 @@ def test_handoff_captures_original_target_and_explicit_consent(setup_runner, opt
         checkpoint = s.get(ProvisionHandoff, node_id)
         assert (checkpoint.original_host, checkpoint.original_port, checkpoint.harden_opt_in) == (
             'host', 22, consent)
+
+
+@pytest.mark.parametrize('identity_drift', [None, 'ssh_host', 'ssh_port', 'ssh_user',
+                                             'ssh_public_key', 'ssh_private_key_enc'])
+def test_manual_handoff_retry_refuses_before_remote_effects(setup_runner, monkeypatch, identity_drift):
+    from wgoctopus_orch.models import ProvisionCleanupIntent
+    from wgoctopus_orch import provision_cleanup_transaction
+
+    factory, runner, executor, node_id = setup_runner
+    executor.bootstrap_auth_method = 'unknown'
+
+    async def refuse_security(*args, **kwargs):
+        raise ProvisionError('remote operation refused')
+
+    monkeypatch.setattr(provision_cleanup_transaction, 'retire_bootstrap_key', refuse_security)
+    first = runner.create_job(node_id, {'harden': True})
+    asyncio.run(runner.run_job(first))
+    with factory.begin() as s:
+        node = s.get(Node, node_id)
+        checkpoint = s.get(ProvisionHandoff, node_id)
+        assert s.get(ProvisionJob, first).error == 'remote operation refused'
+        assert (checkpoint.status, checkpoint.bootstrap_auth_method, checkpoint.harden_opt_in) == (
+            'manual_action', 'unknown', True)
+        assert s.get(ProvisionCleanupIntent, node_id) is None
+        if identity_drift:
+            setattr(node, identity_drift, 2222 if identity_drift == 'ssh_port' else 'changed')
+
+    assert executor.verifications == 1
+    commands = list(executor.commands)
+    retry = runner.create_job(node_id, {'harden': True})
+    asyncio.run(runner.run_job(retry))
+    with factory() as s:
+        job = s.get(ProvisionJob, retry)
+        assert job.state == 'failed'
+        assert 'manual handoff requires reconciliation' in job.error
+        assert 'bootstrap cleanup remains incomplete' in job.error
+        assert s.get(ProvisionHandoff, node_id).status == 'manual_action'
+        assert s.get(ProvisionCleanupIntent, node_id) is None
+    assert executor.commands == commands
+    assert executor.verifications == 1

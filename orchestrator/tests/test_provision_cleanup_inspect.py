@@ -89,3 +89,21 @@ def test_harden_requires_explicit_true_and_never_mutates():
     assert executor.commands[0].startswith('python3 -c ')
     assert 'iptables' not in executor.commands[0]
     assert 'PermitRootLogin' not in executor.commands[0]
+
+
+def test_harden_success_only_retires_bootstrap_key(monkeypatch):
+    calls = []
+    transport = object()
+
+    async def retire(actual_transport, node_id, *, harden):
+        calls.append((actual_transport, node_id, harden))
+
+    monkeypatch.setattr(
+        'wgoctopus_orch.provision_cleanup_transaction.retire_bootstrap_key', retire
+    )
+    ctx = SimpleNamespace(
+        options={'harden': True}, cleanup_transport=transport,
+        node=SimpleNamespace(id=42), log=lambda message: None,
+    )
+    asyncio.run(harden(ctx))
+    assert calls == [(transport, 42, True)]

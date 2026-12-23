@@ -111,10 +111,14 @@ class _PooledSession(AgentSession):
 class SshTunnelTransport(AgentTransport):
     """Agent access through a persistent per-node SSH connection (see ssh_pool)."""
 
-    def __init__(self, settings: Settings | None = None, *, crypto: Crypto | None = None, pool: SshPool | None = None):
+    def __init__(self, settings: Settings | None = None, *, crypto: Crypto | None = None,
+                 pool: SshPool | None = None, session_factory=None):
         self.settings = settings or Settings.from_env()
         self.crypto = crypto or Crypto()
-        self.pool = pool or SshPool(self.settings, self.crypto)
+        if pool is None and session_factory is None:
+            from .db import make_engine, make_session_factory
+            session_factory = make_session_factory(make_engine())
+        self.pool = pool or SshPool(self.settings, self.crypto, session_factory=session_factory)
 
     async def close(self):
         await self.pool.close_all()
@@ -194,10 +198,10 @@ class AutoTransport(AgentTransport):
 
 
 class RoutingTransport(AgentTransport):
-    def __init__(self, settings, server=None, *, crypto=None, pool=None):
+    def __init__(self, settings, server=None, *, crypto=None, pool=None, session_factory=None):
         self.settings, self.server = settings, server
         self.ssh = (DirectHttpTransport(settings, crypto=crypto) if settings.transport == "direct"
-                    else SshTunnelTransport(settings, crypto=crypto, pool=pool))
+                    else SshTunnelTransport(settings, crypto=crypto, pool=pool, session_factory=session_factory))
         self.pull = PullTransport(server, settings=settings, crypto=crypto) if server else None
 
     def open(self, node):

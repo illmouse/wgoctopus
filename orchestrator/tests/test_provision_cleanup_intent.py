@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import event
 from sqlalchemy.orm import sessionmaker
 
+from wgoctopus_orch import node_identity
 from wgoctopus_orch.models import Node, ProvisionCleanupIntent, ProvisionHandoff
 from wgoctopus_orch.provision_bootstrap_cleanup import CleanupRefused
 from wgoctopus_orch.provision_cleanup_intent import FreshManagementProof, record_cleanup_intent
@@ -23,17 +24,20 @@ def context(session, crypto):
     public = management.export_public_key().decode()
     content = b'# preserved\n' + bootstrap.export_public_key() + b'\n'
     with factory.begin() as s:
-        node = Node(name='intent', ssh_host='host', ssh_port=22, ssh_user='manager',
+        node = Node(name='intent', ssh_host='192.0.2.10', ssh_port=22, ssh_user='manager',
                     mgmt_mode='push', agent_token_enc='token', ssh_public_key=public,
                     ssh_private_key_enc=crypto.encrypt(management.export_private_key().decode()))
         s.add(node)
         s.flush()
         node_id = node.id
+        host_key = asyncssh.generate_private_key('ssh-ed25519')
+        node_identity.record_observation(s, node_id, node.ssh_host, node.ssh_port, host_key.export_public_key(), 0)
+        node_identity.confirm(s, node_id, 1, host_key.get_fingerprint(), 'test')
         s.add(ProvisionHandoff(node_id=node_id, bootstrap_user='root',
               bootstrap_public_key=bootstrap.export_public_key().decode(),
-              bootstrap_auth_method='publickey', status='pending', original_host='host',
+              bootstrap_auth_method='publickey', status='pending', original_host='192.0.2.10',
               original_port=22, harden_opt_in=True))
-    proof = FreshManagementProof(node_id, 'host', 22, 'manager', management.get_fingerprint())
+    proof = FreshManagementProof(node_id, '192.0.2.10', 22, 'manager', management.get_fingerprint())
     return factory, crypto, node_id, content, proof
 
 
@@ -339,6 +343,11 @@ async def test_verified_service_loopback_records_intent(context, tmp_path):
             node.ssh_host = handoff.original_host = '127.0.0.1'
             node.ssh_port = handoff.original_port = port
             bootstrap_fingerprint = asyncssh.import_public_key(handoff.bootstrap_public_key).get_fingerprint()
+            from wgoctopus_orch.models import NodeIdentity
+            identity = s.get(NodeIdentity, node_id)
+            revision = identity.revision
+            node_identity.record_observation(s, node_id, node.ssh_host, port, host_key.export_public_key(), revision)
+            node_identity.confirm(s, node_id, revision + 1, host_key.get_fingerprint(), 'test')
         await verify_and_record_cleanup_intent(factory, crypto, settings, node_id, '11111111-1111-4111-8111-111111111111', content, context=STABLE)
         assert authenticated == [True]
         assert commands == ['sudo -n true']

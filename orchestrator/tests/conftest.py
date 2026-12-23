@@ -77,3 +77,30 @@ def session(tmp_path):
     with factory() as db:
         yield db
     engine.dispose()
+
+
+@pytest.fixture
+def approved_ssh_node(session):
+    from sqlalchemy.orm import sessionmaker
+    from wgoctopus_orch import node_identity
+    from wgoctopus_orch.models import Node, NodeIdentity
+
+    factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
+
+    def approve(node, host_key):
+        with factory.begin() as db:
+            if not isinstance(node, Node):
+                node = Node(name='approved-test', ssh_host=node.ssh_host, ssh_port=node.ssh_port,
+                            ssh_user=node.ssh_user, mgmt_mode='push', agent_token_enc='token',
+                            ssh_password_enc=getattr(node, 'ssh_password_enc', None),
+                            ssh_private_key_enc=getattr(node, 'ssh_private_key_enc', None))
+                db.add(node)
+                db.flush()
+            text = node_identity.public_key(host_key.export_public_key())
+            db.add(NodeIdentity(node_id=node.id, revision=1, trusted_host=node.ssh_host,
+                                trusted_port=node.ssh_port, trusted_key=text,
+                                observed_host=node.ssh_host, observed_port=node.ssh_port,
+                                observed_key=text))
+        return factory, node
+
+    return approve

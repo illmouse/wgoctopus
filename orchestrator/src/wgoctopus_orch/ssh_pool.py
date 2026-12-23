@@ -6,13 +6,11 @@ Design
   forward listener (``127.0.0.1:<ephemeral>`` -> agent port).  Every operation
   (health, reconcile, scrape, stats refresh) only opens a short-lived HTTP
   client against that local listener, which asyncssh turns into one cheap
-  ``direct-tcpip`` channel.  Host key verification (known_hosts/TOFU) and
-  authentication therefore happen once per connect, not once per operation.
-* The cache key is the node id (or host/port/user for id-less nodes); a
-  fingerprint of everything that influences the connection (host, port, user,
-  agent port, node key/password, global key file, passphrase file, database default key id,
-  known_hosts, TOFU) is stored with the entry and a mismatch drops and
-  re-dials the connection.
+  ``direct-tcpip`` channel. Host key verification uses the node's approved
+  identity and authentication happens once per connect.
+* Entries are indexed by node id, with connection settings and the approved
+  host key, address, port and identity revision in their fingerprint. A
+  mismatch drops and re-dials the connection.
 * A per-node ``asyncio.Lock`` serialises connect/reconnect; concurrent callers
   wait on the same attempt.  A failed attempt starts a shared backoff
   (``min(5 * 2**(n-1), 300)`` seconds, +-20% jitter, reset on success); while
@@ -40,7 +38,7 @@ from dataclasses import dataclass, field
 import asyncssh
 from sqlalchemy import select
 
-from . import ssh_keys
+from . import node_identity, ssh_identity, ssh_keys
 from .config import Settings
 from .crypto import Crypto
 from .models import Node
@@ -55,9 +53,9 @@ CLOSE_WAIT = 5.0
 class SshBackoffError(ConnectionError):
     """Raised without dialing while a node's reconnect backoff is running."""
 
-    def __init__(self, node_key, remaining):
+    def __init__(self, node_key, remaining, code=None):
         super().__init__(f"ssh reconnect backoff for node {node_key}: {remaining:.0f}s remaining")
-        self.node_key, self.remaining = node_key, remaining
+        self.node_key, self.remaining, self.code = node_key, remaining, code
 
 
 @dataclass
@@ -66,6 +64,7 @@ class SshNodeState:
     connected_since: float | None = None  # wall clock
     last_ok_at: float | None = None  # wall clock
     last_error: str | None = None
+    failure_code: str | None = None
     reconnect_count: int = 0
     consecutive_failures: int = 0
     connect_failures_total: int = 0
@@ -100,7 +99,7 @@ class SshPool:
                  backoff_min=BACKOFF_MIN, backoff_max=BACKOFF_MAX):
         self.settings = settings or Settings.from_env()
         self._crypto = crypto
-        self.session_factory = session_factory  # needed to read the database default SSH key
+        self.session_factory = session_factory  # identity and database default SSH key
         self.clock, self.wall, self.random_fn = clock, wall, random_fn
         self.backoff_min, self.backoff_max = backoff_min, backoff_max
         self._entries: dict[object, SshEntry] = {}
@@ -147,16 +146,24 @@ class SshPool:
     def _state(self, key):
         return self._states.setdefault(key, SshNodeState())
 
+    def _approved_identity(self, node):
+        return ssh_identity.load_approved_identity(self.session_factory, node)
+
     # -- acquire ------------------------------------------------------------
     async def acquire(self, node) -> SshEntry:
         """Return a live entry for ``node``, connecting (once) if necessary."""
         self._loop = asyncio.get_running_loop()
-        key, fingerprint = self.key_for(node), self._fingerprint(node)
-        entry = self._entries.get(key)
-        if entry and entry.fingerprint == fingerprint and self._alive(entry):
-            return entry
+        key = self.key_for(node)
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
+            try:
+                identity = self._approved_identity(node)
+            except Exception:
+                entry = self._entries.get(key)
+                if entry is not None:
+                    await self._drop(entry, "node identity is not approved")
+                raise
+            fingerprint = self._fingerprint(node) + (identity.raw_host, identity.port, identity.public_key, identity.revision)
             entry = self._entries.get(key)
             if entry is not None:
                 if entry.fingerprint != fingerprint:
@@ -174,10 +181,17 @@ class SshPool:
                 remaining = state.backoff_until - self.clock()
                 if remaining > 0:
                     state.state = "backoff"
-                    raise SshBackoffError(key, remaining)
+                    raise SshBackoffError(key, remaining, state.failure_code)
             state.state = "connecting"
             try:
-                conn, listener = await self._dial(node)
+                conn, listener = await self._dial(node, identity)
+                try:
+                    if not ssh_identity.recheck_approved_identity(self.session_factory, node, identity):
+                        raise ssh_identity.IdentityFailure("identity_changed")
+                except BaseException:
+                    listener.close()
+                    conn.abort()
+                    raise
             except asyncio.CancelledError:
                 state.state = "down"
                 raise
@@ -185,6 +199,7 @@ class SshPool:
                 state.consecutive_failures += 1
                 state.connect_failures_total += 1
                 state.last_error = type(exc).__name__
+                state.failure_code = exc.code if isinstance(exc, ssh_identity.IdentityFailure) else None
                 delay = min(self.backoff_min * 2 ** (state.consecutive_failures - 1), self.backoff_max)
                 delay = min(delay * (.8 + .4 * self.random_fn()), self.backoff_max)
                 state.backoff_until = self.clock() + delay
@@ -197,34 +212,51 @@ class SshPool:
             self._entries[key] = entry
             now = self.wall()
             state.state, state.connected_since, state.last_ok_at = "connected", now, now
-            state.consecutive_failures, state.backoff_until, state.last_error = 0, None, None
+            state.consecutive_failures, state.backoff_until, state.last_error, state.failure_code = 0, None, None, None
             self._backoff_fp.pop(key, None)
             state.connects_total += 1
             state.reconnect_count = state.connects_total - 1
             return entry
 
-    async def _dial(self, node):
+    async def _dial(self, node, identity):
         settings, crypto = self.settings, self.crypto
-        from .transport import host_key_client  # late import: transport imports this module
+        raw_host, port, revision = identity.raw_host, identity.port, identity.revision
+        presented = []
+
+        class RejectUnknownKey(asyncssh.SSHClient):
+            def validate_host_public_key(self, host, addr, port, key):
+                presented.append(key.export_public_key())
+                return False
         password_enc = getattr(node, "ssh_password_enc", None)
         resolved = ssh_keys.resolve_client_key(node, settings, crypto, self.session_factory)
         client_keys = [resolved.key] if resolved else None
         if not client_keys and not password_enc:
             raise ValueError("node SSH key or WGOCTOPUS_SSH_KEY_FILE is required")
-        accepted_keys = []
-        conn = await asyncssh.connect(
-            node.ssh_host, port=node.ssh_port, username=node.ssh_user,
-            client_keys=client_keys,
-            password=crypto.decrypt(password_enc) if password_enc else None,
-            known_hosts=(), client_factory=host_key_client(node, settings, on_accept=accepted_keys.append),
-            connect_timeout=settings.ssh_connect_timeout,
-            keepalive_interval=settings.ssh_keepalive_interval,
-            keepalive_count_max=settings.ssh_keepalive_count,
-        )
+        try:
+            conn = await asyncssh.connect(
+                identity.canonical_host, port=port, username=node.ssh_user,
+                client_keys=client_keys,
+                password=crypto.decrypt(password_enc) if password_enc else None,
+                known_hosts=ssh_identity.strict_known_hosts(identity),
+                client_factory=RejectUnknownKey, config=None,
+                x509_trusted_certs=None, x509_trusted_cert_paths=[], gss_kex=False,
+                connect_timeout=settings.ssh_connect_timeout,
+                keepalive_interval=settings.ssh_keepalive_interval,
+                keepalive_count_max=settings.ssh_keepalive_count,
+            )
+        except Exception:
+            if presented:
+                try:
+                    with self.session_factory.begin() as session:
+                        node_identity.record_observation(session, node.id, raw_host, port, presented[-1], revision)
+                except node_identity.IdentityConflict:
+                    pass
+                raise ssh_identity.IdentityFailure("identity_mismatch") from None
+            raise
         try:
             key = conn.get_server_host_key()
             peer = conn.get_extra_info("peername")
-            if key and peer and accepted_keys and accepted_keys[-1] == key.get_fingerprint():
+            if key and peer and key == asyncssh.import_public_key(identity.public_key):
                 conn._wgoctopus_identity_receipt = VerifiedSshReceipt(
                     self.key_for(node), (node.ssh_host, node.ssh_port, node.ssh_user, node.agent_port, node.mgmt_mode),
                     tuple(peer[:2]), key.get_fingerprint(), secrets.token_urlsafe(24))

@@ -1587,7 +1587,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     async def start_provision(ident:int,body:ProvisionIn=Body(default=ProvisionIn()),s:Session=Depends(db)):
         n=s.get(Node,ident)
         if not n: raise HTTPException(404,"unknown node")
-        options={**(n.provision_options or {}),**valid_options(body.options)}
+        options={**{k: v for k, v in (n.provision_options or {}).items()
+                   if k != "approved_host_fingerprint"}, **valid_options(body.options)}
         if body.harden is not None:
             options["harden"] = body.harden
         if body.ssh_password is not None:
@@ -1796,6 +1797,46 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             kick(s, [ident])
         return {"id": ident, "pinned": False}
 
+    def identity_actor(request: Request, authorization: str | None = Header(default=None), x_csrf_token: str | None = Header(default=None)):
+        info, bearer = admin_actor(request, authorization, x_csrf_token)
+        if info:
+            web_gate()
+        return info.username if info else bearer
+
+    @app.get("/v1/nodes/{ident}/identity", dependencies=[Depends(identity_actor)])
+    def get_node_identity(ident: int, s: Session = Depends(db)):
+        from . import node_identity
+        from .models import NodeIdentity
+        current = s.get(Node, ident)
+        if current is None:
+            raise HTTPException(404, "unknown node")
+        return node_identity.identity_status(current, s.get(NodeIdentity, ident))
+
+    @app.post("/v1/nodes/{ident}/identity/probe", dependencies=[Depends(identity_actor)])
+    async def probe_node_identity(ident: int):
+        from . import node_identity
+        try:
+            result = await node_identity.probe(sessions, ident)
+        except node_identity.IdentityConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(404 if str(exc) == "unknown node" else 422, str(exc)) from exc
+        close_ssh(ident)
+        return result
+
+    @app.post("/v1/nodes/{ident}/identity/confirm")
+    def confirm_node_identity(ident: int, body: dict, s: Session = Depends(db), actor: str = Depends(identity_actor)):
+        from . import node_identity
+        from .models import NodeIdentity
+        if type(body.get("revision")) is not int or not isinstance(body.get("fingerprint"), str):
+            raise HTTPException(422, "revision and fingerprint are required")
+        try:
+            node_identity.confirm(s, ident, body["revision"], body["fingerprint"], actor)
+        except node_identity.IdentityConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        close_ssh(ident)
+        return node_identity.identity_status(s.get(Node, ident), s.get(NodeIdentity, ident))
+
     @app.patch("/v1/nodes/{ident}",dependencies=[Depends(auth)])
     def patch_node(ident:int,body:NodePatch,s:Session=Depends(db)):
         return apply_node_patch(ident,body.model_dump(exclude_unset=True),s)
@@ -1815,6 +1856,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if changed and s.scalar(select(ProvisionJob.id).where(ProvisionJob.node_id == ident,
                 ProvisionJob.state.in_(("queued", "running"))).limit(1)):
             raise HTTPException(409, "node identity cannot change while provisioning is active")
+        address_before = (n.ssh_host, n.ssh_port)
         proposed = {"kind": n.kind, "wan_interface": n.wan_interface, "hop_ip": n.hop_ip, **body}
         mode = body.get("mgmt_mode", n.mgmt_mode)
         if mode != "pull" and (not body.get("ssh_host", n.ssh_host) or not body.get("ssh_user", n.ssh_user)):
@@ -1838,6 +1880,10 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 n.provision_options = valid_options(v) if v is not None else None
             else:
                 setattr(n, k, v)
+        if (n.ssh_host, n.ssh_port) != address_before:
+            from . import node_identity
+            s.flush()
+            node_identity.invalidate_identity(s, ident)
         if set(body) & {"backend_ip", "ssh_host", "mgmt_mode", "hop_ip"}:
             validate_node_backends(s, n)
         hop_ids = []

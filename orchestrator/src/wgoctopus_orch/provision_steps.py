@@ -169,60 +169,6 @@ async def harden(ctx):
             raise ProvisionError("bootstrap authorized_keys inspection refused; manual action required") from exc
         ctx.log("bootstrap authorized_keys inspected; automatic retirement remains unavailable")
     raise ProvisionError("bootstrap cleanup pending; safe journaled retirement is not yet available")
-    if ctx.extra.get("distro") not in {"debian", "ubuntu"}:
-        ctx.log("security hardening skipped: unsupported distribution")
-        return "skipped"
-    ex = ctx.executor
-    ssh_port = int(ctx.node.ssh_port)
-    user = ctx.options.get("mgmt_user", "wgoctopus")
-    config = (
-        f"AllowUsers {user}\n"
-        "PermitRootLogin no\n"
-        "PasswordAuthentication no\n"
-        "KbdInteractiveAuthentication no\n"
-        "PubkeyAuthentication yes\n"
-        "AllowTcpForwarding local\n"
-        "X11Forwarding no\n"
-        "MaxAuthTries 3\n"
-        "LoginGraceTime 30\n"
-    )
-    await _harden_sshd(ctx, user, config)
-    await ex.run("DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban iptables-persistent libpam-pwquality")
-    jail = fail2ban_jail(getattr(ctx.settings, "fail2ban_ignoreip", ()))
-    await ex.run("install -d -m 0755 /etc/fail2ban/jail.d")
-    await ex.run("tee /etc/fail2ban/jail.d/wgoctopus.conf >/dev/null", stdin=jail.encode())
-    await ex.run("systemctl enable --now fail2ban; systemctl reload fail2ban")
-    ignore = "".join(f"iptables -A WGOCTOPUS-SSH -s {shlex.quote(ip)} -j RETURN\n"
-                     for ip in getattr(ctx.settings, "fail2ban_ignoreip", ()) if ":" not in ip)
-    firewall = (
-        "#!/bin/sh\n"
-        "iptables -N WGOCTOPUS-INPUT 2>/dev/null || true\n"
-        "iptables -N WGOCTOPUS-SSH 2>/dev/null || true\n"
-        "iptables -F WGOCTOPUS-INPUT\n"
-        "iptables -F WGOCTOPUS-SSH\n"
-        + ignore +
-        "iptables -A WGOCTOPUS-SSH -m conntrack --ctstate NEW "
-        "-m hashlimit --hashlimit-above 6/minute --hashlimit-burst 10 "
-        "--hashlimit-mode srcip --hashlimit-name wgoctopus_ssh -j DROP\n"
-        f"iptables -A WGOCTOPUS-INPUT -p tcp --dport {ssh_port} -j WGOCTOPUS-SSH\n"
-        f"iptables -A WGOCTOPUS-INPUT -p tcp --dport {ctx.node.agent_port} ! -i lo -j DROP\n"
-        "iptables -A WGOCTOPUS-INPUT -j RETURN\n"
-        "iptables -C INPUT -j WGOCTOPUS-INPUT 2>/dev/null || iptables -I INPUT 1 -j WGOCTOPUS-INPUT\n"
-    )
-    await ex.run("install -d -m 0755 /usr/local/sbin")
-    await ex.run("tee /usr/local/sbin/wgoctopus-iptables >/dev/null", stdin=firewall.encode())
-    await ex.run("chmod 0755 /usr/local/sbin/wgoctopus-iptables; /usr/local/sbin/wgoctopus-iptables")
-    await ex.run("tee /etc/systemd/system/wgoctopus-iptables.service >/dev/null", stdin=(
-        b"[Unit]\nDescription=WGoctopus input firewall rules\nAfter=network-pre.target\n"
-        b"Before=network.target\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/wgoctopus-iptables\n"
-        b"RemainAfterExit=yes\n[Install]\nWantedBy=multi-user.target\n"))
-    await ex.run("systemctl daemon-reload; systemctl enable wgoctopus-iptables")
-    await ex.run("tee /etc/security/faillock.conf >/dev/null",
-                 stdin=b"deny = 5\nunlock_time = 900\nfail_interval = 900\n")
-    await ex.run("tee /etc/security/pwquality.conf >/dev/null", stdin=b"minlen = 14\n")
-    await ex.run("grep -q 'pam_wheel.so.*group=sudo' /etc/pam.d/su || "
-                 "printf '\\nauth required pam_wheel.so use_uid group=sudo\\n' >> /etc/pam.d/su")
-    ctx.log("SSH, fail2ban, persistent firewall and PAM safeguards configured")
 
 
 async def _harden_sshd(ctx, user, config):
