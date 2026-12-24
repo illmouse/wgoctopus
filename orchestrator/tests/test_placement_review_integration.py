@@ -1,8 +1,8 @@
 """Exercise published placement state through the reviewed transaction boundary."""
 
 import pytest
-
 from test_reviewed_binding import Transport
+
 from wgoctopus_orch import reviewed_apply, service
 from wgoctopus_orch.revision_history import current_state
 

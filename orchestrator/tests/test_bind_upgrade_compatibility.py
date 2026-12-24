@@ -4,9 +4,9 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, text
-
 from test_bind_ack_guard import setup_route
 from test_verified_bind_ack import Transport, response
+
 from wgoctopus_orch import service
 from wgoctopus_orch.models import NodeObserved
 from wgoctopus_orch.push import PushStatus, push_node
@@ -97,7 +97,7 @@ async def test_mixed_agent_upgrade_keeps_legacy_route_but_blocks_unverified_bind
 
 @pytest.mark.asyncio
 async def test_old_agent_rejecting_bind_keeps_hop_blocked(session, crypto):
-    hop, node, instance = setup_route(session, crypto, bind_ip='192.0.2.11')
+    hop, node, _instance = setup_route(session, crypto, bind_ip='192.0.2.11')
     old = response({'revision': 0, 'interfaces': []})
     del old[1]['runtime_verified']
     result = await push_node(session, node.id, transport=Transport([old]), crypto=crypto)

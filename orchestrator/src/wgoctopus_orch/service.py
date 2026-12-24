@@ -28,6 +28,7 @@ from .models import (
     Peer,
     Placement,
     Probe,
+    ProvisionJob,
     User,
     now_utc,
 )
@@ -229,8 +230,23 @@ def _address_row(session, node_id, item):
                        source="discovered" if item.get("source") == "discovered" else "manual")
 
 
+def lock_network_edit(session, node_id, *, check_conflicts=True):
+    """Serialize network edits against provisioning job creation."""
+    session.execute(update(Node).where(Node.id == node_id).values(id=Node.id))
+    session.scalar(select(Node.id).where(Node.id == node_id).with_for_update())
+    if not check_conflicts:
+        return
+    if session.scalar(select(ProvisionJob.id).where(
+            ProvisionJob.node_id == node_id, ProvisionJob.state.in_(("queued", "running"))).limit(1)):
+        raise AddressConflict("network configuration cannot change while provisioning is active")
+    if session.scalar(select(ProvisionJob.id).where(
+            ProvisionJob.node_id == node_id, ProvisionJob.network_mutation_intent.is_not(None)).limit(1)):
+        raise AddressConflict("network mutation requires operator recovery before configuration can change")
+
+
 def add_node_address(session: Session, node_id, item, *, actor="system"):
     with _transaction(session):
+        lock_network_edit(session, node_id)
         if session.get(Node, node_id) is None:
             raise ValueError(f"unknown node {node_id}")
         row = _address_row(session, node_id, item)
@@ -244,6 +260,7 @@ def add_node_address(session: Session, node_id, item, *, actor="system"):
 
 def update_node_address(session: Session, node_id, address_id, changes, *, actor="system"):
     with _transaction(session):
+        lock_network_edit(session, node_id)
         row = session.get(NodeAddress, address_id)
         if row is None or row.node_id != node_id:
             raise ValueError(f"unknown address {address_id}")
@@ -277,6 +294,7 @@ def _same_ip(a, b):
 
 def delete_node_address(session: Session, node_id, address_id, *, actor="system"):
     with _transaction(session):
+        lock_network_edit(session, node_id)
         row = session.get(NodeAddress, address_id)
         if row is None or row.node_id != node_id:
             raise ValueError(f"unknown address {address_id}")
@@ -461,7 +479,7 @@ def validate_placement_bind(session: Session, node_id, bind_ip):
         return
     try:
         if not isinstance(bind_ip, str):
-            raise ValueError
+            raise TypeError
         ip = ipaddress.IPv4Address(bind_ip)
         if (str(ip) != bind_ip or ip.is_unspecified or ip.is_loopback or
                 ip.is_multicast or ip.is_link_local or int(ip) == 0xffffffff):

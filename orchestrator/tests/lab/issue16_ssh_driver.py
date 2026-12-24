@@ -17,10 +17,10 @@ from cryptography.fernet import Fernet
 
 from wgoctopus_orch import node_identity, ssh_identity
 from wgoctopus_orch.agent_client import AgentClient
-from wgoctopus_orch.db import make_engine, make_session_factory
-from wgoctopus_orch.models import Base, Node
 from wgoctopus_orch.config import Settings
 from wgoctopus_orch.crypto import Crypto
+from wgoctopus_orch.db import make_engine, make_session_factory
+from wgoctopus_orch.models import Base, Node
 from wgoctopus_orch.transport import SshTunnelTransport
 
 

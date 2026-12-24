@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import delete, select
 
 from wgoctopus_orch import service
-from wgoctopus_orch.models import NodeObserved, NodeRevision, NodeRevisionHistory
+from wgoctopus_orch.models import NodeObserved, NodeRevisionHistory
 from wgoctopus_orch.push import PushStatus, push_node
 from wgoctopus_orch.revision_history import current_state
 

@@ -1,6 +1,6 @@
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -58,7 +58,7 @@ class Transport:
         if path.endswith('reviewed-plan'):
             data = {'scope': 'frozen_node_operations_v1', 'desired_revision': json['revision'],
                     'plan_id': 'a' * 64, 'interfaces': [], 'operations': [],
-                    'expires_at': (datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat()}
+                    'expires_at': (datetime.now(UTC) + timedelta(seconds=120)).isoformat()}
             return httpx.Response(200, json=data, request=httpx.Request(method, 'http://agent' + path))
         if self.after_request:
             self.after_request()
@@ -75,12 +75,12 @@ def setup(monkeypatch):
 
 
 async def issue(setup):
-    session, state, transport, store = setup
+    session, _state, transport, store = setup
     return await reviewed.preview(session, 1, 'alice', transport, None, store)
 
 
 async def apply(setup, ticket, digest=None, actor='alice'):
-    session, state, transport, store = setup
+    session, _state, transport, store = setup
     return await reviewed.execute(session, 1, actor, ticket['review_token'],
                                   digest or ticket['plan_digest'], lambda node: transport, None, store)
 
@@ -167,7 +167,7 @@ async def test_connection_loss_after_success_is_uncertain(setup):
 
 @pytest.mark.asyncio
 async def test_review_preserves_bind_input_and_operations(setup):
-    session, state, transport, store = setup
+    _session, state, transport, _store = setup
     state["interfaces"] = [{"name": "wg0", "bind_ip": "192.0.2.10"}]
     original_request = transport.request
 

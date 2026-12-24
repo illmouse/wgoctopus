@@ -5,8 +5,8 @@ import asyncssh
 import pytest
 from sqlalchemy.orm import sessionmaker
 
-from wgoctopus_orch.models import Node, ProvisionHandoff
 from wgoctopus_orch import provision_manual_preflight as preflight
+from wgoctopus_orch.models import Node, ProvisionHandoff
 from wgoctopus_orch.provision import ProvisionError, ProvisionRunner
 from wgoctopus_orch.provision_steps import restricted_authorized_keys
 
@@ -208,10 +208,11 @@ async def test_supplied_executor_refuses_snapshot_changes(setup, model, field, v
 @pytest.mark.asyncio
 @pytest.mark.parametrize('approved, response', [(True, b'{"verified":true}'), (False, b''), (True, b'')])
 async def test_runner_manual_continuation(setup, crypto, monkeypatch, approved, response):
+    from sqlalchemy import select
+
     from wgoctopus_orch.models import ProvisionJob, ProvisionStep
     from wgoctopus_orch.provision import ExecResult, Step
     from wgoctopus_orch.provision_steps import harden, mgmt_user, run_agent, wait_healthy
-    from sqlalchemy import select
 
     factory, node_id, _ = setup
     host_key = asyncssh.generate_private_key('ssh-ed25519')
@@ -263,6 +264,9 @@ async def test_runner_manual_continuation(setup, crypto, monkeypatch, approved, 
             assert job.state == 'succeeded'
             assert [step.state for step in steps] == ['skipped', 'skipped', 'ok', 'ok', 'ok']
             assert 'retirement deferred' in steps[1].log
+            assert 'ownership is unproven' in steps[1].log
+            assert 'key retained' in steps[1].log
+            assert 'reconcile access manually' in steps[1].log
             assert effects == ['remove', 'install', 'health', 'closed']
         else:
             assert job.state == 'failed'

@@ -77,20 +77,27 @@ def setup(session, crypto, monkeypatch):
         ssh.prepared = True
         return 'prepared'
     async def apply(client, plan):
+        if ssh.image == plan.postimage:
+            return 'already_applied'
         assert ssh.image == plan.preimage
         ssh.image = plan.postimage
         ssh.applies += 1
         return 'applied'
+    async def confirm(client, plan):
+        assert ssh.image == plan.postimage
+        return 'already_applied'
     from wgoctopus_orch.provision_cleanup_remote import SshCleanupClient
-    for name, fn in [('read_preimage', read), ('status', status), ('prepare', prepare), ('apply', apply)]:
+    for name, fn in [('read_preimage', read), ('status', status), ('prepare', prepare),
+                     ('apply', apply), ('confirm', confirm)]:
         monkeypatch.setattr(SshCleanupClient, name, fn)
     runner = ProvisionRunner(factory, crypto, crypto, executor_factory=lambda *_: ssh,
-                             steps=[Step('management', mgmt_user), Step('security', harden)])
+                             steps=[Step('management user', mgmt_user), Step('host security', harden)])
     return factory, runner, ssh, node_id
 
 
-def run(runner, node_id, hardening):
-    job = runner.create_job(node_id, {'harden': hardening, 'bootstrap_auth_policy': 'keyonly'})
+def run(runner, node_id, hardening, retry_of_job_id=None):
+    job = runner.create_job(node_id, {'harden': hardening, 'bootstrap_auth_policy': 'keyonly'},
+                            retry_of_job_id=retry_of_job_id)
     asyncio.run(runner.run_job(job))
     return job
 
@@ -129,7 +136,7 @@ def test_completion_failure_retries_without_second_edit(setup):
         assert s.get(ProvisionHandoff, node_id).status != 'completed'
         intent_key = s.get(ProvisionCleanupIntent, node_id).intent_key
         private = s.get(Node, node_id).ssh_private_key_enc
-    retry = run(runner, node_id, True)
+    retry = run(runner, node_id, True, retry_of_job_id=job)
     with factory() as s:
         assert s.get(ProvisionJob, retry).state == 'succeeded'
         assert s.get(ProvisionHandoff, node_id).status == 'completed'
@@ -166,21 +173,17 @@ def test_disconnect_after_apply_reconciles(setup, monkeypatch):
     original = SshCleanupClient.apply
 
     async def disconnect(client, plan):
-        await original(client, plan)
-        raise ConnectionError('lost response')
+        result = await original(client, plan)
+        if result == 'applied':
+            raise ConnectionError('lost response')
+        return result
 
     monkeypatch.setattr(SshCleanupClient, 'apply', disconnect)
     job = run(runner, node_id, True)
     with factory() as s:
-        assert s.get(ProvisionJob, job).state == 'failed'
-        intent = s.get(ProvisionCleanupIntent, node_id).intent_key
-        key = s.get(Node, node_id).ssh_private_key_enc
-    monkeypatch.setattr(SshCleanupClient, 'apply', original)
-    retry = run(runner, node_id, True)
-    with factory() as s:
-        assert s.get(ProvisionJob, retry).state == 'succeeded'
-        assert s.get(ProvisionCleanupIntent, node_id).intent_key == intent
-        assert s.get(Node, node_id).ssh_private_key_enc == key
+        assert s.get(ProvisionJob, job).state == 'succeeded'
+        assert s.get(ProvisionHandoff, node_id).status == 'completed'
+        assert s.get(ProvisionCleanupIntent, node_id) is not None
     assert ssh.applies == 1
 
 
@@ -200,7 +203,7 @@ def test_verification_failure_after_apply_retries(setup):
         assert s.get(ProvisionHandoff, node_id).status == 'pending'
         intent = s.get(ProvisionCleanupIntent, node_id).intent_key
     ssh.verify_management = original
-    retry = run(runner, node_id, True)
+    retry = run(runner, node_id, True, retry_of_job_id=job)
     with factory() as s:
         assert s.get(ProvisionJob, retry).state == 'succeeded'
         assert s.get(ProvisionCleanupIntent, node_id).intent_key == intent
@@ -308,12 +311,12 @@ def test_failure_after_handoff_reuses_committed_key(setup, monkeypatch):
         key = s.get(Node, node_id).ssh_private_key_enc
         assert s.get(ProvisionCandidate, node_id) is None
     monkeypatch.setattr(SshCleanupClient, 'read_preimage', original)
-    retry = run(runner, node_id, True)
+    with pytest.raises(ProvisionError, match='cleanup recovery context unavailable'):
+        run(runner, node_id, True, retry_of_job_id=job)
     with factory() as s:
-        assert s.get(ProvisionJob, retry).state == 'succeeded'
         assert s.get(Node, node_id).ssh_private_key_enc == key
         assert s.get(ProvisionCandidate, node_id) is None
-    assert ssh.applies == 1
+    assert ssh.applies == 0
 
 
 def test_snapshot_repr_redacts_keys_and_content():
@@ -607,7 +610,7 @@ def test_fail2ban_registered_step_runs_after_handoff(setup, enabled):
     assert any('install -y fail2ban' in cmd for cmd in ssh.commands) is enabled
 
 
-def test_retry_after_refused_cleanup_preserves_handoff_journal(setup, first_install, monkeypatch):
+def test_retry_after_refused_cleanup_preserves_handoff_journal(setup, first_install, monkeypatch):  # noqa: F811
     import json
     import shlex
 
@@ -645,14 +648,157 @@ def test_retry_after_refused_cleanup_preserves_handoff_journal(setup, first_inst
     assert journal_path.read_bytes() == journal
 
     monkeypatch.setattr(SshCleanupClient, 'read_preimage', original_read)
-    retry = run(runner, node_id, True)
+    with pytest.raises(ProvisionError, match='cleanup recovery context unavailable'):
+        run(runner, node_id, True, retry_of_job_id=first)
     with factory() as s:
-        assert s.get(ProvisionJob, retry).state == 'succeeded'
-        assert s.get(ProvisionHandoff, node_id).status == 'completed'
+        assert s.get(ProvisionHandoff, node_id).status == 'pending'
         assert s.get(Node, node_id).ssh_private_key_enc == key
         assert s.get(ProvisionCandidate, node_id) is None
     assert len(installed_keys) == 1
     assert journal_path.read_bytes() == journal
     assert (parent / 'wgoctopus/.ssh/authorized_keys').read_bytes() == installed_keys[0]
     assert sum(c[0] == 'useradd' and c[1] != '-D' for c in commands) == 1
+    assert ssh.applies == 0
+
+
+@pytest.mark.parametrize('auth_method', ['unknown', 'password'])
+def test_unproven_bootstrap_ownership_preserves_key_with_reason(setup, auth_method):
+    factory, runner, ssh, node_id = setup
+    ssh.bootstrap_auth_method = auth_method
+    original_image = ssh.image
+    job = run(runner, node_id, True)
+
+    with factory() as s:
+        result = s.get(ProvisionJob, job)
+        assert result.state == 'failed'
+        assert 'ownership is unproven' in result.error
+        assert 'key retained' in result.error
+        assert 'reconcile access manually' in result.error
+        assert s.get(ProvisionHandoff, node_id).status == 'manual_action'
+        assert s.get(ProvisionCleanupIntent, node_id) is None
+        assert s.get(Node, node_id).ssh_private_key_enc
+    assert ssh.image == original_image
+    assert ssh.applies == 0
+    assert ssh.verifications == 1
+
+
+def test_cleanup_follows_health_check():
+    from wgoctopus_orch.provision_steps import STEPS, wait_healthy
+
+    assert [step.fn for step in STEPS].index(wait_healthy) < [step.fn for step in STEPS].index(harden)
+
+
+def test_pending_handoff_retries_setup_before_cleanup(setup):
+    factory, runner, ssh, node_id = setup
+    calls = []
+    failed = False
+
+    async def setup_step(ctx):
+        nonlocal failed
+        calls.append('setup')
+        if not failed:
+            failed = True
+            raise ProvisionError('setup failed')
+
+    runner.steps = [Step('management user', mgmt_user), Step('setup', setup_step), Step('host security', harden)]
+    first = run(runner, node_id, True)
+    with factory() as s:
+        assert s.get(ProvisionJob, first).state == 'failed'
+        assert s.get(ProvisionHandoff, node_id).status == 'pending'
+    assert ssh.applies == 0
+    with pytest.raises(ProvisionError, match='ambiguous interrupted mutation'):
+        run(runner, node_id, True, retry_of_job_id=first)
+    with factory() as s:
+        assert s.get(ProvisionHandoff, node_id).status == 'pending'
+    assert calls == ['setup']
+    assert ssh.applies == 0
+    assert ssh.verifications >= 1
+
+
+def test_explicit_retry_recovers_after_removal(setup):
+    factory, runner, ssh, node_id = setup
+    runner.steps = [Step('management user', mgmt_user), Step('host security', harden)]
+    failures = []
+
+    def fail_completion(session):
+        if any(isinstance(row, ProvisionHandoff) and row.status == 'completed'
+               for row in session.dirty) and not failures:
+            failures.append(True)
+            raise RuntimeError('completion failed')
+
+    event.listen(Session, 'before_commit', fail_completion)
+    try:
+        parent = run(runner, node_id, True)
+    finally:
+        event.remove(Session, 'before_commit', fail_completion)
+    retry = runner.create_job(node_id, {'harden': True, 'bootstrap_auth_policy': 'keyonly'},
+                              retry_of_job_id=parent)
+    asyncio.run(runner.run_job(retry))
+    with factory() as s:
+        assert s.get(ProvisionJob, retry).state == 'succeeded'
+        rows = s.query(ProvisionStep).filter_by(job_id=retry).order_by(ProvisionStep.seq).all()
+        assert [row.state for row in rows] == ['ok', 'ok']
+        assert rows[0].started_at is None
+        assert s.get(ProvisionHandoff, node_id).status == 'completed'
+    assert ssh.applies == 1
+    assert ssh.verifications >= 4
+
+
+def test_retry_multiple_generations_after_removal(setup):
+    factory, runner, ssh, node_id = setup
+    runner.steps = [Step('management user', mgmt_user), Step('host security', harden)]
+    failures = []
+
+    def fail_completion(session):
+        if any(isinstance(row, ProvisionHandoff) and row.status == 'completed'
+               for row in session.dirty) and len(failures) < 2:
+            failures.append(True)
+            raise RuntimeError('completion failed')
+
+    options = {'harden': True, 'bootstrap_auth_policy': 'keyonly'}
+    event.listen(Session, 'before_commit', fail_completion)
+    try:
+        first = run(runner, node_id, True)
+        second = runner.create_job(node_id, options, retry_of_job_id=first)
+        asyncio.run(runner.run_job(second))
+    finally:
+        event.remove(Session, 'before_commit', fail_completion)
+    third = runner.create_job(node_id, options, retry_of_job_id=second)
+    asyncio.run(runner.run_job(third))
+    with factory() as s:
+        assert s.get(ProvisionJob, first).state == 'failed'
+        assert s.get(ProvisionJob, second).state == 'failed'
+        assert s.get(ProvisionJob, third).state == 'succeeded'
+        assert s.get(ProvisionHandoff, node_id).origin_job_id == first
+        steps = s.query(ProvisionStep).filter_by(job_id=third).order_by(ProvisionStep.seq).all()
+        assert steps[0].state == 'ok' and steps[0].started_at is None
+    assert failures == [True, True]
+    assert ssh.applies == 1
+
+
+def test_retry_after_completed_cleanup_and_failed_result(setup):
+    factory, runner, ssh, node_id = setup
+    runner.steps = [Step('management user', mgmt_user), Step('host security', harden)]
+    failures = []
+
+    def fail_result(session, flush_context, instances):
+        if any(isinstance(row, ProvisionJob) and row.state == 'succeeded'
+               for row in session.dirty) and not failures:
+            failures.append(True)
+            raise RuntimeError('result commit failed')
+
+    event.listen(Session, 'before_flush', fail_result)
+    try:
+        first = run(runner, node_id, True)
+    finally:
+        event.remove(Session, 'before_flush', fail_result)
+    options = {'harden': True, 'bootstrap_auth_policy': 'keyonly'}
+    retry = runner.create_job(node_id, options, retry_of_job_id=first)
+    asyncio.run(runner.run_job(retry))
+    with factory() as s:
+        assert s.get(ProvisionJob, retry).state == 'succeeded'
+        steps = s.query(ProvisionStep).filter_by(job_id=retry).order_by(ProvisionStep.seq).all()
+        assert [step.state for step in steps] == ['ok', 'ok']
+        assert all(step.started_at is None for step in steps)
+    assert failures == [True]
     assert ssh.applies == 1

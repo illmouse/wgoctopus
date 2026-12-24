@@ -95,6 +95,7 @@ class NodeIdentity(Base):
 
 class ProvisionHandoff(Base):
     __tablename__ = "provision_handoffs"
+    origin_job_id: Mapped[int | None] = mapped_column(ForeignKey("provision_jobs.id", ondelete="SET NULL"))
     node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True)
     bootstrap_user: Mapped[str] = mapped_column(String, nullable=False)
     bootstrap_public_key: Mapped[str | None] = mapped_column(Text)
@@ -477,6 +478,11 @@ class BootstrapManaged(Base):
 
 class ProvisionJob(Base):
     __tablename__ = "provision_jobs"
+    network_mutation_intent: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
+    preflight_no_effect: Mapped[bool | None] = mapped_column(Boolean)
+    checkpoint_context: Mapped[str | None] = mapped_column(String)
+    run_kind: Mapped[str | None] = mapped_column(String)
+    retry_of_job_id: Mapped[int | None] = mapped_column(ForeignKey("provision_jobs.id", ondelete="SET NULL"))
     id: Mapped[int] = mapped_column(primary_key=True)
     node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), nullable=False)
     state: Mapped[str] = mapped_column(String, nullable=False)
@@ -509,6 +515,7 @@ class ProvisionStep(Base):
     name: Mapped[str] = mapped_column(String, nullable=False)
     state: Mapped[str] = mapped_column(String, nullable=False)
     log: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    outputs: Mapped[dict | None] = mapped_column(JSON)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

@@ -77,9 +77,9 @@ def test_opt_in_required(value):
     assert not ssh.commands
 
 
-def test_registered_after_cleanup():
+def test_fail2ban_runs_before_cleanup():
     funcs = [step.fn for step in STEPS]
-    assert funcs.index(fail2ban) == funcs.index(harden) + 1
+    assert funcs.index(fail2ban) < funcs.index(harden)
 
 
 @pytest.mark.parametrize('ready_after,expected', [(99, 1), (3, 0)])

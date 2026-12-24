@@ -73,11 +73,14 @@ def run_bundled_operations(tmp_path, *, simulate_owner):
     assert run('status') == (0, {'status': 'unprepared'})
     assert run('prepare') == (0, {'status': 'prepared'})
     assert run('status') == (0, {'status': 'preimage'})
+    assert run('confirm')[0] != 0
+    assert target.read_bytes() == before
     assert run('apply') == (0, {'status': 'applied'})
     assert target.read_bytes() == after
     request['connection']['ssh_connection'] = '127.0.0.1 4567 127.0.0.1 22'
     assert run('apply') == (0, {'status': 'already_applied'})
     assert run('status') == (0, {'status': 'postimage'})
+    assert run('confirm') == (0, {'status': 'already_applied'})
     old = request['intent_digest']
     request['intent_digest'] = '0' * 64
     assert run('apply')[0] != 0

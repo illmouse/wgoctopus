@@ -3,8 +3,8 @@ from sqlalchemy import select
 
 from wgoctopus_orch import service
 from wgoctopus_orch.models import Event, NodeObserved, NodeRevision, Placement
-from wgoctopus_orch.renderer import HopBindUnconfirmed, render_node_state
 from wgoctopus_orch.push import _record_bind_ack
+from wgoctopus_orch.renderer import HopBindUnconfirmed, render_node_state
 from wgoctopus_orch.revision_history import current_state
 
 

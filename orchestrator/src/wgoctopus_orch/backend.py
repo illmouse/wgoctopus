@@ -73,7 +73,7 @@ def hop_link_details(session, hop_id, instance_id):
     backend = session.get(Node, active.node_id) if active else None
     details = backend_details(backend)
     if active and active.bind_ip is not None:
-        details = dict(backend_ip_effective=hop_target(backend, active.bind_ip), backend_ip_source="bind_ip")
+        details = {'backend_ip_effective': hop_target(backend, active.bind_ip), 'backend_ip_source': "bind_ip"}
     reason = backend_reason(backend, hop, active.bind_ip) if active else 'no_active_placement'
     return {'instance_id': instance_id, 'name': instance.name, 'listen_port': instance.listen_port,
             'active_node_id': active.node_id if active else None,

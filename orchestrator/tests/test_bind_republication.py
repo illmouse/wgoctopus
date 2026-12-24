@@ -4,11 +4,10 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from sqlalchemy.orm import sessionmaker
-
 from test_bind_ack_guard import setup_route
 from test_verified_bind_ack import Transport, response
+
 from wgoctopus_orch import service
-from wgoctopus_orch.models import NodeRevision
 from wgoctopus_orch.push import push_node
 from wgoctopus_orch.reconciler import Reconciler
 from wgoctopus_orch.revision_history import current_state

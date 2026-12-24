@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi import FastAPI
-
 from test_reviewed_binding import Session, Transport
+
 from wgoctopus_orch import reviewed_apply, reviewed_routes
 from wgoctopus_orch.transport import host_key_client
 

@@ -28,13 +28,13 @@ from sqlalchemy.exc import IntegrityError
 from . import (
     agent_images,
     api_tokens,
-    node_identity,
-    ssh_identity,
     awgcps,
     awgparams,
+    node_identity,
     service,
     service_users,
     settings_api,
+    ssh_identity,
     ssh_keys,
     webauth,
 )
@@ -63,13 +63,15 @@ from .models import (
     Peer,
     Placement,
     Probe,
+    ProvisionHandoff,
+    ProvisionJob,
     SshKey,
     UserInstanceAccess,
     UserRequest,
     WebAccount,
 )
 from .peer_visibility import ordinary_peer
-from .provision import ProvisionError, validate_options
+from .provision import ProvisionError
 from .settings_registry import RANGES
 from .topology import build_topology_snapshot
 
@@ -83,6 +85,12 @@ SECURITY_HEADERS = {
 }
 PEER_PAGE = 50
 WGEASY_IMPORT_MAX_BYTES = 8 * 1024 * 1024
+
+
+def require_retry_for_pending_handoff(session, node_id, retry_of_job_id):
+    handoff = session.get(ProvisionHandoff, node_id)
+    if handoff and handoff.status == "pending" and retry_of_job_id is None:
+        raise ProvisionError("unfinished handoff requires a retry of the latest failed or cancelled job")
 
 
 def _begin_sqlite_outer_transaction(session):
@@ -1157,6 +1165,8 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
     def render_node(node_id, request, info, diff=None, scan=None):
         with sessions.begin() as s:
             node = node_view(s, node_id)
+            handoff = s.get(ProvisionHandoff, node_id)
+            pending_handoff = bool(handoff and handoff.status == "pending")
             if node:
                 node["identity_status"] = node_identity_view(s, node)
             revisions = node_revisions(s, node_id) if node and node_revisions else []
@@ -1168,12 +1178,29 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return message(request, info, 404, t("py.node_not_found"))
         node["status_labels"] = node_status_labels(node)
         jobs = provision().list_jobs(node_id, 10)
+        eligible_retry_id = None
         with sessions() as s:
+            row = s.get(Node, node_id)
+            active = s.scalar(select(ProvisionJob.id).where(
+                ProvisionJob.node_id == node_id,
+                ProvisionJob.state.in_(("queued", "running"))).limit(1))
+            if not active:
+                candidates = s.scalars(select(ProvisionJob).where(
+                    ProvisionJob.node_id == node_id,
+                    ProvisionJob.state.in_(("failed", "cancelled"))).order_by(ProvisionJob.id.desc()))
+                for candidate in candidates:
+                    try:
+                        provision().validate_retry(s, row, candidate.id)
+                    except ProvisionError:
+                        continue
+                    eligible_retry_id = candidate.id
+                    break
             images = [agent_images.image_json(item) for item in s.scalars(
                 select(AgentImage).order_by(AgentImage.created_at.desc())
             )]
         return render(
-            "node.html", request, info, node=node, jobs=jobs, revisions=revisions,
+            "node.html", request, info, node=node, jobs=jobs, revisions=revisions, pending_handoff=pending_handoff,
+            eligible_retry_id=eligible_retry_id,
             diff_revision=diff, diff_changes=diff_changes,
             agent_images=images, agent_delivery_default=provision().settings.agent_delivery_mode,
             can_provision=webauth.has_role(info.role, "admin"), scan=scan,
@@ -1207,6 +1234,12 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
         if response.status_code == 409:
             return message(request, info, 409, t("SSH identity changed. Reload the node page and independently verify the fingerprint again."))
         if response.is_error:
+            if action == "probe" and response.status_code == 422:
+                detail = response.json().get("detail")
+                if detail == "connection_refused":
+                    return message(request, info, 422, t("SSH connection refused. Check that the SSH server is running and the port is correct."))
+                if detail == "connection_timeout":
+                    return message(request, info, 422, t("SSH connection timed out. Check host reachability and network rules."))
             return message(request, info, response.status_code, t("SSH identity action failed. Reload the node page and try again."))
         return RedirectResponse(f"/ui/nodes/{node_id}", status_code=303, headers=SECURITY_HEADERS)
 
@@ -1424,28 +1457,17 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             node = node_view(s, node_id)
         if node is None:
             return Response(status_code=404, headers=SECURITY_HEADERS)
-        options = {k: v for k, v in (node["provision"] or {}).items()
-                   if k not in ("auto", "approved_host_fingerprint")}
-        if form.get("delivery_mode"):
-            options["delivery_mode"] = form["delivery_mode"]
-        if form.get("agent_image_id"):
-            options["agent_image_id"] = form["agent_image_id"]
         try:
-            options = validate_options(options)
-            with sessions.begin() as s:
-                options = agent_images.resolve_delivery_options(s, options, provision().settings)
-                row = s.get(Node, node_id)
-                row.provision_options = {
-                    **(row.provision_options or {}),
-                    **{key: value for key, value in options.items()
-                       if key in {"delivery_mode", "agent_image_id"}},
-                }
+            retry_value = form.get("retry_of_job_id", "")
+            retry_of_job_id = int(retry_value) if retry_value else None
+            options = None
+            if retry_of_job_id is None:
+                options = {key: form[key] for key in ("delivery_mode", "agent_image_id")
+                           if form.get(key)}
+            runner = provision()
+            job_id = runner.create_job(node_id, options, confirm_protected=confirm,
+                retry_of_job_id=retry_of_job_id, ui_inherit=True)
         except (ProvisionError, ValueError) as exc:
-            return render("_error.html", request, info, text=str(exc))
-        runner = provision()
-        try:
-            job_id = runner.create_job(node_id, options, confirm_protected=confirm)
-        except ProvisionError as exc:
             return render("_error.html", request, info, text=str(exc))
         runner.run_in_background(job_id)
         with sessions.begin() as s:
@@ -1461,29 +1483,18 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return message(request, info, 409, "Provisioning is disabled in observation-only mode.")
         form = await form_data(request)
         try:
-            with sessions.begin() as s:
-                node = s.get(Node, node_id)
-                if node is None:
+            with sessions() as s:
+                if s.get(Node, node_id) is None:
                     return Response(status_code=404, headers=SECURITY_HEADERS)
-                options = {key: value for key, value in (node.provision_options or {}).items()
-                           if key not in ("auto", "approved_host_fingerprint")}
-                if form.get("agent_image_id"):
-                    options["agent_image_id"] = form["agent_image_id"]
-                    node.provision_options = {**(node.provision_options or {}),
-                                              "agent_image_id": form["agent_image_id"]}
-                if form.get("delivery_mode"):
-                    options["delivery_mode"] = form["delivery_mode"]
-                    node.provision_options = {**(node.provision_options or {}),
-                                              "delivery_mode": form["delivery_mode"]}
-                options.update(force_image=True, agent_update=True)
-                options = agent_images.resolve_delivery_options(s, options, provision().settings)
-                protected = node.protected
-            job_id = provision().create_job(node_id, options,
-                                            confirm_protected=confirm or not protected)
+            preferences = {key: form[key] for key in ("agent_image_id", "delivery_mode")
+                           if form.get(key)}
+            job_id = provision().create_job(node_id, preferences,
+                                            confirm_protected=confirm,
+                                            preference_options=preferences,
+                                            ui_inherit=True, ui_agent_update=True,
+                                            audit_event="agent.update_started")
         except ProvisionError as exc:
             return render("_error.html", request, info, text=str(exc))
-        with sessions.begin() as s:
-            service._event(s, "agent.update_started", str(node_id), {"job_id": job_id})
         provision().run_in_background(job_id)
         return Response(status_code=204, headers={**SECURITY_HEADERS, "HX-Redirect": f"/ui/jobs/{job_id}"})
 
@@ -1994,7 +2005,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                     changed = service.set_placement_bind(s, instance_id, node_id, form["bind_ip"] or None, crypto, actor=info.username)
                     hops = s.scalars(select(HopLink.hop_id).where(HopLink.instance_id == instance_id)).all() if changed else []
                 if changed and kick:
-                    kick(list(set([node_id, *hops])))
+                    kick(list({node_id, *hops}))
             return Response(status_code=303, headers={**SECURITY_HEADERS, "Location": f"/ui/instances/{instance_id}"})
         except (ValueError, TypeError) as exc:
             return message(request, info, 422, str(exc) or t("py.invalid_placement_details"))

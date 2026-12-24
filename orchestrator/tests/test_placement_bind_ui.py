@@ -1,6 +1,7 @@
 from sqlalchemy import select
+from test_smoke import csrf_of, login, make_instance
+from test_smoke import ui as ui_fixture
 
-from test_smoke import csrf_of, login, make_instance, ui as ui_fixture
 from wgoctopus_orch.models import NodeAddress, Placement
 
 ui = ui_fixture
@@ -43,6 +44,7 @@ def test_bind_editor_guards_and_changes(ui):
 
 def test_bind_change_kicks_linked_hop(ui):
     from test_smoke import BEARER, TOKEN
+
     from wgoctopus_orch.models import Node
 
     client, sessions = ui

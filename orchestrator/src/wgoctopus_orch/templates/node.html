@@ -190,6 +190,8 @@
 <div class="card mb-3"><div class="card-body">
 <form id="provision-form" hx-post="/ui/nodes/{{ node.id }}/provision{% if node.protected %}?confirm=true{% endif %}" hx-target="#action-result" {% if node.protected %}hx-confirm="{{ t('node.provision_protected_confirm') }}"{% endif %}>
 <input type="hidden" name="_csrf" value="{{ info.csrf }}">
+{% call form_field(t("node.run_kind"), "retry_of_job_id") %}<select class="form-select" name="retry_of_job_id" id="retry_of_job_id"><option value="" {% if pending_handoff %}disabled{% endif %} {% if not eligible_retry_id %}selected{% endif %}>{{ t("node.fresh_run") }}</option>{% if eligible_retry_id %}<option value="{{ eligible_retry_id }}" selected>{{ t("node.retry_job") }} #{{ eligible_retry_id }}</option>{% endif %}</select>{% endcall %}
+<p class="form-hint">{{ t("node.retry_options_hint") }}</p>
 {% call form_field(t("node.delivery_mode"), "delivery_mode") %}<select class="form-select" name="delivery_mode"><option value="pull" {% if (node.provision or {}).get('delivery_mode', agent_delivery_default) == 'pull' %}selected{% endif %}>Pull</option><option value="push" {% if (node.provision or {}).get('delivery_mode', agent_delivery_default) == 'push' %}selected{% endif %}>Push</option></select>{% endcall %}
 {% call form_field(t("node.agent_image"), "agent_image_id") %}<select class="form-select" name="agent_image_id"><option value="">{{ t("node.agent_image_active") }}</option>{% for image in agent_images %}<option value="{{ image.id }}" {% if (node.provision or {}).get('agent_image_id') == image.id %}selected{% endif %}>{{ image.version }} · {{ image.image_ref }}{% if image.active %} (active){% endif %}</option>{% endfor %}</select>{% endcall %}
 </form>
@@ -198,7 +200,7 @@
 <input type="hidden" name="delivery_mode" value="{{ (node.provision or {}).get('delivery_mode', agent_delivery_default) }}">
 <input type="hidden" name="agent_image_id" value="{{ (node.provision or {}).get('agent_image_id', '') }}">
 </form>
-<div class="row-actions flex-wrap mt-3"><button class="btn btn-primary" type="submit" form="provision-form">{{ t("node.provision") }}</button><button class="btn" type="submit" form="agent-update-form">{{ t("node.update_agent") }}</button></div>
+<div class="row-actions flex-wrap mt-3"><button class="btn btn-primary" type="submit" form="provision-form" {% if pending_handoff and not eligible_retry_id %}disabled title="No eligible retry is available"{% endif %}>{{ t("node.provision") }}</button><button class="btn" type="submit" form="agent-update-form">{{ t("node.update_agent") }}</button></div>
 <p class="text-secondary">{{ t("node.agent_images_manage") }} <a href="/ui/agent-images">{{ t("node.agent_images_link") }}</a></p>
 </div></div>
 <div id="action-result"></div>

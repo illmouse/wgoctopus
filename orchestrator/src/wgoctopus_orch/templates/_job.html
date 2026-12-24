@@ -5,6 +5,7 @@
       {{ t("job.started") }} {{ timestamp(job.started_at) }} · {{ t("job.finished") }} {{ timestamp(job.finished_at) }}
       {% if job.state in active %}<button type="button" class="btn btn-danger btn-sm" hx-post="/ui/jobs/{{ job.id }}/cancel" hx-target="#cancel-result" hx-swap="innerHTML">{{ t("common.cancel") }}</button>{% endif %}
     </p>
+    <p>{% if job.run_kind == "retry" %}{{ t("node.retry_job") }}{% if job.retry_of_job_id %} <a href="/ui/jobs/{{ job.retry_of_job_id }}">#{{ job.retry_of_job_id }}</a>{% endif %}{% elif job.run_kind == "fresh" %}{{ t("node.fresh_run") }}{% else %}{{ t("node.run_kind_unknown") }}{% endif %}</p>
     <div id="cancel-result"></div>
     {% if job.error %}<div class="alert alert-danger" role="alert">{{ job.error }}</div>{% endif %}
     <ol>

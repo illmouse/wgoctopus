@@ -51,9 +51,15 @@ from . import oidc as oidc_mod
 from . import service_users as users
 from . import setup as setup_mode
 from .alerts import AlertDispatcher, NotifyError, TelegramNotifier
-from .backend import backend_details, hop_link_details, require_instance_backend, validate_node_backends
+from .backend import (
+    backend_details,
+    hop_link_details,
+    require_instance_backend,
+    validate_node_backends,
+)
 from .config import database_url
 from .crypto import Crypto
+from .dangerous_approvals import DangerousApprovalStore
 from .db import make_engine, make_session_factory, upgrade_to_head
 from .device_stats import (
     device_stats,  # noqa: F401 - compatibility import for existing callers
@@ -89,7 +95,6 @@ from .models import (
 from .peer_visibility import ordinary_peer
 from .provision import ProvisionError, ProvisionRunner, validate_options
 from .pull_server import PullServer
-from .dangerous_approvals import DangerousApprovalStore
 from .reconciler import build_reconciler
 from .renderer import active_placement, probe_iface_name
 from .revision_history import (
@@ -293,6 +298,7 @@ class PlacementIn(Strict):
 
 
 class ProvisionIn(Strict):
+    retry_of_job_id: int | None = Field(default=None, ge=1)
     options: dict | None = None
     confirm_protected: bool = False
     harden: bool | None = None
@@ -1608,16 +1614,37 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             raise HTTPException(409, "provisioning disabled in observation-only mode")
         n=s.get(Node,ident)
         if not n: raise HTTPException(404,"unknown node")
-        options={**{k: v for k, v in (n.provision_options or {}).items()
-                   if k != "approved_host_fingerprint"}, **valid_options(body.options)}
-        if body.harden is not None:
-            options["harden"] = body.harden
-        if body.ssh_password is not None:
-            n.ssh_password_enc = cipher.encrypt(body.ssh_password) if body.ssh_password else None
-        options.pop("auto",None)
         try:
-            options = agent_images.resolve_delivery_options(s, options, alert_settings)
-            job_id=app.state.provision.create_job(ident,options,confirm_protected=body.confirm_protected)
+            webui.require_retry_for_pending_handoff(s, ident, body.retry_of_job_id)
+        except ProvisionError as exc:
+            raise HTTPException(409, {"error": "conflict", "detail": str(exc)}) from None
+        requested = valid_options(body.options)
+        legacy_id = requested.get("legacy_recovery_job_id")
+        if body.retry_of_job_id is not None:
+            if requested or body.harden is not None or body.ssh_password is not None:
+                raise HTTPException(422, "retry uses the original job options and credentials")
+            options = None
+        elif legacy_id is not None:
+            if (set(requested) - {"legacy_recovery_job_id", "approved_host_fingerprint"}
+                    or body.retry_of_job_id is not None or body.harden is not None
+                    or body.ssh_password is not None):
+                raise HTTPException(422, "legacy recovery accepts only a source job and approved host fingerprint")
+            source = s.get(ProvisionJob, legacy_id)
+            if source is None or source.node_id != ident:
+                raise HTTPException(409, "legacy recovery source job not found for node")
+            options = {**(source.options or {}), **requested}
+        else:
+            options = {**{k: v for k, v in (n.provision_options or {}).items()
+                          if k not in ("approved_host_fingerprint", "legacy_recovery_job_id")}, **requested}
+            if body.harden is not None:
+                options["harden"] = body.harden
+            options.pop("auto", None)
+        try:
+            if legacy_id is None and body.retry_of_job_id is None:
+                options = agent_images.resolve_delivery_options(s, options, alert_settings)
+            job_id=app.state.provision.create_job(ident,options,confirm_protected=body.confirm_protected,
+                retry_of_job_id=body.retry_of_job_id, update_password=body.ssh_password is not None,
+                ssh_password_enc=cipher.encrypt(body.ssh_password) if body.ssh_password else None)
         except ProvisionError as exc:
             message=str(exc)
             code="confirmation_required" if "confirmation" in message else "conflict"
@@ -1865,15 +1892,19 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     def apply_node_patch(ident,body,s):
         identity_fields = {"ssh_host", "ssh_port", "ssh_user", "ssh_key_id",
                            "ssh_private_key", "ssh_public_key", "ssh_password", "mgmt_mode"}
+        network_fields = {"kind", "wan_interface", "hop_ip"}
+        if (network_fields | identity_fields) & body.keys():
+            service.lock_network_edit(s, ident, check_conflicts=False)
         if identity_fields & body.keys():
-            if s.bind.dialect.name == "sqlite":
-                s.connection().exec_driver_sql("BEGIN IMMEDIATE")
             n = s.scalar(select(Node).where(Node.id == ident).with_for_update())
         else:
             n = s.get(Node, ident)
         if not n: raise HTTPException(404,"unknown node")
         changed = any(key in body and (key in {"ssh_private_key", "ssh_password"}
                       or body[key] != getattr(n, key)) for key in identity_fields)
+        network_changed = any(key in body and body[key] != getattr(n, key) for key in network_fields)
+        if changed or network_changed:
+            service.lock_network_edit(s, ident)
         if changed and s.scalar(select(ProvisionJob.id).where(ProvisionJob.node_id == ident,
                 ProvisionJob.state.in_(("queued", "running"))).limit(1)):
             raise HTTPException(409, "node identity cannot change while provisioning is active")
@@ -1980,6 +2011,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     def delete_node(ident:int,s:Session=Depends(db)):
         n=s.get(Node,ident)
         if not n: raise HTTPException(404,"unknown node")
+        service.lock_network_edit(s, ident)
         if s.scalar(select(Placement.id).where(Placement.node_id==ident)): raise HTTPException(409,"node has placements")
         s.delete(n); close_ssh(ident); return Response(status_code=204)
 
@@ -2161,7 +2193,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if not reconciler:
             raise HTTPException(503, "reconciler disabled")
         try:
-            plan, identity, context = await preview_node_plan(s, ident, actor=actor, transport=reconciler.transport_factory(node), crypto=cipher)
+            plan, identity, _context = await preview_node_plan(s, ident, actor=actor, transport=reconciler.transport_factory(node), crypto=cipher)
         except PreviewContextChanged:
             raise HTTPException(409, detail={"code": "preview_stale"}) from None
         except Exception:
@@ -2399,6 +2431,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         item = s.get(Node, ident)
         if not item:
             raise HTTPException(404, "unknown node")
+        service.lock_network_edit(s, ident)
         if s.scalar(select(Placement.id).where(Placement.node_id == ident)):
             raise HTTPException(409, "node has placements")
         s.delete(item)

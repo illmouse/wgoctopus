@@ -18,11 +18,11 @@ from types import SimpleNamespace
 import asyncssh
 from sqlalchemy import or_, select
 
+from . import ssh_identity
 from .models import Node, now_utc
 from .provision import ProvisionError, open_executor
 from .provision_steps import restricted_authorized_keys, sh
 from .service import _event
-from . import ssh_identity
 
 log = logging.getLogger("wgoctopus.key_rotation")
 

@@ -7,7 +7,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from .models import Event, Node
 from .revision_history import checksum_state, current_state
@@ -107,8 +107,8 @@ async def preview(session, node_id, actor, transport, crypto, store):
             check_connection(connection, receipt, identity)
             check_node(session, node_id, location, checksum, desired['revision'], crypto)
             try:
-                agent_expiry = datetime.fromisoformat(plan['expires_at'].replace('Z', '+00:00'))
-                ttl = min(110.0, (agent_expiry - datetime.now(timezone.utc)).total_seconds())
+                agent_expiry = datetime.fromisoformat(plan['expires_at'])
+                ttl = min(110.0, (agent_expiry - datetime.now(UTC)).total_seconds())
             except (KeyError, TypeError, ValueError):
                 raise ReviewRefused('invalid agent expiry') from None
             if ttl <= 0:

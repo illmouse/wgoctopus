@@ -69,6 +69,7 @@ def test_deferred_handoff_persists_checkpoint(setup_runner, crypto):
     with factory() as s:
         node = s.get(Node, node_id)
         checkpoint = s.get(ProvisionHandoff, node_id)
+        assert checkpoint.origin_job_id == job
         assert (node.ssh_user, node.ssh_password_enc) == ('wgoctopus', None)
         private = crypto.decrypt(node.ssh_private_key_enc)
         assert private.startswith('-----BEGIN OPENSSH PRIVATE KEY-----')
@@ -97,6 +98,7 @@ def test_new_job_rejects_existing_account_and_preserves_checkpoint(setup_runner,
         checkpoint = s.get(ProvisionHandoff, node_id)
         assert (checkpoint.bootstrap_user, checkpoint.bootstrap_public_key, checkpoint.status) == (
             'root', 'ssh-ed25519 bootstrap-key', 'deferred')
+        assert checkpoint.origin_job_id == job
         assert s.get(ProvisionJob, retry).state == 'failed'
         assert 'nonretryable phase' in s.get(ProvisionJob, retry).error
         assert crypto.decrypt(s.get(Node, node_id).ssh_private_key_enc) == private
@@ -233,8 +235,8 @@ def test_handoff_captures_original_target_and_explicit_consent(setup_runner, opt
 @pytest.mark.parametrize('identity_drift', [None, 'ssh_host', 'ssh_port', 'ssh_user',
                                              'ssh_public_key', 'ssh_private_key_enc'])
 def test_manual_handoff_retry_refuses_before_remote_effects(setup_runner, monkeypatch, identity_drift):
-    from wgoctopus_orch.models import ProvisionCleanupIntent
     from wgoctopus_orch import provision_cleanup_transaction
+    from wgoctopus_orch.models import ProvisionCleanupIntent
 
     factory, runner, executor, node_id = setup_runner
     executor.bootstrap_auth_method = 'unknown'

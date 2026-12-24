@@ -374,7 +374,7 @@ def agent_command(ctx):
 
 async def run_agent(ctx):
     ex = ctx.executor
-    ref = ctx.extra["image"]
+    ref = ctx.extra.get("image_id") or ctx.extra["image"]
     cmd, mounts = agent_command(ctx)
     spec = hashlib.sha256(repr((ref, ctx.extra.get("image_id"), cmd, mounts,
                                hashlib.sha256(ctx.token.encode()).hexdigest())).encode()).hexdigest()
@@ -404,6 +404,7 @@ async def wait_healthy(ctx):
 
 
 STEPS = [Step("detect", detect), Step("addresses", addresses), Step("hop network", hop_network), Step("packages", packages), Step("docker", docker),
-         Step("management user", mgmt_user), Step("host security", harden), Step("fail2ban", fail2ban),
+         Step("management user", mgmt_user), Step("fail2ban", fail2ban),
          Step("agent token", token), Step("node key", pull_key),
-         Step("agent image", image), Step("agent container", run_agent), Step("health check", wait_healthy)]
+         Step("agent image", image), Step("agent container", run_agent), Step("health check", wait_healthy),
+         Step("host security", harden)]

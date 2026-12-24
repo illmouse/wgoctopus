@@ -332,7 +332,7 @@ class SshCleanupClient:
     async def _operation(self, operation, plan):
         response = await self._invoke(_operation_request(operation, plan))
         allowed = {'prepare': {'prepared'}, 'apply': {'applied', 'already_applied'},
-                   'status': {'unprepared', 'preimage', 'postimage'},
+                   'confirm': {'already_applied'}, 'status': {'unprepared', 'preimage', 'postimage'},
                    'rollback': {'restored', 'already_restored'}}
         if not isinstance(response, dict) or set(response) != {'status'} or response['status'] not in allowed[operation]:
             raise ValueError('invalid operation response')
@@ -343,6 +343,9 @@ class SshCleanupClient:
 
     async def apply(self, plan):
         return await self._operation('apply', plan)
+
+    async def confirm(self, plan):
+        return await self._operation('confirm', plan)
 
     async def status(self, plan):
         return await self._operation('status', plan)

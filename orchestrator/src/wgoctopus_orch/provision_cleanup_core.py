@@ -173,10 +173,12 @@ def _run_locked(action, state, account, path, identities, preimage=None, postima
                 raise CleanupRefused('target has changed')
             if action == 'prepare':
                 return 'prepared'
-            desired = post if action == 'apply' else pre
+            if action == 'confirm' and content != post:
+                raise CleanupRefused('postimage no longer present')
+            desired = post if action in ('apply', 'confirm') else pre
             if content == desired:
                 os.fsync(directory)
-                return 'already_applied' if action == 'apply' else 'already_restored'
+                return 'already_applied' if action in ('apply', 'confirm') else 'already_restored'
             current = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
                 raise CleanupRefused('target identity changed')
@@ -196,7 +198,7 @@ def _target_lock(path):
 
 
 def _run(action, state, account, path, identities, preimage=None, postimage=None):
-    if action not in ('prepare', 'apply', 'rollback'):
+    if action not in ('prepare', 'apply', 'confirm', 'rollback'):
         raise CleanupRefused('invalid cleanup action')
     with _target_lock(path):
         return _run_locked(action, state, account, path, identities, preimage, postimage)

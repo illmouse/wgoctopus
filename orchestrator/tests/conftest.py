@@ -82,6 +82,7 @@ def session(tmp_path):
 @pytest.fixture
 def approved_ssh_node(session):
     from sqlalchemy.orm import sessionmaker
+
     from wgoctopus_orch import node_identity
     from wgoctopus_orch.models import Node, NodeIdentity
 

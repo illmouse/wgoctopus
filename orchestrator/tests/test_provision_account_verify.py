@@ -48,7 +48,7 @@ def account_tree(tmp_path, monkeypatch):
 
 
 def test_verify_read_only(account_tree, monkeypatch):
-    state, home, target, journal, record, key, _ = account_tree
+    state, _home, target, journal, record, key, _ = account_tree
     before = (journal.read_bytes(), target.read_bytes(), sorted(os.listdir(state)))
     for name in ('mkdir', 'fsync', 'unlink', 'replace'):
         monkeypatch.setattr(os, name, lambda *a, **k: pytest.fail('unexpected mutation'))

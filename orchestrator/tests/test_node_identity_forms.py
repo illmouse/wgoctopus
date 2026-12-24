@@ -112,3 +112,30 @@ def test_trusted_identity_distinguishes_last_failed_attempt():
     labels = node_status_labels(node)
     assert 'agent unreachable' in labels['config']
     assert 'awaiting a new reconciliation result' not in labels['config']
+
+
+@pytest.mark.parametrize(('error', 'expected'), [
+    (ConnectionRefusedError('secret'), 'SSH connection refused'),
+    (TimeoutError('secret'), 'SSH connection timed out'),
+])
+def test_probe_connection_error_and_retry(setup_ui, monkeypatch, error, expected):
+    client, _sessions, ident = setup_ui
+    key = asyncssh.generate_private_key('ssh-ed25519')
+
+    async def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(asyncssh, 'get_server_host_key', fail)
+    assert login(client).status_code == 200
+    url = f'/ui/nodes/{ident}/identity/probe'
+    response = client.post(url, headers=csrf_of(client))
+    assert response.status_code == 422
+    assert expected in response.text
+    assert 'secret' not in response.text
+
+    async def succeed(*args, **kwargs):
+        return key
+
+    monkeypatch.setattr(asyncssh, 'get_server_host_key', succeed)
+    assert client.post(url, headers=csrf_of(client)).status_code == 303
+    assert key.get_fingerprint() in client.get(f'/ui/nodes/{ident}').text

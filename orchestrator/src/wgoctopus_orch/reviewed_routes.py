@@ -29,7 +29,7 @@ def register_reviewed_routes(app, admin, db, crypto):
             raise HTTPException(503, 'reconciler disabled')
 
     @app.post('/v1/nodes/{ident}/dangerous-preview')
-    async def create_review(ident: int, response: Response, actor=Depends(admin), s: Session = Depends(db)):
+    async def create_review(ident: int, response: Response, actor=Depends(admin), s: Session = Depends(db)):  # noqa: B008
         gate(s, ident, actor)
         response.headers['Cache-Control'] = 'no-store'
         node = s.get(Node, ident)
@@ -41,12 +41,12 @@ def register_reviewed_routes(app, admin, db, crypto):
         except (ReviewRefused, httpx.HTTPStatusError):
             refused(s, ident, actor, 'preview_unsupported_or_stale')
             raise HTTPException(409, detail={'code': 'preview_unsupported_or_stale'}) from None
-        except Exception:
+        except Exception:  # noqa: BLE001 - fail closed on unexpected failures
             refused(s, ident, actor, 'preview_unavailable')
             raise HTTPException(503, detail={'code': 'preview_unavailable'}) from None
 
     @app.post('/v1/nodes/{ident}/dangerous-approval')
-    async def confirm_review(ident: int, body: dict, response: Response, actor=Depends(admin), s: Session = Depends(db)):
+    async def confirm_review(ident: int, body: dict, response: Response, actor=Depends(admin), s: Session = Depends(db)):  # noqa: B008
         gate(s, ident, actor)
         response.headers['Cache-Control'] = 'no-store'
         if (set(body) != {'review_token', 'plan_digest', 'confirm'} or body['confirm'] is not True or
@@ -59,5 +59,5 @@ def register_reviewed_routes(app, admin, db, crypto):
         except ReviewRefused:
             refused(s, ident, actor, 'review_stale')
             raise HTTPException(409, detail={'code': 'review_stale', 'retry': False}) from None
-        except Exception:
+        except Exception:  # noqa: BLE001 - fail closed on unexpected failures
             raise HTTPException(503, detail={'code': 'execution_uncertain', 'retry': False}) from None

@@ -1,12 +1,12 @@
 import pytest
 from sqlalchemy import select
+from test_smoke import BEARER, csrf_of, login, ui  # noqa: F401
 
-from test_smoke import BEARER, csrf_of, login, ui
 from wgoctopus_orch.models import Event
 
 
 @pytest.mark.parametrize('endpoint', ['dangerous-preview', 'dangerous-approval'])
-def test_real_reviewed_routes_require_admin_and_csrf(ui, monkeypatch, endpoint):
+def test_real_reviewed_routes_require_admin_and_csrf(ui, monkeypatch, endpoint):  # noqa: F811
     monkeypatch.delenv('WGOCTOPUS_REVIEWED_EXECUTION', raising=False)
     client, sessions = ui
     url = f'/v1/nodes/1/{endpoint}'

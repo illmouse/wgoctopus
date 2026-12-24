@@ -1,8 +1,8 @@
 import copy
 
 import pytest
-
 from test_verified_bind_ack import Transport, response
+
 from wgoctopus_orch import service
 from wgoctopus_orch.push import PushStatus, push_node
 from wgoctopus_orch.revision_history import current_state
@@ -23,8 +23,9 @@ async def test_legacy_put_blocks_bind_transitions(session, crypto, mode, old_bin
     service.place(session, instance.id, node.id, bind_ip=new_bind, crypto=crypto)
     desired = current_state(session, node.id, crypto)
     if remove:
-        from wgoctopus_orch.models import Placement
         from sqlalchemy import select
+
+        from wgoctopus_orch.models import Placement
         from wgoctopus_orch.service import bump_revision
         session.delete(session.scalar(select(Placement).where(Placement.node_id == node.id)))
         session.flush()

@@ -4,9 +4,8 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from sqlalchemy.orm import sessionmaker
-
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
 
 from wgoctopus_orch.api import create_app
 from wgoctopus_orch.config import Settings
@@ -102,9 +101,8 @@ def test_conflicting_startup_options_fail_closed(session, crypto, monkeypatch, n
     monkeypatch.setenv('WGOCTOPUS_RECONCILE_OBSERVATION_ONLY', 'true')
     monkeypatch.setenv(name, value)
     app = create_app(session_factory=sessionmaker(bind=session.get_bind()), crypto=crypto, migrate=False)
-    with pytest.raises(ValueError, match='observation-only'):
-        with TestClient(app):
-            pytest.fail('conflicting startup must fail')
+    with pytest.raises(ValueError, match='observation-only'), TestClient(app):
+        pytest.fail('conflicting startup must fail')
 
 
 def test_bootstrap_seeded_observation_conflict_stops_before_workers(session, crypto, monkeypatch, tmp_path):
@@ -126,9 +124,8 @@ settings:
 
     app = create_app(session_factory=sessionmaker(bind=session.get_bind()), crypto=crypto,
                      migrate=False, provision=Provision())
-    with pytest.raises(ValueError, match='observation-only'):
-        with TestClient(app):
-            pytest.fail('bootstrap conflict must prevent startup')
+    with pytest.raises(ValueError, match='observation-only'), TestClient(app):
+        pytest.fail('bootstrap conflict must prevent startup')
     assert app.state.settings.reconcile_observation_only is True
     monkeypatch.setenv('WGOCTOPUS_BOOTSTRAP_APPLY', 'false')
     restarted = create_app(session_factory=sessionmaker(bind=session.get_bind()), crypto=crypto, migrate=False)

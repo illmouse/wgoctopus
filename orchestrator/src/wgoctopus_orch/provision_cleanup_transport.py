@@ -60,6 +60,10 @@ class CleanupTransport:
             handoff = session.get(ProvisionHandoff, self.node_id)
             if not node or not handoff or handoff.bootstrap_user != 'root':
                 raise CleanupRefused('unsupported bootstrap handoff')
+            if handoff.status == 'manual_action':
+                raise CleanupRefused(
+                    'bootstrap key ownership is unproven; key retained; reconcile access manually before retirement'
+                )
             username, bootstrap, management = node.ssh_user, handoff.bootstrap_public_key, node.ssh_public_key
         if intent_key:
             self.plan = load_cleanup_recovery(self.factory, self.crypto, self.node_id, intent_key)
@@ -93,9 +97,24 @@ class CleanupTransport:
         if status not in {'unprepared', 'preimage', 'postimage'}:
             raise CleanupRefused('unknown cleanup status')
         if status == 'unprepared':
-            await self.client.prepare(self.plan)
-        if status != 'postimage':
+            try:
+                await self.client.prepare(self.plan)
+            except Exception:
+                # A lost prepare response is safe to reconcile only through
+                # the journal bound to this intent. Never guess from the file.
+                if await self.client.status(self.plan) != 'preimage':
+                    raise
+        if status == 'postimage':
+            await self.client.confirm(self.plan)
+            return
+        try:
             await self.client.apply(self.plan)
+        except Exception:
+            if await self.client.status(self.plan) != 'postimage':
+                raise
+            # Confirm durability, not merely visibility. Do not retry again
+            # if this confirmation itself fails.
+            await self.client.confirm(self.plan)
 
     async def verify_management(self, snapshot):
         with self.factory.begin() as session:

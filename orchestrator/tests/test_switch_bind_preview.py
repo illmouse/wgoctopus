@@ -2,8 +2,9 @@ from html.parser import HTMLParser
 
 import pytest
 from sqlalchemy import select
+from test_smoke import BEARER, TOKEN, csrf_of, login, make_instance
+from test_smoke import ui as ui_fixture
 
-from test_smoke import BEARER, TOKEN, csrf_of, login, make_instance, ui as ui_fixture
 from wgoctopus_orch.models import Node, Placement
 
 ui = ui_fixture

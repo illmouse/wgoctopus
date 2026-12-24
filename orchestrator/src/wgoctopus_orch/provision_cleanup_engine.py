@@ -37,7 +37,7 @@ def dispatch(request):
     if not isinstance(request, dict) or set(request) != expected:
         raise ValueError('invalid request')
     action = request['operation']
-    if action not in ('prepare', 'apply', 'status', 'rollback'):
+    if action not in ('prepare', 'apply', 'confirm', 'status', 'rollback'):
         raise ValueError('invalid operation')
     intent = request['intent_id']
     if not isinstance(intent, str) or str(uuid.UUID(intent)) != intent:

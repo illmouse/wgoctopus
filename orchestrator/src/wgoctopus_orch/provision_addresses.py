@@ -10,7 +10,7 @@ import json
 import re
 import shlex
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from .models import NodeAddress
 from .provision import ProvisionError
@@ -254,17 +254,43 @@ PERSIST = {"netplan": _persist_netplan, "networkd": _persist_networkd,
 
 def _rows(ctx_or_sf, node_id):
     with ctx_or_sf() as s:
-        return [dict(id=a.id, address=a.address, prefix_len=a.prefix_len, interface=a.interface, mode=a.mode,
-                     state=a.state) for a in s.scalars(
+        return [dict(id=a.id, node_id=a.node_id, address=a.address, prefix_len=a.prefix_len, interface=a.interface, mode=a.mode,
+                     state=a.state, gateway=a.gateway, source=a.source) for a in s.scalars(
             select(NodeAddress).where(NodeAddress.node_id == node_id).order_by(NodeAddress.id))]
 
 
-def _save(sf, updates):
+def _save(sf, updates, checkpoint=None, expected=None, reject_active=False, scan_node_snapshot=None):
     with sf.begin() as s:
-        for rid, ch in updates.items():
-            row = s.get(NodeAddress, rid)
-            for k, v in ch.items():
-                setattr(row, k, v)
+        def apply():
+            for rid, ch in updates.items():
+                if expected is not None:
+                    original = expected[rid]
+                    conditions = [NodeAddress.id == rid]
+                    conditions.extend(getattr(NodeAddress, key) == original[key] for key in
+                                      ("node_id", "address", "prefix_len", "interface", "mode", "state", "gateway", "source"))
+                    result = s.execute(update(NodeAddress).where(*conditions).values(**ch))
+                    if result.rowcount != 1:
+                        raise ProvisionError("address configuration changed during scan; retry")
+                else:
+                    row = s.get(NodeAddress, rid)
+                    for k, v in ch.items():
+                        setattr(row, k, v)
+        if checkpoint:
+            checkpoint(s, apply)
+        else:
+            if reject_active:
+                from .models import Node
+                from .service import lock_network_edit
+                lock_network_edit(s, scan_node_snapshot.id)
+                node = s.get(Node, scan_node_snapshot.id)
+                fields = ("ssh_host", "ssh_port", "ssh_user", "mgmt_mode", "ssh_private_key_enc",
+                          "ssh_public_key", "ssh_password_enc")
+                if node is None or any(getattr(node, key) != getattr(scan_node_snapshot, key) for key in fields):
+                    raise ProvisionError("node connection changed during scan; retry")
+                current_ids = set(s.scalars(select(NodeAddress.id).where(NodeAddress.node_id == node.id)))
+                if current_ids != set(expected):
+                    raise ProvisionError("address configuration changed during scan; retry")
+            apply()
 
 
 def _mgmt_iface(node, found):
@@ -319,7 +345,18 @@ async def addresses(ctx):
     if plan:
         mgr = await detect_manager(ex)
         ctx.log(f"network manager: {mgr or 'unknown'}")
-        persisted = await PERSIST[mgr](ex, plan, warn) if mgr else set()
+        start_mutation = getattr(ctx, "start_network_mutation", None)
+        if start_mutation:
+            start_mutation(plan, mgr)
+        persistence_warnings = []
+
+        def persistence_warn(message):
+            persistence_warnings.append(message)
+            warn(message)
+
+        persisted = await PERSIST[mgr](ex, plan, persistence_warn) if mgr else set()
+        if persistence_warnings:
+            errors.append("network persistence requires operator recovery")
         if not mgr:
             warn("network manager not detected; addresses are added live only and will NOT survive reboot")
         else:
@@ -336,18 +373,35 @@ async def addresses(ctx):
         for rid, (iface, prefix, addr) in targets.items():
             f = after.get(norm(addr))
             row = next(r for r in add_rows if r["id"] == rid)
-            if f:
+            if f and f["iface"] == iface and f["prefix"] == prefix:
                 updates[rid] = {"state": "added", **({"interface": f["iface"]} if not row["interface"] else {}),
                                 **({"prefix_len": f["prefix"]} if row["prefix_len"] is None else {})}
             else:
                 updates[rid] = {"state": "missing"}
-                errors.append(f"{addr} is still absent after adding")
-    _save(sf, updates)
+                errors.append(f"{addr} is still absent or has an unexpected interface or prefix after adding")
+    if not errors:
+        ctx.log("addresses verified: " + ", ".join(f"{r['address']}={updates[r['id']]['state']}" for r in rows))
+    checkpoint = getattr(ctx, "update_network_checkpoint", None)
+    if plan and not errors and checkpoint and getattr(ctx, "start_network_mutation", None):
+        original_checkpoint = checkpoint
+
+        def checkpoint(session, apply):
+            from .models import ProvisionJob
+            original_checkpoint(session, apply)
+            job = session.get(ProvisionJob, ctx.network_mutation_job_id)
+            if job is None or job.network_mutation_intent is None:
+                raise ProvisionError("network mutation reservation missing")
+            complete = getattr(ctx, "complete_network_step", None)
+            if complete is None:
+                raise ProvisionError("network step completion unavailable")
+            complete(session)
+            job.network_mutation_intent = None
+
+    _save(sf, updates, checkpoint, expected={row["id"]: row for row in rows})
     for e in errors:
         ctx.log("error: " + e)
     if errors:
         raise ProvisionError("; ".join(errors)[:500])
-    ctx.log("addresses verified: " + ", ".join(f"{r['address']}={updates[r['id']]['state']}" for r in rows))
 
 
 async def hop_network(ctx):
@@ -368,9 +422,19 @@ async def hop_network(ctx):
     from . import service
     from .models import Node
     with sf.begin() as s:
-        row = s.get(Node, node.id)
-        row.wan_interface, row.hop_ip = iface, hop_ip
-        service.bump_revision(s, node.id)
+        def apply():
+            result = s.execute(update(Node).where(
+                Node.id == node.id, Node.kind == node.kind, Node.ssh_host == node.ssh_host,
+                Node.wan_interface == node.wan_interface, Node.hop_ip == node.hop_ip,
+            ).values(wan_interface=iface, hop_ip=hop_ip))
+            if result.rowcount != 1:
+                raise ProvisionError("hop network configuration changed during scan; retry")
+            service.bump_revision(s, node.id)
+        checkpoint = getattr(ctx, "update_network_checkpoint", None)
+        if checkpoint:
+            checkpoint(s, apply)
+        else:
+            apply()
     node.wan_interface, node.hop_ip = iface, hop_ip
     ctx.log(f"hop network: {iface} {hop_ip}")
 
@@ -384,7 +448,7 @@ async def scan_node(ex, node, sf):
         updates[r["id"]] = {"state": "missing"}
         if r["mode"] == "dynamic":
             warnings.append(f"{r['address']} is dynamic and absent on the node")
-    _save(sf, updates)
+    _save(sf, updates, expected={row["id"]: row for row in rows}, reject_active=True, scan_node_snapshot=node)
     known = {norm(r["address"]) for r in rows}
     primary = await default_iface(ex, "inet")
     extra = [dict(address=f["address"], prefix_len=f["prefix"], interface=f["iface"],

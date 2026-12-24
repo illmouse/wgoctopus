@@ -16,7 +16,18 @@ from .agent_client import AgentClient
 from .agent_metrics import extract_peer_stats, parse_agent_metrics
 from .device_stats import mark_node_stats_stale, record_peer_scrape
 from .health import record_connectivity_event
-from .models import Event, HopLink, Instance, Node, NodeObserved, NodeRevision, Peer, Placement, Probe, now_utc
+from .models import (
+    Event,
+    HopLink,
+    Instance,
+    Node,
+    NodeObserved,
+    NodeRevision,
+    Peer,
+    Placement,
+    Probe,
+    now_utc,
+)
 from .probe_status import ProbeState, ProbeStatusTracker
 from .push import PushOutcome, PushStatus, push_node
 from .renderer import HopBindUnconfirmed, probe_iface_name
@@ -286,7 +297,7 @@ class Reconciler:
                 state = NodeState.DRIFT if drift else NodeState.OBSERVED
                 outcome = PushOutcome(PushStatus.UP_TO_DATE, remote_revision,
                                       error="remote state drift" if drift else None)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - observation failures must not stop reconciliation
             log.debug("Observation failed for node %s (%s)", ident, type(exc).__name__)
         self._status[ident] = NodeStatus(state=state, last_attempt_at=started, last_outcome=outcome)
         self._outcomes[outcome.status.value] = self._outcomes.get(outcome.status.value, 0) + 1

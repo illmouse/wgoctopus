@@ -10,6 +10,10 @@ from sqlalchemy.exc import IntegrityError
 from .models import Event, Node, NodeIdentity
 
 
+class ProbeConnectionError(ValueError):
+    """A classified probe connection failure."""
+
+
 class IdentityConflict(ValueError):
     """The node or its observed identity changed during an operation."""
 
@@ -122,10 +126,14 @@ async def probe(session_factory, node_id, *, timeout=10):
         if key is None:
             raise ValueError("SSH server did not present a host key")
         key_text = public_key(key.export_public_key())
-    except Exception:
+    except Exception as exc:
         with session_factory.begin() as session:
             _cas(session, node_id, raw_host, port, revision,
                  observed_host=None, observed_port=None, observed_key=None)
+        if isinstance(exc, ConnectionRefusedError):
+            raise ProbeConnectionError("connection_refused") from None
+        if isinstance(exc, TimeoutError):
+            raise ProbeConnectionError("connection_timeout") from None
         raise
     with session_factory.begin() as session:
         record_observation(session, node_id, raw_host, port, key_text, revision)

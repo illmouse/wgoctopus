@@ -9,9 +9,9 @@ import sys
 from pathlib import Path
 
 import asyncssh
+import issue16_ssh_driver as lab
 from cryptography.fernet import Fernet
 
-import issue16_ssh_driver as lab
 from wgoctopus_orch import node_identity, reviewed_apply, service
 from wgoctopus_orch.config import Settings
 from wgoctopus_orch.crypto import Crypto
@@ -26,7 +26,7 @@ async def exercise(agent_port, token, directory):
                  ('link', 'add', 'uplink0', 'type', 'dummy'),
                  ('link', 'set', 'uplink0', 'up'),
                  ('addr', 'add', '198.51.100.1/24', 'dev', 'uplink0')):
-        subprocess.run(('ip', *args), check=True)
+        await asyncio.to_thread(subprocess.run, ('ip', *args), check=True)
     host_key = asyncssh.generate_private_key('ssh-ed25519')
     client_key = asyncssh.generate_private_key('ssh-ed25519')
     public = client_key.convert_to_public()

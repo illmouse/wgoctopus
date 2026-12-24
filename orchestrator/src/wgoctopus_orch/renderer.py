@@ -9,7 +9,18 @@ from sqlalchemy.orm import Session
 from .backend import backend_reason, hop_target
 from .config import schema_path
 from .crypto import Crypto
-from .models import HopLink, Instance, Node, NodeAddress, NodeObserved, NodeRevision, NodeRevisionHistory, Peer, Placement, Probe
+from .models import (
+    HopLink,
+    Instance,
+    Node,
+    NodeAddress,
+    NodeObserved,
+    NodeRevision,
+    NodeRevisionHistory,
+    Peer,
+    Placement,
+    Probe,
+)
 
 PROBE_KEEPALIVE = 5
 
@@ -64,7 +75,7 @@ def render_node_state(session: Session, node_id: int, crypto: Crypto | None = No
                         raise ValueError("snapshot revision mismatch")
                     interfaces = state["interfaces"]
                     if not isinstance(interfaces, list):
-                        raise ValueError("invalid interfaces")
+                        raise TypeError("invalid interfaces")
                     bindings = {}
                     for item in interfaces:
                         name = item.get("name")

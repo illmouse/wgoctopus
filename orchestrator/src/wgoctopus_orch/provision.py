@@ -9,12 +9,14 @@ from pathlib import Path
 from typing import Protocol
 
 import asyncssh
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 
-from . import ssh_keys
+from . import ssh_identity, ssh_keys
 from .models import (
     Event,
     Node,
+    NodeAddress,
+    NodeIdentity,
     ProvisionCandidate,
     ProvisionCleanupIntent,
     ProvisionHandoff,
@@ -22,7 +24,39 @@ from .models import (
     ProvisionStep,
     now_utc,
 )
-from . import ssh_identity
+
+
+def checkpoint_context(session, node, settings, options=None):
+    identity = session.get(NodeIdentity, node.id)
+    addresses = session.scalars(select(NodeAddress).where(
+        NodeAddress.node_id == node.id).order_by(NodeAddress.address)).all()
+    context = {
+        'node': {key: getattr(node, key) for key in (
+            'name', 'kind', 'ssh_host', 'ssh_port', 'mgmt_mode', 'agent_port',
+            'agent_token_enc', 'wan_interface', 'hop_ip')},
+        'identity': {key: getattr(identity, key) if identity else None for key in (
+            'trusted_host', 'trusted_port', 'trusted_key')},
+        'addresses': [{key: getattr(address, key) for key in (
+            'address', 'prefix_len', 'interface', 'mode', 'gateway', 'source')}
+            for address in addresses],
+        'settings': {key: getattr(settings, key, None) for key in (
+            'agent_image', 'agent_delivery_mode', 'fail2ban_ignoreip')},
+    }
+    if options is not None:
+        context['settings']['agent_image'] = options.get('image') or context['settings']['agent_image']
+        context['settings']['agent_delivery_mode'] = options.get('delivery_mode') or (
+            'push' if options.get('image_archive') else context['settings']['agent_delivery_mode'])
+    return hashlib.sha256(json.dumps(context, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def retry_context_options(session, node, settings, parent):
+    # Older checkpoints hashed global defaults even when the job overrode them.
+    options = parent.options or {}
+    if parent.checkpoint_context == checkpoint_context(session, node, settings, options):
+        return options
+    if parent.checkpoint_context == checkpoint_context(session, node, settings):
+        return None
+    raise ProvisionError("provisioning inputs changed or are unavailable")
 
 
 class ProvisionError(Exception):
@@ -208,7 +242,7 @@ OPTION_TYPES = {"mgmt_user": str, "image": str, "image_archive": str, "force_ima
                 "pull_host_key": str, "health_attempts": int, "health_interval": (int, float), "auto": bool,
                 "login_user": str, "harden": bool, "delivery_mode": str, "agent_image_id": str,
                 "image_digest": str, "expected_image_id": str, "agent_version": str, "bootstrap_auth_policy": str,
-                "approved_host_fingerprint": str}
+                "approved_host_fingerprint": str, "legacy_recovery_job_id": int}
 
 
 def validate_options(options):
@@ -223,6 +257,8 @@ def validate_options(options):
             raise ProvisionError(f"unknown option: {key}")
         if not isinstance(value, types) or (types is int and isinstance(value, bool)):
             raise ProvisionError(f"invalid option type: {key}")
+    if options.get("legacy_recovery_job_id") is not None and options["legacy_recovery_job_id"] < 1:
+        raise ProvisionError("legacy_recovery_job_id must be positive")
     if options.get("bootstrap_auth_policy") not in {None, "mixed", "keyonly"}:
         raise ProvisionError("bootstrap_auth_policy must be mixed or keyonly")
     if options.get("delivery_mode") not in {None, "pull", "push"}:
@@ -326,7 +362,85 @@ class ProvisionRunner:
                 public_key = pending.public_key
             return private_key, public_key
 
-    def create_job(self, node_id, options=None, confirm_protected=False):
+    def validate_retry(self, s, node, parent_id, options=None):
+        from types import SimpleNamespace
+
+        from .provision_checkpoint import CheckpointError, restore_checkpoints
+
+        parent = s.get(ProvisionJob, parent_id)
+        if parent is None or parent.node_id != node.id:
+            raise ProvisionError("retry job not found for node")
+        if parent.state not in ("failed", "cancelled"):
+            raise ProvisionError("retry requires a failed or cancelled job")
+        if options is not None and any(
+                key not in (parent.options or {}) or parent.options[key] != value
+                for key, value in options.items()):
+            raise ProvisionError("retry options differ from original job")
+        if not parent.checkpoint_context:
+            raise ProvisionError("provisioning inputs changed or are unavailable")
+        retry_context_options(s, node, self.settings, parent)
+        newer = s.scalars(select(ProvisionJob).where(
+            ProvisionJob.node_id == node.id, ProvisionJob.id > parent.id)).all()
+        if any(not (item.preflight_no_effect and item.state in ("failed", "cancelled")) for item in newer):
+            raise ProvisionError("retry lineage has newer activity")
+        handoff = s.get(ProvisionHandoff, node.id)
+        current, seen, lineage = parent, set(), []
+        while current is not None and current.id not in seen:
+            seen.add(current.id)
+            lineage.append(current)
+            if handoff and (current.id == handoff.origin_job_id or
+                    handoff.status == "completed" and current.run_kind == "fresh"
+                    and handoff.origin_job_id is not None and current.id > handoff.origin_job_id):
+                break
+            if current.run_kind != "retry" or current.node_id != node.id:
+                current = None
+                break
+            current = s.get(ProvisionJob, current.retry_of_job_id) if current.retry_of_job_id else None
+        else:
+            current = None
+        if not handoff or handoff.status not in ("pending", "completed") or not current:
+            raise ProvisionError("retry lineage does not match current handoff")
+        if handoff.status == "pending":
+            cleanup_not_started = all(
+                len(rows := s.scalars(select(ProvisionStep).where(
+                    ProvisionStep.job_id == ancestor.id,
+                    ProvisionStep.name == "host security")).all()) == 1
+                and rows[0].state == "pending" and rows[0].started_at is None
+                for ancestor in lineage)
+            intent = s.get(ProvisionCleanupIntent, node.id)
+            if intent is None and not cleanup_not_started:
+                raise ProvisionError("cleanup recovery context unavailable")
+            if intent is not None:
+                if not intent.recovery_payload_enc or len(intent.recovery_payload_enc) > 220000:
+                    raise ProvisionError("cleanup recovery context unavailable")
+                from .provision_cleanup_intent import _recovery_plan
+                try:
+                    _recovery_plan(s, self.crypto, intent, self.crypto.decrypt(intent.recovery_payload_enc))
+                except (ValueError, TypeError, RuntimeError):
+                    raise ProvisionError("cleanup recovery context unavailable; manual reconciliation required") from None
+        target = [ProvisionStep(seq=i, name=step.name, state="pending", log="")
+                  for i, step in enumerate(self.steps)]
+        candidate = SimpleNamespace(id=None, node_id=node.id, run_kind="retry",
+            retry_of_job_id=parent.id, state="queued", options=parent.options,
+            checkpoint_context=parent.checkpoint_context)
+        try:
+            outputs = restore_checkpoints(s, None, job_override=candidate, target_override=target)
+        except CheckpointError as exc:
+            raise ProvisionError(str(exc)) from exc
+        copied = {step.name: step for step in target if step.state in ("ok", "skipped")}
+        if ("detect" in copied and not {"distro", "codename", "arch"} <= outputs.keys()
+                or "agent image" in copied and (any(not outputs.get(k) for k in
+                    ("image", "agent_image_id", "agent_version", "image_id"))
+                    or outputs.get("image") != (parent.options or {}).get("image")
+                    or outputs.get("agent_image_id") != outputs.get("image_id")
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", outputs.get("image_id", "")))
+                or "node key" in copied and copied["node key"].state == "ok"
+                and "pull_public_key" not in outputs):
+            raise ProvisionError("missing required checkpoint outputs")
+        return dict(parent.options or {})
+
+    def create_job(self, node_id, options=None, confirm_protected=False, retry_of_job_id=None, preference_options=None, ssh_password_enc=None, update_password=False,
+                   ui_inherit=False, ui_agent_update=False, audit_event=None):
         with self.session_factory.begin() as s:
             if s.bind.dialect.name == "sqlite":
                 s.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -339,15 +453,71 @@ class ProvisionRunner:
                 ProvisionJob.state.in_(("queued", "running"))).limit(1))
             if active:
                 raise ProvisionError("provisioning already in progress")
-            job = ProvisionJob(node_id=node_id, state="queued", options=options or {})
+            if s.scalar(select(ProvisionJob.id).where(
+                    ProvisionJob.node_id == node_id, ProvisionJob.network_mutation_intent.is_not(None)).limit(1)):
+                raise ProvisionError("network mutation requires operator recovery before provisioning")
+            from .provision_legacy_mutation import ambiguous_legacy_mutation
+            if ambiguous_legacy_mutation(s, node_id):
+                raise ProvisionError("legacy mutation outcome is ambiguous; reconcile manually")
+            handoff = s.get(ProvisionHandoff, node_id)
+            if retry_of_job_id is None and handoff and handoff.status == "pending":
+                raise ProvisionError("unfinished handoff requires a retry of the latest failed or cancelled job")
+            if (options or {}).get("legacy_recovery_job_id") and retry_of_job_id is not None:
+                raise ProvisionError("legacy recovery cannot be combined with retry")
+            if retry_of_job_id is not None:
+                if preference_options is not None or update_password:
+                    raise ProvisionError("retry cannot change node preferences or credentials")
+                options = self.validate_retry(s, node, retry_of_job_id, options)
+            if ui_inherit and retry_of_job_id is None:
+                from . import agent_images
+                inherited = {key: value for key, value in (node.provision_options or {}).items()
+                             if key not in ("auto", "approved_host_fingerprint")}
+                inherited.update(options or {})
+                if ui_agent_update:
+                    inherited.update(force_image=True, agent_update=True)
+                else:
+                    inherited = validate_options(inherited)
+                options = agent_images.resolve_delivery_options(s, inherited, self.settings)
+                if not ui_agent_update:
+                    preference_options = {key: value for key, value in options.items()
+                                          if key in {"delivery_mode", "agent_image_id"}}
+            if (preference_options is not None
+                    and handoff and handoff.status == "manual_action"
+                    and not (options or {}).get("approved_host_fingerprint")):
+                # This job will fail manual-handoff validation; keep the saved preferences.
+                preference_options = None
+            if preference_options is not None:
+                node.provision_options = {**(node.provision_options or {}), **preference_options}
+            if update_password:
+                node.ssh_password_enc = ssh_password_enc
+            if retry_of_job_id is None and not (options or {}).get("legacy_recovery_job_id"):
+                options = dict(options or {})
+                if (not node.ssh_private_key_enc and not options.get("login_user")
+                        and (node.provision_options or {}).get("login_user")):
+                    options["login_user"] = node.provision_options["login_user"]
+                if not options.get("image") and getattr(self.settings, "agent_image", None):
+                    options["image"] = self.settings.agent_image
+                if not options.get("delivery_mode") and getattr(self.settings, "agent_delivery_mode", None):
+                    options["delivery_mode"] = ("push" if options.get("image_archive")
+                                                else self.settings.agent_delivery_mode)
+            job = ProvisionJob(node_id=node_id, state="queued", options=options or {},
+                               run_kind=("legacy_recovery" if (options or {}).get("legacy_recovery_job_id") else
+                                         "retry" if retry_of_job_id is not None else "fresh"),
+                               retry_of_job_id=retry_of_job_id)
             s.add(job)
             s.flush()
             s.add_all(ProvisionStep(job_id=job.id, seq=i, name=step.name, state="pending") for i, step in enumerate(self.steps))
             job_id = job.id
+            if audit_event is not None:
+                from . import service
+                service._event(s, audit_event, str(node_id), {"job_id": job_id})
         return job_id
 
     async def run_job(self, job_id):
         executor, token = None, ""
+        restored, checkpoint_error, retry = {}, None, False
+        cleanup_not_started = False
+        legacy_evidence = None
         with self.session_factory.begin() as s:
             if s.bind.dialect.name == "sqlite":
                 s.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -359,13 +529,128 @@ class ProvisionRunner:
                 ProvisionJob.id != job_id, ProvisionJob.state == "running").limit(1))
             if active:
                 return
+            job = s.scalar(select(ProvisionJob).where(ProvisionJob.id == job_id).with_for_update())
+            if job.state != "queued":
+                return
+            if s.scalar(select(ProvisionJob.id).where(
+                    ProvisionJob.node_id == node_id, ProvisionJob.network_mutation_intent.is_not(None)).limit(1)):
+                job.state = "failed"
+                job.preflight_no_effect = True
+                job.error = "network mutation requires operator recovery before provisioning"
+                job.finished_at = now_utc()
+                s.add(Event(kind="provision.failed", subject=str(node_id), data={"job_id": job_id}))
+                return
+            from .provision_legacy_mutation import ambiguous_legacy_mutation
+            if ambiguous_legacy_mutation(s, node_id):
+                job.state = "failed"
+                if job.preflight_no_effect is not False:
+                    own_steps = s.scalars(select(ProvisionStep).where(ProvisionStep.job_id == job_id)).all()
+                    job.preflight_no_effect = not any(
+                        isinstance(row.outputs, dict) and (
+                            row.outputs.get("legacy_mutation_intent") is not None
+                            or row.outputs.get("legacy_key_intent")) for row in own_steps)
+                job.error = "legacy mutation outcome is ambiguous; reconcile manually"
+                job.finished_at = now_utc()
+                s.add(Event(kind="provision.failed", subject=str(node_id), data={"job_id": job_id}))
+                return
+            node = s.get(Node, node_id)
+            retry = job.run_kind == "retry" or job.retry_of_job_id is not None
+            handoff = s.get(ProvisionHandoff, node_id)
+            if not retry and handoff and handoff.status == "pending":
+                job.state = "failed"
+                job.preflight_no_effect = True
+                job.error = "unfinished handoff requires a retry of the latest failed or cancelled job"
+                job.finished_at = now_utc()
+                s.add(Event(kind="provision.failed", subject=node.name, data={"job_id": job_id}))
+                return
+            legacy_recovery = bool((job.options or {}).get("legacy_recovery_job_id"))
+            if legacy_recovery:
+                from .provision_legacy_recovery import recovery_evidence
+                try:
+                    legacy_evidence = recovery_evidence(s, job, [step.name for step in self.steps])
+                except ProvisionError as exc:
+                    checkpoint_error = str(exc)
+            context_options = job.options or {}
+            if retry:
+                parent = s.get(ProvisionJob, job.retry_of_job_id) if job.retry_of_job_id else None
+                try:
+                    if not parent or not parent.checkpoint_context:
+                        raise ProvisionError("provisioning inputs changed or are unavailable")
+                    context_options = retry_context_options(s, node, self.settings, parent)
+                except ProvisionError as exc:
+                    checkpoint_error = str(exc)
+            context_hash = checkpoint_context(s, node, self.settings, context_options)
+            if not retry:
+                job.checkpoint_context = context_hash
+            if retry:
+                from .provision_checkpoint import CheckpointError, restore_checkpoints
+                try:
+                    with s.begin_nested():
+                        parent = s.scalar(select(ProvisionJob).where(
+                            ProvisionJob.id == job.retry_of_job_id).with_for_update())
+                        job.checkpoint_context = parent.checkpoint_context if parent else None
+                        if not parent or not parent.checkpoint_context or parent.checkpoint_context != context_hash:
+                            raise CheckpointError("provisioning inputs changed or are unavailable")
+                        handoff = s.get(ProvisionHandoff, node_id)
+                        current = s.get(ProvisionJob, job.retry_of_job_id) if job.retry_of_job_id else None
+                        seen = set()
+                        lineage = []
+                        while current is not None and current.id not in seen:
+                            seen.add(current.id)
+                            lineage.append(current)
+                            if (handoff and handoff.status == "completed" and current.node_id == node_id
+                                    and current.run_kind == "fresh" and current.retry_of_job_id is None
+                                    and handoff.origin_job_id is not None and current.id > handoff.origin_job_id):
+                                break
+                            if handoff and current.id == handoff.origin_job_id:
+                                break
+                            if current.run_kind != "retry" or current.node_id != node_id:
+                                current = None
+                                break
+                            current = s.get(ProvisionJob, current.retry_of_job_id) if current.retry_of_job_id else None
+                        else:
+                            current = None
+                        newer = s.scalar(select(ProvisionJob.id).where(
+                            ProvisionJob.node_id == node_id, ProvisionJob.id > job.retry_of_job_id,
+                            ProvisionJob.id != job_id,
+                            or_(ProvisionJob.preflight_no_effect.is_not(True),
+                                ProvisionJob.state.not_in(("failed", "cancelled")))).limit(1)) if job.retry_of_job_id else True
+                        if (not handoff or handoff.status not in ("pending", "completed")
+                                or not current or current.node_id != node_id or newer):
+                            raise CheckpointError("retry lineage does not match current handoff")
+                        cleanup_not_started = handoff.status == "pending" and all(
+                            len(rows := s.scalars(select(ProvisionStep).where(
+                                ProvisionStep.job_id == ancestor.id,
+                                ProvisionStep.name == "host security")).all()) == 1
+                            and rows[0].state == "pending" and rows[0].started_at is None
+                            for ancestor in lineage)
+                        names = s.scalars(select(ProvisionStep.name).where(
+                            ProvisionStep.job_id == job_id).order_by(ProvisionStep.seq)).all()
+                        if names != [step.name for step in self.steps]:
+                            raise CheckpointError("runner step ordering changed")
+                        restored = restore_checkpoints(s, job_id)
+                        copied = {row.name: row for row in s.scalars(select(ProvisionStep).where(
+                            ProvisionStep.job_id == job_id)).all() if row.state in ("ok", "skipped")}
+                        if ("detect" in copied and not {"distro", "codename", "arch"} <= restored.keys()
+                                or "agent image" in copied and any(not restored.get(key) for key in
+                                    ("image", "agent_image_id", "agent_version", "image_id"))
+                                or "agent image" in copied and (restored.get("image") != (parent.options or {}).get("image")
+                                    or restored.get("agent_image_id") != restored.get("image_id")
+                                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", restored.get("image_id", "")))
+                                or "node key" in copied and copied["node key"].state == "ok"
+                                and "pull_public_key" not in restored):
+                            raise CheckpointError("missing required checkpoint outputs")
+                except CheckpointError as exc:
+                    checkpoint_error, restored = str(exc), {}
+            if checkpoint_error:
+                job.preflight_no_effect = True
             claimed = s.execute(update(ProvisionJob).where(ProvisionJob.id == job_id,
                 ProvisionJob.state == "queued").values(state="running", started_at=now_utc()))
             if claimed.rowcount != 1:
                 return
             job = s.get(ProvisionJob, job_id)
             node = s.get(Node, job.node_id)
-            snapshot = {k: getattr(node, k) for k in ("id", "name", "kind", "ssh_host", "ssh_port", "ssh_user", "mgmt_mode", "agent_port", "agent_token_enc", "ssh_private_key_enc", "ssh_public_key", "wan_interface", "hop_ip", "ssh_password_enc", "ssh_key_id")}
+            snapshot = {k: getattr(node, k) for k in ("id", "name", "kind", "ssh_host", "ssh_port", "ssh_user", "mgmt_mode", "agent_port", "agent_token_enc", "ssh_private_key_enc", "ssh_public_key", "wan_interface", "hop_ip", "ssh_password_enc", "ssh_key_id", "pull_public_key")}
             options = dict(job.options or {})
             checkpoint = s.get(ProvisionHandoff, node.id)
             recovering = bool(checkpoint and checkpoint.status == "pending")
@@ -373,12 +658,27 @@ class ProvisionRunner:
             manual_handoff = bool(checkpoint and checkpoint.status == "manual_action")
             node_po = dict(node.provision_options or {})
             stored_ssh_user = node.ssh_user
-            login = None if node.ssh_private_key_enc else (options.get("login_user") or node_po.get("login_user"))
+            login = None if node.ssh_private_key_enc else options.get("login_user")
+            if login is None and job.run_kind != "retry":
+                login = node_po.get("login_user")
             if login:
                 snapshot["ssh_user"] = login
         subject = snapshot["name"]
         self._event("provision.started", subject, {"job_id": job_id})
+        preflight_no_effect = True
         try:
+            if checkpoint_error:
+                raise ProvisionError(f"checkpoint reuse refused: {checkpoint_error}")
+            if legacy_recovery and not manual_handoff:
+                raise ProvisionError("legacy recovery requires a manual handoff")
+            if manual_handoff and not legacy_recovery and options.get("approved_host_fingerprint"):
+                with self.session_factory() as s:
+                    handoff = s.get(ProvisionHandoff, node_id)
+                    legacy_job = s.scalar(select(ProvisionJob.id).where(
+                        ProvisionJob.node_id == node_id, ProvisionJob.id != job_id,
+                        ProvisionJob.run_kind.is_(None)).limit(1))
+                    if handoff.origin_job_id is None and legacy_job is not None:
+                        raise ProvisionError("unlinked legacy handoff requires explicit legacy recovery; ordinary provisioning could replay completed actions")
             if manual_handoff:
                 if not options.get("approved_host_fingerprint"):
                     raise ProvisionError("manual handoff requires reconciliation; approved SSH host key fingerprint is required; bootstrap cleanup remains incomplete")
@@ -388,6 +688,18 @@ class ProvisionRunner:
                 if tuple(snapshot[k] for k in ("ssh_host", "ssh_port", "ssh_user",
                         "ssh_private_key_enc", "ssh_public_key", "agent_port")) != manual_snapshot[0]:
                     raise ProvisionError("manual handoff changed during provisioning")
+            if recovering:
+                from .provision_cleanup_intent import _recovery_plan
+                with self.session_factory.begin() as s:
+                    if s.bind.dialect.name == "sqlite":
+                        s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                    intent = s.get(ProvisionCleanupIntent, node_id)
+                    if intent is None and cleanup_not_started:
+                        pass
+                    elif not intent or not intent.recovery_payload_enc or len(intent.recovery_payload_enc) > 220000:
+                        raise ProvisionError("cleanup recovery context unavailable")
+                    else:
+                        _recovery_plan(s, self.crypto, intent, self.crypto.decrypt(intent.recovery_payload_enc))
             if completed_handoff:
                 with self.session_factory.begin() as s:
                     if s.bind.dialect.name == "sqlite":
@@ -399,6 +711,10 @@ class ProvisionRunner:
             expected_node = SimpleNamespace(**{**snapshot, "ssh_user": stored_ssh_user})
             with self.session_factory() as s:
                 token = self.crypto.decrypt(s.get(Node, snapshot["id"]).agent_token_enc)
+            # Legacy reconciliation only inspects the host; a failed inspection
+            # cannot leave a remote mutation running.
+            if not legacy_recovery:
+                preflight_no_effect = False
             if manual_handoff:
                 executor = await open_pinned_management_executor(
                     node_obj, self.settings, self.crypto, options.get("approved_host_fingerprint"))
@@ -412,6 +728,9 @@ class ProvisionRunner:
                     executor = await connection
                 else:
                     executor = connection
+            if recovering or retry:
+                await executor.verify_management(node_obj, self.settings)
+
             def commit_handoff(username, private_key, public_key):
                 encrypted = self.crypto.encrypt(private_key)
                 with self.session_factory.begin() as s:
@@ -446,7 +765,7 @@ class ProvisionRunner:
                             status = "manual_action"
                         else:
                             status = "pending"
-                        checkpoint = ProvisionHandoff(node_id=row.id, bootstrap_user=executor.bootstrap_user,
+                        checkpoint = ProvisionHandoff(node_id=row.id, origin_job_id=job_id, bootstrap_user=executor.bootstrap_user,
                             bootstrap_public_key=bootstrap_key, bootstrap_auth_method=auth_method, status=status,
                             original_host=snapshot["ssh_host"], original_port=snapshot["ssh_port"],
                             harden_opt_in=options.get("harden") is True)
@@ -461,7 +780,7 @@ class ProvisionRunner:
                 node_obj.ssh_public_key = public_key
                 node_obj.ssh_password_enc = None
 
-            extra = {}
+            extra = dict(restored)
             if snapshot.get("ssh_private_key_enc"):
                 extra["ssh_private_key"] = self.crypto.decrypt(snapshot["ssh_private_key_enc"])
             if snapshot.get("ssh_password_enc"):
@@ -475,6 +794,33 @@ class ProvisionRunner:
                 from .provision_cleanup_transport import CleanupTransport
                 ctx.cleanup_transport = CleanupTransport(self.session_factory, self.crypto,
                                                          self.settings, executor, job_id)
+            def update_network_checkpoint(session, apply):
+                if session.bind.dialect.name == "sqlite":
+                    session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                node = session.scalar(select(Node).where(Node.id == node_id).with_for_update())
+                if node is None or checkpoint_context(session, node, self.settings, context_options) != context_hash:
+                    raise ProvisionError("provisioning inputs changed during network step")
+                apply()
+                session.flush()
+                session.get(ProvisionJob, job_id).checkpoint_context = checkpoint_context(
+                    session, session.get(Node, node_id), self.settings, context_options)
+
+            def start_network_mutation(plan, manager):
+                with self.session_factory.begin() as session:
+                    if session.bind.dialect.name == "sqlite":
+                        session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                    node = session.scalar(select(Node).where(Node.id == node_id).with_for_update())
+                    job = session.scalar(select(ProvisionJob).where(ProvisionJob.id == job_id).with_for_update())
+                    if (node is None or job is None or job.state != "running"
+                            or job.network_mutation_intent is not None
+                            or checkpoint_context(session, node, self.settings, context_options) != context_hash):
+                        raise ProvisionError("network mutation reservation or inputs changed")
+                    job.network_mutation_intent = {"plan": plan, "manager": manager}
+
+            ctx.start_network_mutation = start_network_mutation
+            ctx.network_mutation_job_id = job_id
+            ctx.legacy_mutation_job_id = job_id
+            ctx.update_network_checkpoint = update_network_checkpoint
             from .provision_steps import harden, mgmt_user
             if recovering and options.get("harden") is not True:
                 raise ProvisionError("pending cleanup requires explicit harden opt-in")
@@ -485,10 +831,18 @@ class ProvisionRunner:
                 private, public = ctx.prepare_candidate(name)
                 ctx.extra["pending_candidate"] = (private, public)
                 ctx.secrets.append(private)
+            from .provision_steps import detect, image, pull_key
+            output_keys = {detect: ("distro", "codename", "arch"),
+                           pull_key: ("pull_public_key",),
+                           image: ("image", "agent_image_id", "agent_version", "image_id")}
             for seq, step in enumerate(self.steps):
                 ctx._lines.clear()
                 if manual_handoff:
                     with self.session_factory() as s:
+                        if legacy_recovery and (recovery_evidence(s, s.get(ProvisionJob, job_id),
+                                [item.name for item in self.steps]) != legacy_evidence
+                                or checkpoint_context(s, s.get(Node, node_id), self.settings, context_options) != context_hash):
+                            raise ProvisionError("legacy recovery evidence or current inputs changed")
                         if _snapshot(s, node_id) != manual_snapshot:
                             raise ProvisionError("manual handoff changed during provisioning")
                 if completed_handoff:
@@ -498,34 +852,68 @@ class ProvisionRunner:
                         validate_completed_handoff(s, node_id, snapshot, self.crypto)
                 with self.session_factory.begin() as s:
                     row = s.scalar(select(ProvisionStep).where(ProvisionStep.job_id == job_id, ProvisionStep.seq == seq))
+                    # Health is time-sensitive: a prior success cannot authorize cleanup.
+                    if retry and row.state in ("ok", "skipped") and step.name != "health check":
+                        continue
                     row.state, row.started_at, row.log = "running", now_utc(), ""
                 try:
-                    skip = ((recovering and step.fn is not harden) or
+                    if step.name in ("addresses", "hop network"):
+                        with self.session_factory() as s:
+                            if checkpoint_context(s, s.get(Node, node_id), self.settings, context_options) != context_hash:
+                                raise ProvisionError("provisioning inputs changed before network step")
+                    skip = ((recovering and step.fn is mgmt_user) or
                             ((completed_handoff or manual_handoff) and step.fn in (mgmt_user, harden)))
                     if manual_handoff and step.fn is harden:
-                        ctx.log("bootstrap key retirement deferred; manual action remains required")
-                    outcome = "skipped" if skip else await step.fn(ctx)
+                        ctx.log("bootstrap key retirement deferred: ownership is unproven; key retained; reconcile access manually before retirement")
+                    if legacy_recovery:
+                        from .provision_legacy_recovery import reconcile
+                        historical_state = next((item[2] for item in legacy_evidence if item[1] == step.name), None)
+                        outcome = await reconcile(ctx, step.name, historical_state)
+                    else:
+                        def complete_network_step(session, seq=seq):
+                            row = session.scalar(select(ProvisionStep).where(
+                                ProvisionStep.job_id == job_id, ProvisionStep.seq == seq).with_for_update())
+                            if row is None or row.state != "running" or row.name != "addresses":
+                                raise ProvisionError("network step changed before completion")
+                            row.state, row.log, row.finished_at = "ok", "\n".join(ctx._lines), now_utc()
+                            row.outputs = None
+
+                        ctx.complete_network_step = complete_network_step
+                        outcome = "skipped" if skip else await step.fn(ctx)
                     state = "skipped" if outcome == "skipped" else "ok"
                 except asyncio.CancelledError:
                     ctx.log("cancelled")
                     with self.session_factory.begin() as s:
                         row = s.scalar(select(ProvisionStep).where(ProvisionStep.job_id == job_id, ProvisionStep.seq == seq))
-                        row.state, row.log, row.finished_at = "failed", "\n".join(ctx._lines), now_utc()
+                        if row.state != "ok":
+                            row.state, row.log, row.finished_at = "failed", "\n".join(ctx._lines), now_utc()
                     raise
                 except Exception as exc:  # noqa: BLE001
                     msg = redact(str(exc)[:500], ctx.secrets)
                     ctx.log(msg)
                     with self.session_factory.begin() as s:
                         row = s.scalar(select(ProvisionStep).where(ProvisionStep.job_id == job_id, ProvisionStep.seq == seq))
-                        row.state, row.log, row.finished_at = "failed", "\n".join(ctx._lines), now_utc()
+                        if row.state != "ok":
+                            row.state, row.log, row.finished_at = "failed", "\n".join(ctx._lines), now_utc()
                         job = s.get(ProvisionJob, job_id)
                         job.state, job.error, job.finished_at = "failed", msg, now_utc()
+                        job.preflight_no_effect = preflight_no_effect and job.preflight_no_effect is not False
                     self._event("provision.failed", subject, {"job_id": job_id})
                     return
                 with self.session_factory.begin() as s:
                     row = s.scalar(select(ProvisionStep).where(ProvisionStep.job_id == job_id, ProvisionStep.seq == seq))
                     row.state, row.log, row.finished_at = state, "\n".join(ctx._lines), now_utc()
+                    if step.name in ("addresses", "hop network"):
+                        context_hash = s.get(ProvisionJob, job_id).checkpoint_context
+                    # Only explicitly public, step-owned outputs belong in the durable journal.
+                    row.outputs = {key: value for key in output_keys.get(step.fn, ())
+                                   if isinstance((value := ctx.extra.get(key)), str)
+                                   and not any(secret and secret in value for secret in ctx.secrets)} or None
             with self.session_factory.begin() as s:
+                if legacy_recovery and (recovery_evidence(s, s.get(ProvisionJob, job_id),
+                        [item.name for item in self.steps]) != legacy_evidence
+                        or checkpoint_context(s, s.get(Node, node_id), self.settings, context_options) != context_hash):
+                    raise ProvisionError("legacy recovery evidence or current inputs changed")
                 if manual_handoff and _snapshot(s, node_id) != manual_snapshot:
                     raise ProvisionError("manual handoff changed during provisioning")
                 if completed_handoff:
@@ -552,6 +940,7 @@ class ProvisionRunner:
                 job = s.get(ProvisionJob, job_id)
                 if job:
                     job.state, job.error, job.finished_at = "cancelled", "cancelled", now_utc()
+                    job.preflight_no_effect = preflight_no_effect and job.preflight_no_effect is not False
             self._event("provision.failed", subject, {"job_id": job_id})
             raise
         except Exception as exc:  # noqa: BLE001
@@ -561,6 +950,7 @@ class ProvisionRunner:
                 job = s.get(ProvisionJob, job_id)
                 if job:
                     job.state, job.error, job.finished_at = "failed", msg, now_utc()
+                    job.preflight_no_effect = preflight_no_effect and job.preflight_no_effect is not False
             self._event("provision.failed", subject, {"job_id": job_id})
         finally:
             if executor:
@@ -636,6 +1026,7 @@ class ProvisionRunner:
             if not job:
                 return None
             return {"id": job.id, "node_id": job.node_id, "state": job.state, "options": job.options,
+                "run_kind": job.run_kind, "retry_of_job_id": job.retry_of_job_id,
                 "error": job.error, "created_at": job.created_at, "started_at": job.started_at, "finished_at": job.finished_at,
                 "steps": [{"name": r.name, "state": r.state, "log": r.log, "started_at": r.started_at, "finished_at": r.finished_at}
                     for r in s.scalars(select(ProvisionStep).where(ProvisionStep.job_id == job_id).order_by(ProvisionStep.seq))]}
@@ -646,6 +1037,7 @@ class ProvisionRunner:
             if node_id is not None:
                 query = query.where(ProvisionJob.node_id == node_id)
             return [{"id": j.id, "node_id": j.node_id, "state": j.state, "error": j.error,
+                     "run_kind": j.run_kind, "retry_of_job_id": j.retry_of_job_id,
                      "created_at": j.created_at, "started_at": j.started_at, "finished_at": j.finished_at} for j in s.scalars(query)]
 
     def recover_interrupted(self):

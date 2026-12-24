@@ -1,7 +1,7 @@
 from fastapi.testclient import TestClient
 from sqlalchemy import select
-
 from test_smoke import BEARER, build
+
 from wgoctopus_orch import service
 from wgoctopus_orch.models import Event, NodeRevision, Placement
 

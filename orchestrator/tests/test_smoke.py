@@ -593,6 +593,7 @@ def test_dashboard_queue_is_role_scoped(ui, crypto):
 
 def test_node_identity_admin_session_and_actor(ui):
     import asyncssh
+
     from wgoctopus_orch import node_identity
 
     client, sessions = ui

@@ -51,7 +51,7 @@ def test_initial_explicit_bind_blocks_hop(session, crypto):
 
 
 def test_legacy_null_remains_routable(session, crypto):
-    hop, node, instance = setup_route(session, crypto)
+    hop, _node, instance = setup_route(session, crypto)
     placement = session.scalar(select(Placement).where(Placement.instance_id == instance.id))
     assert not placement.bind_ack_required
     assert render_node_state(session, hop.id, crypto)['hop']['routes'][0]['backend_ip'] == '192.0.2.10'
@@ -88,7 +88,9 @@ def test_unrelated_hop_errors_propagate(session, crypto, monkeypatch):
 @pytest.mark.asyncio
 async def test_verified_bind_clear_and_same_revision_drift(session, crypto):
     import copy
+
     from test_verified_bind_ack import Transport, response
+
     from wgoctopus_orch.models import NodeObserved
     from wgoctopus_orch.push import push_node
     from wgoctopus_orch.revision_history import current_state
@@ -118,11 +120,12 @@ async def test_verified_bind_clear_and_same_revision_drift(session, crypto):
 @pytest.mark.parametrize('damage', ['history', 'checksum', 'map', 'snapshot', 'pointer'])
 async def test_verified_ack_requires_intact_current_provenance(session, crypto, damage):
     from test_verified_bind_ack import Transport, response
+
     from wgoctopus_orch.models import NodeObserved
     from wgoctopus_orch.push import push_node
     from wgoctopus_orch.revision_history import current_state
 
-    hop, node, instance = setup_route(session, crypto, bind_ip='192.0.2.11')
+    hop, node, _instance = setup_route(session, crypto, bind_ip='192.0.2.11')
     state = current_state(session, node.id, crypto)
     await push_node(session, node.id, transport=Transport([response(state)]), crypto=crypto)
     observed = session.get(NodeObserved, node.id)
@@ -147,13 +150,15 @@ async def test_verified_ack_requires_intact_current_provenance(session, crypto, 
 @pytest.mark.parametrize('observation', ['ahead', 'behind_rejected', 'behind_get_failed', 'post_put_ahead'])
 async def test_new_observation_revokes_prior_ack_and_verified_get_regrants(session, crypto, observation):
     import copy
+
     import httpx
     from test_verified_bind_ack import Transport, response
+
     from wgoctopus_orch.models import NodeObserved
     from wgoctopus_orch.push import PushStatus, push_node
     from wgoctopus_orch.revision_history import current_state
 
-    hop, node, instance = setup_route(session, crypto, bind_ip='192.0.2.11')
+    hop, node, _instance = setup_route(session, crypto, bind_ip='192.0.2.11')
     desired = current_state(session, node.id, crypto)
     await push_node(session, node.id, transport=Transport([response(desired)]), crypto=crypto)
     session.commit()

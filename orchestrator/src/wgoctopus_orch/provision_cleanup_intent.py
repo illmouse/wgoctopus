@@ -12,9 +12,9 @@ from hashlib import sha256
 import asyncssh
 from sqlalchemy import select
 
+from . import ssh_identity
 from .models import Node, ProvisionCandidate, ProvisionCleanupIntent, ProvisionHandoff
 from .provision import SshExecutor
-from . import ssh_identity
 from .provision_bootstrap_cleanup import CleanupRefused, key_identity, plan_key_removal
 
 
