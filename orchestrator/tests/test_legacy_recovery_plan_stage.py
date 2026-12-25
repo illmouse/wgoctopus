@@ -36,15 +36,16 @@ def setup(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_preflight_all_steps_then_apply(setup):
+async def test_preflight_is_read_only_and_missing_packages_fail_closed(setup):
     ctx, seen, _ = setup
     plan = await planner.plan_recovery(ctx, {})
     assert plan.missing_packages == ('curl',)
     assert [step for step in planner.STEPS if step != 'packages'] == [
         item for item in seen if item in planner.STEPS]
     assert not any('apt-get' in item for item in seen)
-    assert await planner.apply_recovery(ctx, {}, plan) == 'ok'
-    assert sum('apt-get' in item for item in seen) == 1
+    with pytest.raises(ProvisionError, match='remote durable-result protocol'):
+        await planner.apply_recovery(ctx, {}, plan)
+    assert not any('apt-get' in item for item in seen)
 
 
 @pytest.mark.asyncio

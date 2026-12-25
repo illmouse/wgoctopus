@@ -1,6 +1,7 @@
 import asyncio
 import subprocess
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from sqlalchemy.orm import sessionmaker
@@ -89,10 +90,13 @@ async def test_unowned_existing_key_is_never_replaced(recovery):
 
 
 def test_key_intent_is_durable_and_context_bound(recovery):
+    from wgoctopus_orch.node_fence import acquire_node_fence
     from wgoctopus_orch.provision_legacy_key_intent import key_creation_intent
 
     _path, factory, job, ctx = recovery
     first = job()
+    ctx.legacy_mutation_job_id = first
+    ctx.legacy_mutation_fence = acquire_node_fence(factory.kw['bind'], str(ctx.node.id), str(uuid4()))
     intent = key_creation_intent(ctx)
     assert len(intent) == 64
     assert key_creation_intent(ctx) == intent
@@ -101,10 +105,93 @@ def test_key_intent_is_durable_and_context_bound(recovery):
         assert step.outputs == {'legacy_key_intent': intent}
         db.get(ProvisionJob, first).state = 'failed'
     second = job()
+    ctx.legacy_mutation_job_id = second
     with factory.begin() as db:
         db.get(ProvisionJob, second).checkpoint_context = 'changed'
     with pytest.raises(ProvisionError, match='context changed'):
         key_creation_intent(ctx)
+    assert ctx.executor.commands == []
+
+
+def test_key_intent_rejects_conflicting_older_history(recovery):
+    from wgoctopus_orch.node_fence import acquire_node_fence
+    from wgoctopus_orch.provision_legacy_key_intent import key_creation_intent
+
+    _path, factory, job, ctx = recovery
+    older, newer, current = job(), job(), job()
+    with factory.begin() as db:
+        for job_id, intent in ((older, 'a' * 64), (newer, 'b' * 64)):
+            db.get(ProvisionJob, job_id).state = 'failed'
+            db.query(ProvisionStep).filter_by(job_id=job_id).one().outputs = {
+                'legacy_key_intent': intent,
+            }
+    ctx.legacy_mutation_job_id = current
+    ctx.legacy_mutation_fence = acquire_node_fence(factory.kw['bind'], str(ctx.node.id), str(uuid4()))
+    with pytest.raises(ProvisionError, match='conflicting legacy recovery key intents'):
+        key_creation_intent(ctx)
+    with factory() as db:
+        assert db.query(ProvisionStep).filter_by(job_id=current).one().outputs is None
+    assert ctx.executor.commands == []
+
+
+def test_key_intent_requires_live_matching_fence(recovery):
+    from sqlalchemy import text
+    from wgoctopus_orch.node_fence import acquire_node_fence
+    from wgoctopus_orch.provision_legacy_key_intent import key_creation_intent
+
+    _path, factory, job, ctx = recovery
+    job_id = job()
+    ctx.legacy_mutation_job_id = job_id
+    with pytest.raises(ProvisionError, match='matching node fence'):
+        key_creation_intent(ctx)
+    ctx.legacy_mutation_fence = acquire_node_fence(factory.kw['bind'], str(ctx.node.id), str(uuid4()))
+    ctx.legacy_mutation_job_id = job_id + 1
+    with pytest.raises(ProvisionError, match='one running job'):
+        key_creation_intent(ctx)
+    ctx.legacy_mutation_job_id = job_id
+    with factory.begin() as db:
+        db.execute(text("UPDATE node_operation_fence SET expires_at = '2000-01-01 00:00:00'"))
+    with pytest.raises(ProvisionError, match='no longer live'):
+        key_creation_intent(ctx)
+    with factory() as db:
+        assert db.query(ProvisionStep).filter_by(job_id=job_id).one().outputs is None
+
+
+@pytest.mark.parametrize('field', [
+    'legacy_mutation_intent', 'legacy_mutation_context', 'legacy_mutation_result',
+])
+def test_key_intent_rejects_ambiguous_mutation_journal(recovery, field):
+    from wgoctopus_orch.node_fence import acquire_node_fence
+    from wgoctopus_orch.provision_legacy_key_intent import key_creation_intent
+
+    _path, factory, job, ctx = recovery
+    job_id = job()
+    ctx.legacy_mutation_job_id = job_id
+    ctx.legacy_mutation_fence = acquire_node_fence(factory.kw['bind'], str(ctx.node.id), str(uuid4()))
+    with factory.begin() as db:
+        db.query(ProvisionStep).filter_by(job_id=job_id).one().outputs = {field: 'unverified'}
+    with pytest.raises(ProvisionError, match='outcome is ambiguous'):
+        key_creation_intent(ctx)
+    with factory() as db:
+        assert db.query(ProvisionStep).filter_by(job_id=job_id).one().outputs == {field: 'unverified'}
+    assert ctx.executor.commands == []
+
+
+@pytest.mark.parametrize('state', ['queued', 'running'])
+def test_key_intent_rejects_other_active_job(recovery, state):
+    from wgoctopus_orch.node_fence import acquire_node_fence
+    from wgoctopus_orch.provision_legacy_key_intent import key_creation_intent
+
+    _path, factory, job, ctx = recovery
+    job_id = job()
+    ctx.legacy_mutation_job_id = job_id
+    ctx.legacy_mutation_fence = acquire_node_fence(factory.kw['bind'], str(ctx.node.id), str(uuid4()))
+    with factory.begin() as db:
+        db.add(ProvisionJob(node_id=ctx.node.id, state=state, run_kind='provision', options={}))
+    with pytest.raises(ProvisionError, match='one running job'):
+        key_creation_intent(ctx)
+    with factory() as db:
+        assert db.query(ProvisionStep).filter_by(job_id=job_id).one().outputs is None
     assert ctx.executor.commands == []
 
 

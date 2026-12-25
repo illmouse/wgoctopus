@@ -10,17 +10,23 @@ from .provision_steps import AGENT_DIR, sh
 
 
 def key_creation_intent(ctx):
+    from .provision_legacy_mutation import _verify_mutation_fence
+
     with ctx.session_factory.begin() as session:
-        if session.bind.dialect.name == 'sqlite':
-            session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        _verify_mutation_fence(session, ctx)
         jobs = session.scalars(select(ProvisionJob).where(
             ProvisionJob.node_id == ctx.node.id,
             ProvisionJob.run_kind == 'legacy_recovery',
         ).order_by(ProvisionJob.id.desc()).with_for_update()).all()
-        current = [job for job in jobs if job.state == 'running']
-        if len(current) != 1:
+        active = session.scalars(select(ProvisionJob).where(
+            ProvisionJob.node_id == ctx.node.id,
+            ProvisionJob.state.in_(('queued', 'running')),
+        ).with_for_update()).all()
+        if (len(active) != 1 or active[0].state != 'running'
+                or active[0].run_kind != 'legacy_recovery'
+                or active[0].id != getattr(ctx, 'legacy_mutation_job_id', None)):
             raise ProvisionError('legacy recovery key intent requires one running job')
-        job = current[0]
+        job = active[0]
         if (job.options or {}) != ctx.options or not job.checkpoint_context:
             raise ProvisionError('legacy recovery key intent context changed')
         row = session.scalar(select(ProvisionStep).where(
@@ -28,7 +34,9 @@ def key_creation_intent(ctx):
             ProvisionStep.state == 'running').with_for_update())
         if row is None:
             raise ProvisionError('legacy recovery key step is not running')
-        if (row.outputs or {}).get('legacy_mutation_intent') is not None:
+        if (row.outputs is not None and not isinstance(row.outputs, dict)) or any(
+                (row.outputs or {}).get(key) is not None for key in (
+                    'legacy_mutation_intent', 'legacy_mutation_context', 'legacy_mutation_result')):
             raise ProvisionError('legacy mutation outcome is ambiguous; reconcile manually')
         intent = (row.outputs or {}).get('legacy_key_intent')
         for prior in jobs:
@@ -45,7 +53,6 @@ def key_creation_intent(ctx):
                 if intent is not None and intent != candidate:
                     raise ProvisionError('conflicting legacy recovery key intents; reconcile manually')
                 intent = candidate
-                break
         if intent is None:
             intent = secrets.token_hex(32)
         if not isinstance(intent, str) or not re.fullmatch(r'[0-9a-f]{64}', intent):

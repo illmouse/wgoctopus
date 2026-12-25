@@ -9,6 +9,8 @@ depends_on = None
 
 
 def upgrade():
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(255)")
     op.add_column("provision_jobs", sa.Column("checkpoint_context", sa.String(), nullable=True))
 
 

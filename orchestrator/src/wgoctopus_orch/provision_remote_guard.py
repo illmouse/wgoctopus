@@ -22,9 +22,10 @@ test -d {path} && test ! -L {path}
 test "$(stat -c '%u:%a' -- {path})" = 0:700
 sync -f {parent}
 test ! -L {lock}
-exec 9>> {lock}
-test -f {lock} && test ! -L {lock}
-test "$(stat -c '%u:%h' -- {lock})" = 0:1
+exec 9<> {lock}
+test -f {lock}
+test ! -L {lock}
+test "$(stat -c '%u:%a:%h' -- {lock})" = 0:600:1
 flock -n 9 || exit 75
 # A killed holder can leave a descendant running without the lock descriptor.
 mkdir -m 700 -- {pending} 2>/dev/null || exit 76

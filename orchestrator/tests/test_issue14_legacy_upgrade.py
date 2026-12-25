@@ -61,6 +61,17 @@ def assert_legacy_data(conn):
     assert conn.execute(text('PRAGMA foreign_key_check')).all() == []
 
 
+def mark_history_no_effect(session):
+    """Model terminal jobs with no remote mutation, not migrated unknown history."""
+    for job_id in (16, 20):
+        job = session.get(ProvisionJob, job_id)
+        job.state = 'failed'
+        job.preflight_no_effect = True
+        for step in session.query(ProvisionStep).filter_by(job_id=job_id):
+            if step.name not in ('detect', 'health check'):
+                step.state = 'skipped'
+
+
 def test_0035_upgrade_and_round_trip_preserve_unlinked_history(legacy_database):
     config, engine = legacy_database
     with engine.connect() as conn:
@@ -121,7 +132,7 @@ async def test_legacy_recovery_completes_skipped_setup_without_recreating_user(l
     _, engine = legacy_database
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     with factory.begin() as s:
-        s.query(ProvisionStep).filter_by(job_id=16, name='host security').one().state = 'skipped'
+        mark_history_no_effect(s)
         node = s.get(Node, 1)
         node.ssh_user = 'manager'
         node.ssh_private_key_enc = crypto.encrypt('private')
@@ -167,7 +178,8 @@ async def test_legacy_recovery_completes_skipped_setup_without_recreating_user(l
     await runner.run_job(job_id)
     with factory() as s:
         job = s.get(ProvisionJob, job_id)
-        assert job.state == 'succeeded', job.error
+        assert job.state == 'failed'
+        assert 'pending operator reconciliation' in job.error
         handoff = s.get(ProvisionHandoff, 1)
         assert (handoff.status, handoff.origin_job_id, handoff.bootstrap_public_key) == ('manual_action', None, None)
         assert s.get(ProvisionCleanupIntent, 1) is None
@@ -300,8 +312,7 @@ def test_selected_failed_legacy_journal_is_not_linked_to_other_job(legacy_databa
     _, engine = legacy_database
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     with factory.begin() as session:
-        session.query(ProvisionStep).filter_by(job_id=16, name='host security').one().state = 'skipped'
-        session.get(ProvisionJob, 20).state = 'failed'
+        mark_history_no_effect(session)
         job = ProvisionJob(node_id=1, state='queued', options={'legacy_recovery_job_id': 20})
         session.add(job)
         session.flush()
@@ -476,7 +487,7 @@ def test_legacy_recovery_allows_only_proven_no_effect_newer_jobs(legacy_database
     _, engine = legacy_database
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     with factory.begin() as session:
-        session.query(ProvisionStep).filter_by(job_id=16, name='host security').one().state = 'skipped'
+        mark_history_no_effect(session)
         source = session.get(ProvisionJob, 20)
         source.options = {'approved_host_fingerprint': 'old', 'harden': True}
         newer = ProvisionJob(node_id=1, state='failed', options={}, preflight_no_effect=True)
@@ -518,7 +529,7 @@ def test_interrupted_legacy_mutation_is_refused_even_with_consistent_journal(leg
         session.add(recovery)
         session.flush()
         # Even a structurally valid journal cannot prove that the remote command stopped.
-        with pytest.raises(ProvisionError, match='mutation may still be running'):
+        with pytest.raises(ProvisionError, match='automated legacy recovery is unsupported'):
             recovery_evidence(session, recovery, sorted(LEGACY_STEPS))
 
 
@@ -537,7 +548,7 @@ def test_recovery_refuses_uncertain_prior_mutation(legacy_database, state):
         job = ProvisionJob(node_id=1, state='queued', options={'legacy_recovery_job_id': 20})
         session.add(job)
         session.flush()
-        with pytest.raises(ProvisionError, match='mutation may still be running'):
+        with pytest.raises(ProvisionError, match='newer unrelated activity'):
             recovery_evidence(session, job, sorted(LEGACY_STEPS))
 
 
@@ -554,7 +565,7 @@ async def test_recovery_conflicts_never_follow_package_mutation(legacy_database,
     _, engine = legacy_database
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     with factory.begin() as session:
-        session.query(ProvisionStep).filter_by(job_id=16, name='host security').one().state = 'skipped'
+        mark_history_no_effect(session)
         node = session.get(Node, 1)
         node.ssh_user = 'manager'
         node.ssh_private_key_enc = crypto.encrypt('private')
@@ -623,7 +634,7 @@ def test_cancelled_source_with_uncertain_command_never_opens_recovery(legacy_dat
         recovery = ProvisionJob(node_id=1, state='queued', options={'legacy_recovery_job_id': 20})
         session.add(recovery)
         session.flush()
-        with pytest.raises(ProvisionError, match='mutation may still be running'):
+        with pytest.raises(ProvisionError, match='automated legacy recovery is unsupported'):
             recovery_evidence(session, recovery, sorted(LEGACY_STEPS))
 
 
@@ -644,7 +655,8 @@ def test_older_uncertain_mutation_blocks_recovery_before_ssh(legacy_database, cr
     with factory() as session:
         job = session.get(ProvisionJob, job_id)
         assert job.state == 'failed'
-        assert 'older legacy mutation may still be running' in job.error
+        assert 'automated legacy recovery is unsupported' in job.error
+        assert 'no remote completion proof' in job.error
         assert job.preflight_no_effect is True
         assert session.get(ProvisionHandoff, 1).status == 'manual_action'
         assert session.get(ProvisionCleanupIntent, 1) is None

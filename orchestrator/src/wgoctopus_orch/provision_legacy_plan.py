@@ -56,15 +56,6 @@ async def apply_recovery(ctx, historical_states, plan):
         raise ProvisionError('legacy recovery plan changed; inspect it again')
     if not current.missing_packages:
         return 'skipped'
-    from .provision_legacy_mutation import complete_legacy_mutation, reserve_legacy_mutation
-
-    reserve_legacy_mutation(ctx, 'packages', 'install_base_packages')
-    result = await ctx.executor.run(
-        sh('export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; '
-           f"apt-get install -y -qq {' '.join(current.missing_packages)}"),
-        timeout=600,
+    raise ProvisionError(
+        'legacy package repair is read-only until the runner uses the remote durable-result protocol; reconcile manually'
     )
-    if result.rc:
-        raise ProvisionError('legacy package mutation failed; reconcile manually')
-    complete_legacy_mutation(ctx, 'packages', 'install_base_packages')
-    return 'ok'

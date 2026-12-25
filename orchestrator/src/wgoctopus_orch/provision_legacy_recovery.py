@@ -6,7 +6,9 @@ from copy import deepcopy
 
 from sqlalchemy import select
 
-from .models import ProvisionCleanupIntent, ProvisionHandoff, ProvisionJob, ProvisionStep
+from .models import (
+    Node, ProvisionCleanupIntent, ProvisionHandoff, ProvisionJob, ProvisionStep, SshKey,
+)
 from .provision import ProvisionError
 from .provision_steps import AGENT_DIR, BASE_PACKAGES, CONTAINER, agent_command, fail2ban_jail
 
@@ -18,19 +20,39 @@ LEGACY_STEPS = frozenset((
 
 
 def recovery_evidence(session, job, names):
+    # Refresh the complete evidence set: callers may have reused a Session or
+    # passed an ORM instance loaded before another transaction changed it.
+    node = session.scalar(select(Node).where(Node.id == job.node_id).execution_options(populate_existing=True))
+    current = session.scalar(select(ProvisionJob).where(
+        ProvisionJob.id == job.id).execution_options(populate_existing=True))
+    if node is None or current is None or current.node_id != node.id:
+        raise ProvisionError('legacy recovery job or node binding changed; reconcile manually')
+    job = current
+    # queued -> running is the runner's expected claim transition. All other
+    # states are invalid evidence, including terminal states after claim.
+    if job.state not in ('queued', 'running'):
+        raise ProvisionError('legacy recovery job is not queued or running; reconcile manually')
+    key = None
+    if node.ssh_key_id is not None:
+        key = session.scalar(select(SshKey).where(SshKey.id == node.ssh_key_id).execution_options(populate_existing=True))
+        if key is None:
+            raise ProvisionError('legacy recovery credential is missing; reconcile manually')
     source_id = job.options.get('legacy_recovery_job_id')
-    source = session.scalar(select(ProvisionJob).where(ProvisionJob.id == source_id).with_for_update())
-    handoff = session.get(ProvisionHandoff, job.node_id)
+    source = session.scalar(select(ProvisionJob).where(ProvisionJob.id == source_id).execution_options(populate_existing=True))
+    handoff = session.scalar(select(ProvisionHandoff).where(
+        ProvisionHandoff.node_id == node.id).execution_options(populate_existing=True))
     if (not source or source.node_id != job.node_id or source.state not in ('succeeded', 'failed', 'cancelled')
             or source.run_kind is not None or source.retry_of_job_id is not None
             or source.checkpoint_context is not None or not handoff
             or handoff.status != 'manual_action' or handoff.origin_job_id is not None
             or handoff.bootstrap_auth_method not in (None, 'unknown')
-            or handoff.bootstrap_public_key or session.get(ProvisionCleanupIntent, job.node_id)):
+            or handoff.bootstrap_public_key
+            or session.scalar(select(ProvisionCleanupIntent).where(
+                ProvisionCleanupIntent.node_id == node.id).execution_options(populate_existing=True))):
         raise ProvisionError('legacy recovery requires an unlinked manual handoff, no cleanup intent, and a selected legacy job')
     newer = session.scalars(select(ProvisionJob).where(
         ProvisionJob.node_id == job.node_id, ProvisionJob.id > source.id,
-        ProvisionJob.id != job.id).with_for_update()).all()
+        ProvisionJob.id != job.id).execution_options(populate_existing=True)).all()
     if any(item.state not in ('failed', 'cancelled') or item.preflight_no_effect is not True
            for item in newer):
         raise ProvisionError('legacy recovery source has newer unrelated activity; mutation may still be running; inspect it first')
@@ -39,9 +61,28 @@ def recovery_evidence(session, job, names):
     uncertain = session.scalar(select(ProvisionJob.id).where(
         ProvisionJob.node_id == job.node_id, ProvisionJob.id <= source.id,
         ((ProvisionJob.preflight_no_effect.is_not(True)) |
-         (ProvisionJob.state.not_in(('failed', 'cancelled'))))).limit(1).with_for_update())
+         (ProvisionJob.state.not_in(('failed', 'cancelled'))))).limit(1))
     if uncertain is not None:
-        raise ProvisionError('older legacy mutation may still be running; no remote completion proof; reconcile manually')
+        raise ProvisionError(
+            'automated legacy recovery is unsupported: older remote mutation has no remote completion proof; '
+            'no retry or VPN changes were made; preserve manual access and contact the operator/admin'
+        )
+    historical_steps = session.scalars(
+        select(ProvisionStep).join(ProvisionJob, ProvisionStep.job_id == ProvisionJob.id)
+        .where(ProvisionJob.node_id == job.node_id, ProvisionJob.id != job.id)
+        .execution_options(populate_existing=True)
+    ).all()
+    for row in historical_steps:
+        outputs = row.outputs
+        if (row.name not in ('detect', 'health check')
+                and row.state not in ('pending', 'skipped')
+                or outputs is not None and not isinstance(outputs, dict)
+                or isinstance(outputs, dict) and (
+                     outputs.get('legacy_mutation_intent') is not None
+                     or outputs.get('legacy_mutation_context') is not None
+                     or outputs.get('legacy_mutation_result') is not None
+                    or outputs.get('legacy_key_intent') is not None)):
+            raise ProvisionError('legacy no-effect evidence conflicts with recorded remote activity; reconcile manually')
     mutating_steps = LEGACY_STEPS - {'detect', 'health check'}
     current_options = {k: v for k, v in job.options.items()
                        if k not in ('legacy_recovery_job_id', 'approved_host_fingerprint')}
@@ -50,7 +91,7 @@ def recovery_evidence(session, job, names):
     if current_options != source_options:
         raise ProvisionError('legacy recovery options differ from the selected job; historical inputs cannot be reconstructed')
     rows = session.scalars(select(ProvisionStep).where(ProvisionStep.job_id == source.id)
-                           .order_by(ProvisionStep.seq).with_for_update()).all()
+                           .order_by(ProvisionStep.seq).execution_options(populate_existing=True)).all()
     if any(row.name in mutating_steps and row.state in ('running', 'failed') for row in rows):
         raise ProvisionError('legacy mutation may still be running; reconcile manually')
     historical_names = [row.name for row in rows]
@@ -69,7 +110,24 @@ def recovery_evidence(session, job, names):
                 next((i for i, item in enumerate(rows) if item.state in ('failed', 'pending')), len(rows)):])
             or set(names) != LEGACY_STEPS or len(names) != len(LEGACY_STEPS)):
         raise ProvisionError('legacy recovery journal is incomplete or has an unsupported step layout')
-    return tuple((row.seq, row.name, row.state, row.log, deepcopy(row.outputs)) for row in rows)
+    # Return canonical, value-based evidence (not a digest). In particular, a
+    # key id/fingerprint and the node's direct credential bindings prevent an
+    # evidence snapshot from being reused after credentials are swapped.
+    binding = (
+        node.id, node.ssh_host, node.ssh_port, node.ssh_user, node.mgmt_mode,
+        node.ssh_private_key_enc, node.ssh_public_key, node.ssh_password_enc,
+        node.ssh_key_id, key.fingerprint if key is not None else None,
+        job.id, job.node_id, 'active', job.options, job.run_kind,
+        job.retry_of_job_id, job.preflight_no_effect,
+        source.id, source.node_id, source.state, source.options,
+        source.run_kind, source.retry_of_job_id, source.checkpoint_context,
+        source.preflight_no_effect,
+        handoff.status, handoff.origin_job_id, handoff.bootstrap_auth_method,
+        handoff.bootstrap_public_key,
+    )
+    return (binding, *(
+        (row.seq, row.name, row.state, row.log, deepcopy(row.outputs)) for row in rows
+    ))
 
 
 async def reconcile(ctx, step, historical_state=None):

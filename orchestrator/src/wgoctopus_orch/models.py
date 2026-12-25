@@ -478,6 +478,8 @@ class BootstrapManaged(Base):
 
 class ProvisionJob(Base):
     __tablename__ = "provision_jobs"
+    fence_owner: Mapped[str | None] = mapped_column(String(36))
+    fence_generation: Mapped[int | None] = mapped_column(BigInteger)
     network_mutation_intent: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     preflight_no_effect: Mapped[bool | None] = mapped_column(Boolean)
     checkpoint_context: Mapped[str | None] = mapped_column(String)

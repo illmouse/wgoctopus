@@ -440,10 +440,16 @@ class ProvisionRunner:
         return dict(parent.options or {})
 
     def create_job(self, node_id, options=None, confirm_protected=False, retry_of_job_id=None, preference_options=None, ssh_password_enc=None, update_password=False,
-                   ui_inherit=False, ui_agent_update=False, audit_event=None):
+                   ui_inherit=False, ui_agent_update=False, audit_event=None, fence=None):
         with self.session_factory.begin() as s:
             if s.bind.dialect.name == "sqlite":
                 s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                s.connection().info["node_fence_immediate"] = s.connection().get_transaction()
+            if fence is not None:
+                from .node_fence import NodeFence, verify_node_fence
+                if (not isinstance(fence, NodeFence) or fence.node_id != str(node_id)
+                        or not verify_node_fence(s.connection(), fence)):
+                    raise ProvisionError("provisioning node fence is invalid or no longer live")
             node = s.scalar(select(Node).where(Node.id == node_id).with_for_update())
             if node is None:
                 raise ProvisionError("node not found")
@@ -503,7 +509,9 @@ class ProvisionRunner:
             job = ProvisionJob(node_id=node_id, state="queued", options=options or {},
                                run_kind=("legacy_recovery" if (options or {}).get("legacy_recovery_job_id") else
                                          "retry" if retry_of_job_id is not None else "fresh"),
-                               retry_of_job_id=retry_of_job_id)
+                               retry_of_job_id=retry_of_job_id,
+                               fence_owner=fence.owner if fence is not None else None,
+                               fence_generation=fence.generation if fence is not None else None)
             s.add(job)
             s.flush()
             s.add_all(ProvisionStep(job_id=job.id, seq=i, name=step.name, state="pending") for i, step in enumerate(self.steps))
@@ -532,6 +540,8 @@ class ProvisionRunner:
             job = s.scalar(select(ProvisionJob).where(ProvisionJob.id == job_id).with_for_update())
             if job.state != "queued":
                 return
+            if job.fence_owner is not None or job.fence_generation is not None:
+                raise ProvisionError("fenced provisioning jobs are not supported")
             if s.scalar(select(ProvisionJob.id).where(
                     ProvisionJob.node_id == node_id, ProvisionJob.network_mutation_intent.is_not(None)).limit(1)):
                 job.state = "failed"
@@ -867,7 +877,8 @@ class ProvisionRunner:
                         ctx.log("bootstrap key retirement deferred: ownership is unproven; key retained; reconcile access manually before retirement")
                     if legacy_recovery:
                         from .provision_legacy_recovery import reconcile
-                        historical_state = next((item[2] for item in legacy_evidence if item[1] == step.name), None)
+                        historical_state = next(
+                            (item[2] for item in legacy_evidence[1:] if item[1] == step.name), None)
                         outcome = await reconcile(ctx, step.name, historical_state)
                     else:
                         def complete_network_step(session, seq=seq):
@@ -901,14 +912,34 @@ class ProvisionRunner:
                     self._event("provision.failed", subject, {"job_id": job_id})
                     return
                 with self.session_factory.begin() as s:
-                    row = s.scalar(select(ProvisionStep).where(ProvisionStep.job_id == job_id, ProvisionStep.seq == seq))
+                    row = s.scalar(select(ProvisionStep).where(
+                        ProvisionStep.job_id == job_id, ProvisionStep.seq == seq).with_for_update())
+                    if row is None or (legacy_recovery and row.state != "running"):
+                        raise ProvisionError("provision step changed before completion")
+                    journal = {}
+                    if legacy_recovery and row.outputs is not None:
+                        if not isinstance(row.outputs, dict):
+                            raise ProvisionError("legacy mutation journal changed; reconcile manually")
+                        keys = {"legacy_mutation_intent", "legacy_mutation_context", "legacy_mutation_result"}
+                        journal = {key: value for key, value in row.outputs.items() if key in keys}
+                        if journal:
+                            job = s.get(ProvisionJob, job_id)
+                            intent = journal.get("legacy_mutation_intent")
+                            result = journal.get("legacy_mutation_result")
+                            if (not isinstance(intent, str) or not intent
+                                    or journal.get("legacy_mutation_context") != job.checkpoint_context
+                                    or result != {
+                                        "operation": intent, "status": "remote_success",
+                                    }):
+                                raise ProvisionError("legacy mutation journal changed; reconcile manually")
                     row.state, row.log, row.finished_at = state, "\n".join(ctx._lines), now_utc()
                     if step.name in ("addresses", "hop network"):
                         context_hash = s.get(ProvisionJob, job_id).checkpoint_context
                     # Only explicitly public, step-owned outputs belong in the durable journal.
-                    row.outputs = {key: value for key in output_keys.get(step.fn, ())
-                                   if isinstance((value := ctx.extra.get(key)), str)
-                                   and not any(secret and secret in value for secret in ctx.secrets)} or None
+                    outputs = {key: value for key in output_keys.get(step.fn, ())
+                               if isinstance((value := ctx.extra.get(key)), str)
+                               and not any(secret and secret in value for secret in ctx.secrets)}
+                    row.outputs = {**outputs, **journal} or None
             with self.session_factory.begin() as s:
                 if legacy_recovery and (recovery_evidence(s, s.get(ProvisionJob, job_id),
                         [item.name for item in self.steps]) != legacy_evidence
@@ -921,6 +952,11 @@ class ProvisionRunner:
                         s.connection().exec_driver_sql("BEGIN IMMEDIATE")
                     validate_completed_handoff(s, node_id, snapshot, self.crypto)
                 job = s.get(ProvisionJob, job_id)
+                if legacy_recovery:
+                    raise ProvisionError(
+                        "read-only legacy verification completed, but historical evidence cannot be "
+                        "committed atomically against concurrent legacy writers; pending operator reconciliation"
+                    )
                 job.state, job.finished_at = "succeeded", now_utc()
                 node_row = s.get(Node, snapshot["id"])
                 if node_row is not None:
@@ -994,6 +1030,26 @@ class ProvisionRunner:
         task.cancel()
         return True
 
+    def cancel_fenced_queued(self, job_id, fence):
+        """Cancel an unstarted fenced job without performing remote operations."""
+        from .node_fence import NodeFence, verify_node_fence
+
+        if not isinstance(fence, NodeFence):
+            raise ProvisionError("provisioning node fence is invalid or no longer live")
+        with self.session_factory.begin() as s:
+            if s.bind.dialect.name == "sqlite":
+                s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+                s.connection().info["node_fence_immediate"] = s.connection().get_transaction()
+            if not verify_node_fence(s.connection(), fence):
+                raise ProvisionError("provisioning node fence is invalid or no longer live")
+            job = s.scalar(select(ProvisionJob).where(ProvisionJob.id == job_id).with_for_update())
+            if (job is None or str(job.node_id) != fence.node_id
+                    or job.fence_owner != fence.owner or job.fence_generation != fence.generation):
+                raise ProvisionError("provisioning job fence does not match")
+            if job.state != "queued":
+                raise ProvisionError("only queued fenced jobs can be cancelled")
+            job.state, job.error, job.finished_at = "cancelled", "cancelled", now_utc()
+
     async def shutdown(self):
         for task in list(self._tasks.values()):
             task.cancel()
@@ -1044,4 +1100,6 @@ class ProvisionRunner:
         with self.session_factory.begin() as s:
             jobs = list(s.scalars(select(ProvisionJob).where(ProvisionJob.state == "running")))
             for job in jobs:
+                if job.fence_owner is not None or job.fence_generation is not None:
+                    continue
                 job.state, job.error, job.finished_at = "failed", "interrupted by restart", now_utc()

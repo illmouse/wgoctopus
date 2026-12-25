@@ -2,7 +2,20 @@
 from sqlalchemy import select
 
 from .models import Node, ProvisionJob, ProvisionStep
+from .node_fence import NodeFence, verify_node_fence
 from .provision import ProvisionError
+
+
+def _verify_mutation_fence(session, ctx):
+    fence = getattr(ctx, 'legacy_mutation_fence', None)
+    if not isinstance(fence, NodeFence) or fence.node_id != str(ctx.node.id):
+        raise ProvisionError('legacy mutation requires a matching node fence')
+    connection = session.connection()
+    if connection.dialect.name == 'sqlite':
+        connection.exec_driver_sql('BEGIN IMMEDIATE')
+        connection.info['node_fence_immediate'] = connection.get_transaction()
+    if not verify_node_fence(connection, fence):
+        raise ProvisionError('legacy mutation node fence is no longer live')
 
 
 def ambiguous_legacy_mutation(session, node_id, *, current_job_id=None):
@@ -17,7 +30,8 @@ def ambiguous_legacy_mutation(session, node_id, *, current_job_id=None):
             continue
         if not isinstance(outputs, dict):
             return True
-        if outputs.get('legacy_mutation_intent') is not None:
+        if any(outputs.get(key) is not None for key in (
+                'legacy_mutation_intent', 'legacy_mutation_context', 'legacy_mutation_result')):
             return True
         if outputs.get('legacy_key_intent') and step.state != 'ok' and job.id != current_job_id:
             return True
@@ -26,8 +40,7 @@ def ambiguous_legacy_mutation(session, node_id, *, current_job_id=None):
 
 def reserve_legacy_mutation(ctx, step_name, operation):
     with ctx.session_factory.begin() as session:
-        if session.bind.dialect.name == 'sqlite':
-            session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        _verify_mutation_fence(session, ctx)
         node = session.scalar(select(Node).where(Node.id == ctx.node.id).with_for_update())
         jobs = session.scalars(select(ProvisionJob).where(
             ProvisionJob.node_id == ctx.node.id,
@@ -52,8 +65,7 @@ def reserve_legacy_mutation(ctx, step_name, operation):
 
 def complete_legacy_mutation(ctx, step_name, operation):
     with ctx.session_factory.begin() as session:
-        if session.bind.dialect.name == 'sqlite':
-            session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        _verify_mutation_fence(session, ctx)
         session.scalar(select(Node).where(Node.id == ctx.node.id).with_for_update())
         job = session.scalar(select(ProvisionJob).where(
             ProvisionJob.id == ctx.legacy_mutation_job_id).with_for_update())

@@ -1,8 +1,12 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from threading import Barrier, Event
+from uuid import uuid4
 
 import asyncssh
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.orm import Session, sessionmaker
 from test_provision_user_install import first_install  # noqa: F401
 
@@ -93,6 +97,301 @@ def setup(session, crypto, monkeypatch):
     runner = ProvisionRunner(factory, crypto, crypto, executor_factory=lambda *_: ssh,
                              steps=[Step('management user', mgmt_user), Step('host security', harden)])
     return factory, runner, ssh, node_id
+
+
+def test_concurrent_job_creation_allows_only_one_active_job(setup):
+    factory, runner, _ssh, node_id = setup
+    ready = Barrier(2)
+
+    def create():
+        ready.wait(timeout=10)
+        try:
+            return runner.create_job(node_id)
+        except ProvisionError as exc:
+            return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(create) for _ in range(2)]
+        outcomes = [future.result(timeout=20) for future in futures]
+
+    assert sum(isinstance(outcome, int) for outcome in outcomes) == 1
+    assert outcomes.count('provisioning already in progress') == 1
+    with factory() as db:
+        jobs = db.query(ProvisionJob).filter_by(node_id=node_id).all()
+        assert len(jobs) == 1
+        assert jobs[0].state == 'queued'
+
+
+def test_fenced_job_creation_checks_and_persists_generation(setup):
+    from wgoctopus_orch.node_fence import acquire_node_fence
+
+    factory, runner, ssh, node_id = setup
+    fence = acquire_node_fence(factory.kw['bind'], str(node_id), str(uuid4()))
+    with pytest.raises(ProvisionError, match='node fence'):
+        runner.create_job(node_id, fence=replace(fence, generation=fence.generation + 1))
+    with pytest.raises(ProvisionError, match='node fence'):
+        runner.create_job(node_id, fence=replace(fence, node_id='another-node'))
+    with factory() as db:
+        assert db.query(ProvisionJob).filter_by(node_id=node_id).count() == 0
+
+    job_id = runner.create_job(node_id, fence=fence)
+    with factory() as db:
+        job = db.get(ProvisionJob, job_id)
+        assert (job.fence_owner, job.fence_generation) == (fence.owner, fence.generation)
+    with pytest.raises(ProvisionError, match='fenced provisioning jobs are not supported'):
+        asyncio.run(runner.run_job(job_id))
+    assert ssh.commands == []
+
+
+def test_concurrent_fenced_job_creation_commits_one_identity(setup):
+    from wgoctopus_orch.node_fence import acquire_node_fence
+
+    factory, runner, _ssh, node_id = setup
+    fence = acquire_node_fence(factory.kw['bind'], str(node_id), str(uuid4()))
+    ready = Barrier(2)
+
+    def create():
+        ready.wait(timeout=10)
+        try:
+            return runner.create_job(node_id, fence=fence)
+        except ProvisionError as exc:
+            return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda _: create(), range(2)))
+    assert sum(isinstance(outcome, int) for outcome in outcomes) == 1
+    assert outcomes.count('provisioning already in progress') == 1
+    with factory() as db:
+        jobs = db.query(ProvisionJob).filter_by(node_id=node_id).all()
+        assert len(jobs) == 1
+        assert (jobs[0].fence_owner, jobs[0].fence_generation) == (fence.owner, fence.generation)
+
+
+def test_stale_and_current_fence_compete_to_create_job(setup):
+    from wgoctopus_orch.node_fence import acquire_node_fence
+
+    factory, runner, ssh, node_id = setup
+    engine = factory.kw['bind']
+    stale = acquire_node_fence(engine, str(node_id), str(uuid4()))
+    with engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE node_operation_fence SET expires_at = '2000-01-01 00:00:00' WHERE node_id = :node"
+        ), {'node': str(node_id)})
+    current = acquire_node_fence(engine, str(node_id), str(uuid4()))
+    assert current.generation > stale.generation
+    ready = Barrier(2)
+
+    def create(fence):
+        ready.wait(timeout=10)
+        try:
+            return runner.create_job(node_id, fence=fence)
+        except ProvisionError as exc:
+            return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        old_future = pool.submit(create, stale)
+        new_future = pool.submit(create, current)
+        old_result = old_future.result(timeout=20)
+        new_result = new_future.result(timeout=20)
+    assert old_result == 'provisioning node fence is invalid or no longer live'
+    assert isinstance(new_result, int)
+    with factory() as db:
+        jobs = db.query(ProvisionJob).filter_by(node_id=node_id).all()
+        assert len(jobs) == 1
+        assert (jobs[0].fence_owner, jobs[0].fence_generation) == (current.owner, current.generation)
+    assert ssh.commands == []
+
+
+def test_fenced_queued_cancellation_is_single_transition(setup):
+    from wgoctopus_orch.node_fence import acquire_node_fence
+
+    factory, runner, ssh, node_id = setup
+    fence = acquire_node_fence(factory.kw['bind'], str(node_id), str(uuid4()))
+    job_id = runner.create_job(node_id, fence=fence)
+    ready = Barrier(2)
+
+    def cancel():
+        ready.wait(timeout=10)
+        try:
+            runner.cancel_fenced_queued(job_id, fence)
+            return 'cancelled'
+        except ProvisionError as exc:
+            return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: cancel(), range(2)))
+    assert sorted(results) == ['cancelled', 'only queued fenced jobs can be cancelled']
+    with factory() as db:
+        job = db.get(ProvisionJob, job_id)
+        assert job.state == 'cancelled'
+        assert (job.fence_owner, job.fence_generation) == (fence.owner, fence.generation)
+    assert ssh.commands == []
+
+
+def test_fenced_cancellation_rechecks_after_waiting_for_replacement(setup):
+    from wgoctopus_orch.node_fence import acquire_node_fence
+
+    factory, runner, ssh, node_id = setup
+    engine = factory.kw['bind']
+    fence = acquire_node_fence(engine, str(node_id), str(uuid4()))
+    job_id = runner.create_job(node_id, fence=fence)
+    attempting = Event()
+
+    def observe_begin(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement == 'BEGIN IMMEDIATE':
+            attempting.set()
+
+    def cancel():
+        with pytest.raises(ProvisionError, match='node fence'):
+            runner.cancel_fenced_queued(job_id, fence)
+
+    with engine.connect() as connection:
+        connection.exec_driver_sql('BEGIN IMMEDIATE')
+        connection.execute(text(
+            'UPDATE node_operation_fence SET owner = :owner, generation = generation + 1 '
+            'WHERE node_id = :node'
+        ), {'owner': str(uuid4()), 'node': str(node_id)})
+        event.listen(engine, 'before_cursor_execute', observe_begin)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(cancel)
+                assert attempting.wait(timeout=10)
+                connection.commit()
+                future.result(timeout=20)
+        finally:
+            event.remove(engine, 'before_cursor_execute', observe_begin)
+
+    with factory() as db:
+        job = db.get(ProvisionJob, job_id)
+        assert job.state == 'queued'
+        assert (job.fence_owner, job.fence_generation) == (fence.owner, fence.generation)
+    assert ssh.commands == []
+
+
+def test_stale_and_replacement_fences_cannot_cancel_old_job(setup):
+    from wgoctopus_orch.node_fence import acquire_node_fence
+
+    factory, runner, ssh, node_id = setup
+    engine = factory.kw['bind']
+    old = acquire_node_fence(engine, str(node_id), str(uuid4()))
+    job_id = runner.create_job(node_id, fence=old)
+    with engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE node_operation_fence SET expires_at = '2000-01-01 00:00:00' WHERE node_id = :node"
+        ), {'node': str(node_id)})
+    new = acquire_node_fence(engine, str(node_id), str(uuid4()))
+    ready = Barrier(2)
+
+    def cancel(fence):
+        ready.wait(timeout=10)
+        try:
+            runner.cancel_fenced_queued(job_id, fence)
+        except ProvisionError as exc:
+            return str(exc)
+        return 'unexpected success'
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(cancel, (old, new)))
+    assert results == ['provisioning node fence is invalid or no longer live',
+                       'provisioning job fence does not match']
+    with factory() as db:
+        assert db.get(ProvisionJob, job_id).state == 'queued'
+    assert ssh.commands == []
+
+
+def test_fenced_claim_racing_replacement_never_starts(setup):
+    from wgoctopus_orch.node_fence import acquire_node_fence
+
+    factory, runner, ssh, node_id = setup
+    engine = factory.kw['bind']
+    original = acquire_node_fence(engine, str(node_id), str(uuid4()))
+    job_id = runner.create_job(node_id, fence=original)
+    ready = Barrier(2)
+
+    def claim():
+        ready.wait(timeout=10)
+        with pytest.raises(ProvisionError, match='fenced provisioning jobs are not supported'):
+            asyncio.run(runner.run_job(job_id))
+
+    def replace_fence():
+        ready.wait(timeout=10)
+        with engine.begin() as connection:
+            connection.execute(text(
+                "UPDATE node_operation_fence SET expires_at = '2000-01-01 00:00:00' WHERE node_id = :node"
+            ), {'node': str(node_id)})
+        return acquire_node_fence(engine, str(node_id), str(uuid4()))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claim_future = pool.submit(claim)
+        replacement_future = pool.submit(replace_fence)
+        claim_future.result(timeout=20)
+        replacement = replacement_future.result(timeout=20)
+
+    assert replacement.generation > original.generation
+    with factory() as db:
+        job = db.get(ProvisionJob, job_id)
+        assert job.state == 'queued'
+        assert (job.fence_owner, job.fence_generation) == (original.owner, original.generation)
+    assert ssh.commands == []
+
+
+@pytest.mark.parametrize('owner,generation', [
+    ('00000000-0000-0000-0000-000000000001', 1),
+    ('00000000-0000-0000-0000-000000000001', None),
+    (None, 1),
+])
+def test_fenced_job_never_starts_without_full_protocol(setup, owner, generation):
+    factory, runner, ssh, node_id = setup
+    job_id = runner.create_job(node_id)
+    with factory.begin() as db:
+        job = db.get(ProvisionJob, job_id)
+        job.fence_owner = owner
+        job.fence_generation = generation
+
+    with pytest.raises(ProvisionError, match='fenced provisioning jobs are not supported'):
+        asyncio.run(runner.run_job(job_id))
+
+    with factory() as db:
+        assert db.get(ProvisionJob, job_id).state == 'queued'
+    assert ssh.commands == []
+
+
+@pytest.mark.parametrize(('owner', 'generation'), [
+    ('00000000-0000-0000-0000-000000000001', 1),
+    ('00000000-0000-0000-0000-000000000001', None),
+    (None, 1),
+])
+def test_restart_preserves_fenced_running_job(setup, owner, generation):
+    factory, runner, ssh, node_id = setup
+    job_id = runner.create_job(node_id)
+    with factory.begin() as db:
+        job = db.get(ProvisionJob, job_id)
+        job.state = 'running'
+        job.fence_owner = owner
+        job.fence_generation = generation
+
+    runner.recover_interrupted()
+
+    with factory() as db:
+        job = db.get(ProvisionJob, job_id)
+        assert job.state == 'running'
+        assert job.finished_at is None
+    assert ssh.commands == []
+
+
+def test_restart_marks_unfenced_running_job_failed(setup):
+    factory, runner, _, node_id = setup
+    job_id = runner.create_job(node_id)
+    with factory.begin() as db:
+        db.get(ProvisionJob, job_id).state = 'running'
+
+    runner.recover_interrupted()
+
+    with factory() as db:
+        job = db.get(ProvisionJob, job_id)
+        assert job.state == 'failed'
+        assert job.error == 'interrupted by restart'
+        assert job.finished_at is not None
 
 
 def run(runner, node_id, hardening, retry_of_job_id=None):
