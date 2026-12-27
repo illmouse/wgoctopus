@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, synonym
 from sqlalchemy.types import JSON
@@ -535,3 +536,32 @@ class CryptoKey(Base):
     kek_fingerprint: Mapped[str] = mapped_column(String(16), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+
+
+class CoordinatorResource(Base):
+    __tablename__ = "coordinator_resources"
+
+    resource_id: Mapped[str] = mapped_column(String, primary_key=True)
+    next_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+
+
+class CoordinatorTicket(Base):
+    __tablename__ = "coordinator_tickets"
+    __table_args__ = (
+        UniqueConstraint("operation_id", name="uq_coordinator_operation"),
+        UniqueConstraint("attempt_id", name="uq_coordinator_attempt"),
+        UniqueConstraint("resource_id", "sequence", name="uq_coordinator_sequence"),
+        CheckConstraint("state IN ('waiting', 'active', 'cancelled', 'released')",
+                        name="ck_coordinator_ticket_state"),
+        Index("uq_coordinator_active", "resource_id", unique=True,
+              sqlite_where=text("state = 'active'"),
+              postgresql_where=text("state = 'active'")),
+        Index("ix_coordinator_queue", "resource_id", "state", "sequence"),
+    )
+
+    ticket_id: Mapped[str] = mapped_column(String, primary_key=True)
+    resource_id: Mapped[str] = mapped_column(ForeignKey("coordinator_resources.resource_id"), nullable=False)
+    operation_id: Mapped[str] = mapped_column(String, nullable=False)
+    attempt_id: Mapped[str] = mapped_column(String, nullable=False)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False)

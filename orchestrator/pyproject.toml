@@ -11,6 +11,8 @@ dependencies = ["sqlalchemy>=2", "alembic", "cryptography", "jsonschema", "async
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio", "ruff"]
 
+postgresql = ["psycopg2-binary>=2.9"]
+
 [project.scripts]
 wgoctopus-orch = "wgoctopus_orch.__main__:main"
 
