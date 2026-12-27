@@ -78,16 +78,16 @@ async-owner-only `guard.claim()` cannot be called from the worker.
 This guard is not a complete integration: low-level claim, release and
 reconciliation remain callable without it. All manager paths must use the same
 process-local guard and one event loop; multiple processes need external fencing.
-The real callback and manager integration belong to #23. Do not infer cleanup
+The operation manager integration is described below. Do not infer cleanup
 from a released ticket or use this interface alone as a production safety
 guarantee.
 
 SQLite fake-manager tests persist exact operation identity and cleanup
 confirmation alongside release in one transaction, then re-read both in a fresh
 session after lost acknowledgement and simulated restart. This models durable
-evidence only: actual task completion and cleanup, real manager integration,
-multi-process fencing, and PostgreSQL recovery integration remain unverified
-and belong to the separate #23 integration.
+evidence only. Manager tests separately cover actual local task completion
+and cleanup with FIFO integration. Multi-process fencing and PostgreSQL
+recovery integration remain outside the supported scope.
 
 ## Operation manager status and retention
 
