@@ -65,6 +65,58 @@ async def blocked(guard, factory, waiter):
         await guard.run_transaction(factory, waiter.resource_id, lambda s: c.claim(s, waiter))
 
 
+def test_guarded_worker_atomic_release_and_claim(store):
+    engine, factory = store
+    owner, waiter = prepare(factory)
+    manager = DurableManager(factory, owner)
+    entered, proceed = Event(), Event()
+    saved = []
+    original_commit = engine.dialect.do_commit
+
+    def delayed_commit(connection):
+        entered.set()
+        assert proceed.wait(5)
+        original_commit(connection)
+
+    async def exercise():
+        guard = c.manager_guard(owner.resource_id)
+        assert await guard.reconcile(lambda _: asyncio.sleep(0, result=True))
+
+        def finish(session, operations):
+            saved.append(operations)
+            assert operations.release()
+            for table in ('fake_operation', 'fake_cleanup'):
+                session.execute(text(f'INSERT INTO {table} VALUES '
+                                     '(:resource_id, :ticket_id, :operation_id, :attempt_id, 1)'),
+                                vars(owner))
+
+        engine.dialect.do_commit = delayed_commit
+        try:
+            task = asyncio.create_task(guard.run_guarded_transaction(factory, owner, finish))
+            assert await asyncio.to_thread(entered.wait, 5)
+            competing = asyncio.create_task(guard.run_guarded_transaction(
+                factory, waiter, lambda session, operations: operations.claim()))
+            await asyncio.sleep(0.02)
+            assert not competing.done()
+            proceed.set()
+            await task
+            assert (await competing).acquired
+        finally:
+            proceed.set()
+            engine.dialect.do_commit = original_commit
+        with pytest.raises(RuntimeError, match='no longer active'):
+            saved[0].release()
+        with pytest.raises(ValueError, match='another resource'):
+            await guard.run_guarded_transaction(factory, replace(owner, resource_id='other'), finish)
+        with pytest.raises(c.AlreadyActive):
+            await guard.run_guarded_transaction(factory, waiter, lambda session, ops: ops.claim())
+        with pytest.raises(c.IndeterminateResource):
+            await guard.run_guarded_transaction(factory, waiter, lambda session, ops: ops.claim())
+
+    asyncio.run(exercise())
+    assert asyncio.run(manager.safe(owner.resource_id))
+
+
 def test_atomic_release_rollback(store):
     _, factory = store
     owner, waiter = prepare(factory)
@@ -74,12 +126,15 @@ def test_atomic_release_rollback(store):
         guard = c.ManagerGuard(owner.resource_id)
         assert await guard.reconcile(lambda _: asyncio.sleep(0, result=True))
 
-        def fail(session):
-            manager.finish(session)
+        def fail(session, operations):
+            assert operations.release()
+            session.execute(text('INSERT INTO fake_operation VALUES '
+                                 '(:resource_id, :ticket_id, :operation_id, :attempt_id, 1)'),
+                            vars(owner))
             raise RuntimeError('after writes')
 
         with pytest.raises(RuntimeError, match='after writes'):
-            await guard.run_transaction(factory, owner.resource_id, fail)
+            await guard.run_guarded_transaction(factory, owner, fail)
         assert not await guard.reconcile(manager.safe)
         await blocked(guard, factory, waiter)
 

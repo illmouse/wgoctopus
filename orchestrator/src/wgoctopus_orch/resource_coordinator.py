@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import dataclass
 from enum import Enum
+from threading import get_ident
 from typing import Awaitable, Callable, Protocol
 
 from sqlalchemy import select, text
@@ -198,6 +199,36 @@ class AlreadyActive(RuntimeError):
     """An active ticket cannot be treated as permission to launch again."""
 
 
+class GuardedTransaction:
+    """Worker-local operations bound to one session and identity."""
+
+    def __init__(self, session: Session, identity: Identity):
+        self._session = session
+        self._identity = identity
+        self._thread = get_ident()
+        self._active = True
+
+    def _validate(self):
+        if not self._active or get_ident() != self._thread:
+            raise RuntimeError("guarded transaction is no longer active in this thread")
+
+    def claim(self) -> ClaimResult:
+        self._validate()
+        return _guarded_claim(self._session, self._identity)
+
+    def release(self) -> bool:
+        self._validate()
+        return release(self._session, self._identity)
+
+
+def _guarded_claim(session: Session, identity: Identity) -> ClaimResult:
+    _lock(session, identity.resource_id)
+    ticket = _ticket(session, identity)
+    if ticket is not None and ticket.state == "active":
+        raise AlreadyActive(identity.ticket_id)
+    return claim(session, identity)
+
+
 class ManagerGuard:
     """Process-wide, per-resource guard around a caller-owned transaction.
 
@@ -240,7 +271,7 @@ class ManagerGuard:
             self._owner = None
             self._lock.release()
 
-    async def run_transaction(self, session_factory, resource_id: str, callback):
+    async def run_transaction(self, session_factory, resource_id: str, callback, *, _identity=None):
         """Run a short synchronous callback(session) and commit in one worker.
 
         The callback must only touch this resource and must not manage or retain
@@ -261,6 +292,8 @@ class ManagerGuard:
                     raise
 
         async with self:
+            if _identity is not None:
+                self._check(_identity)
             self._used = True
             task = asyncio.create_task(asyncio.to_thread(transaction))
             cancelled = False
@@ -273,13 +306,34 @@ class ManagerGuard:
                     if not cancelled:
                         raise
                     break
-            if cancelled:
-                if not task.cancelled():
-                    task.exception()
+            if cancelled and not task.cancelled() and task.exception() is not None:
                 raise asyncio.CancelledError
             result = task.result()
             self.committed()
-            return result
+        if cancelled:
+            raise asyncio.CancelledError
+        return result
+
+    async def run_guarded_transaction(self, session_factory, identity: Identity, callback):
+        """Run callback(session, operations) and commit under the guard.
+
+        Operations are bound to identity. Do not retain or share the session or
+        operations, manage the transaction, or write for another resource.
+        Cancellation waits for the worker and may follow a commit.
+        """
+        if identity.resource_id != self.resource_id:
+            raise ValueError("identity belongs to another resource")
+
+        def guarded_callback(session):
+            operations = GuardedTransaction(session, identity)
+            try:
+                return callback(session, operations)
+            finally:
+                operations._active = False
+
+        return await self.run_transaction(
+            session_factory, identity.resource_id, guarded_callback, _identity=identity
+        )
 
     def _check(self, identity: Identity):
         if self._owner is None or self._owner is not asyncio.current_task() or self._committed:
@@ -290,11 +344,7 @@ class ManagerGuard:
 
     def claim(self, session: Session, identity: Identity) -> ClaimResult:
         self._check(identity)
-        _lock(session, identity.resource_id)
-        ticket = _ticket(session, identity)
-        if ticket is not None and ticket.state == "active":
-            raise AlreadyActive(identity.ticket_id)
-        return claim(session, identity)
+        return _guarded_claim(session, identity)
 
     def release(self, session: Session, identity: Identity) -> bool:
         self._check(identity)

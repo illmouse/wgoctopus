@@ -684,8 +684,7 @@ def test_run_transaction_sqlite_lock_heartbeat_and_repeated_cancel(tmp_path):
             blocker.rollback()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            with pytest.raises(c.IndeterminateResource):
-                await waiter
+            assert await waiter is None
         assert entered.is_set()
         with factory() as session:
             assert session.get(CoordinatorTicket, ticket.ticket_id) is not None

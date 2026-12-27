@@ -88,3 +88,98 @@ session after lost acknowledgement and simulated restart. This models durable
 evidence only: actual task completion and cleanup, real manager integration,
 multi-process fencing, and PostgreSQL recovery integration remain unverified
 and belong to the separate #23 integration.
+
+## Operation manager status and retention
+
+The operation manager is not yet wired into application startup or shutdown.
+A future integration must establish exclusive ownership before recovery: one
+manager on one event loop, with no other process using the same database. The
+current code does not enforce that ownership across processes. Do not start a
+second manager against a live one or use recovery as a liveness check.
+
+After the previous manager has stopped, recovery cancels waiting operations,
+marks active operations interrupted with an unknown outcome, and releases their
+local tickets without replaying work. It does not prove remote work has stopped.
+Executors must prevent external overlap; the shared remote flock and its SSH
+failure semantics belong to #21. A database error or uncertain commit during
+a FIFO mutation quarantines the affected resource until safe reconciliation.
+
+Operation and coordinator records have no automatic retention policy yet. They
+can grow indefinitely. Do not manually delete active or waiting tickets,
+interrupted operations, or their associated records to clear quarantine. A
+coordinated garbage collection policy is tracked separately in #22.
+
+### OperationManager public contract
+
+Before admitting work, establish exclusive process ownership and call
+`recover_pending(resource_ids)` with all new resource IDs, or call
+`recover_resource(id)` before first use. `recover_pending` also recovers all
+persisted resource IDs, including those without outstanding tickets. Recovery
+must never run concurrently with a live manager for those resources.
+
+`register` creates a durable queued operation, `start` attempts one claim and
+returns its claim result, `cancel` requests cancellation, and `wait` returns a
+terminal result. A failed claim can be retried after the blocker finishes.
+`wait` shields a local task from caller cancellation and reads the durable terminal
+state; it raises `LookupError` for a mismatched identity or a nonterminal attempt
+without a local task, and propagates task/finalization failures. `status` reports
+only local task liveness (`LIVE`, `FINISHED`, or `UNKNOWN`), not durable state;
+completed entries may be evicted. `cancel` returns whether it cancelled a waiting
+ticket, notified the executor or repaired intent, not whether execution has stopped;
+executors can suppress cancellation and return normally. Use `wait` for the outcome.
+
+`OperationResult` carries `state`, `result`, and `error`; results must be JSON
+serializable, otherwise the operation fails with a serialization error. A cancelled
+operation has no successful result. `shutdown` rejects new work and waits for local cleanup; FIFO write failures
+quarantine the resource and may make shutdown fail. A lost FIFO commit acknowledgement
+requires recovery after the previous owner has stopped; never blindly relaunch.
+
+Executors must ensure cleanup completes before returning or propagating
+`CancelledError`, including self-cancellation or further cancellation during
+asynchronous cleanup. The manager cannot distinguish abandoned cleanup from
+completed cleanup. If that contract cannot be met, do not use this manager to
+protect the resource. Remote work requires separate fencing.
+
+### Cooperative cancellation (#23)
+
+Every call to `await manager.start(identity, executor)` requires an executor
+that accepts one positional `AttemptContext` and returns an awaitable. The
+context carries the full `ctx.identity`. There is no zero-argument fallback
+or mode flag. Cancellation and shutdown signal the context without injecting
+exceptions into running work. If cancellation wins before executor entry,
+the manager skips invocation and finalizes an acquired ticket as cancelled.
+
+```python
+async def executor(ctx):
+    generation = await ctx.wait_cancel()
+    while not await try_stop():
+        generation = await ctx.wait_cancel(after=generation)
+    ctx.acknowledge_cancel()
+    await cleanup()
+    raise asyncio.CancelledError
+```
+
+On the owning loop, `ctx.cancel_requested` stays true after the first request.
+Each explicit `cancel(identity)` before acknowledgement advances the generation;
+shutdown also requests cancellation. A waiter sees the latest generation even
+if several requests arrived before it waited. There is no timer or forced stop.
+Acknowledgement returns true once, only after a request, and stops further
+notifications. It is not proof of completion. Return normally for success,
+raise an ordinary error for failure or propagate cancellation after cleanup.
+An unresponsive executor can keep shutdown waiting indefinitely.
+
+`manager.cancellation_status(identity)` is a synchronous local snapshot or
+`None` for an unknown/evicted attempt. `requests` counts notifications,
+`acknowledged` records executor acceptance, and `durable` means the manager
+confirmed `cancelling`, not that this is still the current database state.
+These observations do not survive restart or replace FIFO `status` or `wait`.
+
+Local signaling precedes database I/O. For a known started attempt the guard
+serializes an intent-only transaction: neither `running` nor `cancelling`
+changes FIFO ownership. On a database error the caller can retry even after
+acknowledgement. A fresh transaction checks the exact active ticket and attempt,
+repairs `running -> cancelling` or confirms an earlier commit. Finalization may
+win instead; it accepts either state and commits the actual terminal outcome
+and ticket release together only after the executor exits. No retry relaunches
+work or overwrites a terminal result. Uncertain FIFO mutations (including
+queued cancellation, claim and release) still quarantine the resource.
