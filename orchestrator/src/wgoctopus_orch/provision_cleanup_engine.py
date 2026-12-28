@@ -37,7 +37,7 @@ def dispatch(request):
     if not isinstance(request, dict) or set(request) != expected:
         raise ValueError('invalid request')
     action = request['operation']
-    if action not in ('prepare', 'apply', 'status', 'rollback'):
+    if action not in ('prepare', 'apply', 'status', 'rollback', 'apply_exact'):
         raise ValueError('invalid operation')
     intent = request['intent_id']
     if not isinstance(intent, str) or str(uuid.UUID(intent)) != intent:
@@ -71,6 +71,8 @@ def dispatch(request):
     if request['intent_digest'] != _hash(_canonical(identity)):
         raise ValueError('intent digest mismatch')
     path, state = _resolve(context, connection)
+    if action == 'apply_exact':
+        return {'status': core._apply_exact(path, keys, *images)}
     account = 'i' + _hash(intent.encode())[:31]
     if action == 'status':
         with core._target_lock(path):

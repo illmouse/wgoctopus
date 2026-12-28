@@ -7,9 +7,11 @@
 __pycache__/
 *.py[cod]
 .venv/
+.venv312/
 orchestrator/.venv/
 orchestrator/.dev/
 venv/
+venv312/
 orchestrator/**/__pycache__/
 .pytest_cache/
 *.egg-info/

@@ -7,7 +7,7 @@ Terminal rows must be retained until safe GC is implemented separately. FIFO
 is the order of committed enqueues serialized per resource.
 
 Start a fresh session with `begin(session)` before SQL or manager writes.
-SQLite uses `BEGIN IMMEDIATE`; PostgreSQL locks the resource row. Lock in order
+SQLite uses `BEGIN IMMEDIATE`. Lock in order
 resource, ticket, operation. The caller commits or rolls back. Registration and
 enqueue, claim and transition to running, and waiting cancellation and manager
 cancellation must each share one transaction. Launch nothing before a known
@@ -30,7 +30,8 @@ not permission to launch a second task. Manager integration must reconcile task
 identity and ownership. Restart recovery, periodic scans, remote fencing and
 GC are outside this module.
 
-PostgreSQL tests require an explicitly configured `WGOCTOPUS_TEST_POSTGRES_URL`
+Only SQLite is supported. Optional PostgreSQL tests do not imply deployment
+support. They require an explicitly configured `WGOCTOPUS_TEST_POSTGRES_URL`
 pointing to a dedicated local test database whose name begins with `test_`.
 Only localhost TCP addresses are accepted and URL query options are rejected.
 Each test creates and drops its own randomly named schema; the test user needs
@@ -77,7 +78,7 @@ async-owner-only `guard.claim()` cannot be called from the worker.
 
 This guard is not a complete integration: low-level claim, release and
 reconciliation remain callable without it. All manager paths must use the same
-process-local guard and one event loop; multiple processes need external fencing.
+process-local guard and one event loop.
 The operation manager integration is described below. Do not infer cleanup
 from a released ticket or use this interface alone as a production safety
 guarantee.
@@ -92,14 +93,14 @@ recovery integration remain outside the supported scope.
 ## Operation manager status and retention
 
 The operation manager is not yet wired into application startup or shutdown.
-A future integration must establish exclusive ownership before recovery: one
-manager on one event loop, with no other process using the same database. The
-current code does not enforce that ownership across processes. Do not start a
-second manager against a live one or use recovery as a liveness check.
+Recovery assumes the [single-instance deployment](architecture.md#storage-and-recovery):
+one manager on one event loop after the previous instance has stopped. Detecting
+or excluding another instance is outside the contract. Recovery is not a
+liveness check.
 
 After the previous manager has stopped, recovery cancels waiting operations,
 marks active operations interrupted with an unknown outcome, and releases their
-local tickets without replaying work. It does not prove remote work has stopped.
+local tickets without replaying work. This neither proves remote work has stopped nor indicates SQLite corruption.
 Executors must prevent external overlap; the shared remote flock and its SSH
 failure semantics belong to #21. A database error or uncertain commit during
 a FIFO mutation quarantines the affected resource until safe reconciliation.
@@ -111,7 +112,7 @@ coordinated garbage collection policy is tracked separately in #22.
 
 ### OperationManager public contract
 
-Before admitting work, establish exclusive process ownership and call
+Before admitting work, call
 `recover_pending(resource_ids)` with all new resource IDs, or call
 `recover_resource(id)` before first use. `recover_pending` also recovers all
 persisted resource IDs, including those without outstanding tickets. Recovery
@@ -183,3 +184,13 @@ win instead; it accepts either state and commits the actual terminal outcome
 and ticket release together only after the executor exits. No retry relaunches
 work or overwrites a terminal result. Uncertain FIFO mutations (including
 queued cancellation, claim and release) still quarantine the resource.
+
+### Remote lock helper status
+
+Provisioning and SSH key rotation acquire the same root-owned
+`/run/lock/wgoctopus-operation.lock` through a dedicated SSH channel before
+remote changes. Provisioning retains the original connection across the
+management handoff until remote work finishes. Acquisition waits up to 120
+seconds; failure prevents the operation from proceeding. The lock is
+cooperative and does not fence commands or services that outlive the holder
+channel: an SSH disconnect does not prove remote work has stopped.

@@ -115,16 +115,16 @@ def test_management_rejects_none_auth(monkeypatch, approved_ssh_node):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('cancelled', [False, True])
-async def test_management_closes_connection_on_command_failure(monkeypatch, cancelled, approved_ssh_node):
+@pytest.mark.parametrize('status', [1, None, 'cancelled'])
+async def test_management_closes_connection_on_command_failure(monkeypatch, status, approved_ssh_node):
     from unittest.mock import AsyncMock, Mock
 
     key = asyncssh.generate_private_key('ssh-ed25519')
     conn = SimpleNamespace(close=Mock(), wait_closed=AsyncMock(), run=AsyncMock())
-    if cancelled:
+    if status == 'cancelled':
         conn.run.side_effect = asyncio.CancelledError()
     else:
-        conn.run.return_value = SimpleNamespace(exit_status=1)
+        conn.run.return_value = SimpleNamespace(exit_status=status)
     monkeypatch.setattr(asyncssh, 'connect', AsyncMock(return_value=conn))
     node = SimpleNamespace(ssh_host='127.0.0.1', ssh_port=22, ssh_user='manager',
                            ssh_private_key_enc=key.export_private_key())
@@ -132,7 +132,7 @@ async def test_management_closes_connection_on_command_failure(monkeypatch, canc
     factory, node = approved_ssh_node(node, host_key)
     identity = provision.ssh_identity.load_approved_identity(factory, node)
     executor = provision.SshExecutor(None, crypto=SimpleNamespace(decrypt=lambda value: value), session_factory=factory, identity=identity)
-    with pytest.raises(asyncio.CancelledError if cancelled else provision.ProvisionError):
+    with pytest.raises(asyncio.CancelledError if status == 'cancelled' else provision.ProvisionError):
         await executor.verify_management(node, SimpleNamespace(ssh_connect_timeout=5))
     conn.close.assert_called_once_with()
     conn.wait_closed.assert_awaited_once_with()

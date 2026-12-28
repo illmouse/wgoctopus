@@ -5,7 +5,7 @@ import re
 import shlex
 from pathlib import Path
 
-from .provision import ProvisionError, Step
+from .provision import ProvisionError, Step, _await_cleanup
 from .provision_addresses import addresses, hop_network
 
 AGENT_DIR = "/etc/wgoctopus"
@@ -78,6 +78,29 @@ async def docker(ctx):
     ctx.log("docker installed")
 
 
+async def _ensure_management_sudo(ctx):
+    ex = ctx.executor
+    sudo = await ex.run("command -v sudo >/dev/null", check=False)
+    if sudo.rc:
+        if ex.use_sudo or ctx.extra.get("distro") not in {"debian", "ubuntu"}:
+            raise ProvisionError("sudo is required for the management account; install sudo before provisioning")
+        ctx.log("installing sudo for management account")
+        try:
+            await ex.run(sh("export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; "
+                            "apt-get install -y -qq sudo"), timeout=600)
+        except TimeoutError as exc:
+            raise ProvisionError(
+                "sudo installation timed out; the remote command outcome is unknown. "
+                "Before retry, check whether apt/dpkg is still running and inspect the package state"
+            ) from exc
+        except ProvisionError as exc:
+            raise ProvisionError(f"sudo installation failed before management account creation: {exc}") from exc
+    ready = await ex.run("command -v sudo >/dev/null && command -v visudo >/dev/null && "
+                         "test -d /etc/sudoers.d", check=False)
+    if ready.rc:
+        raise ProvisionError("sudo, visudo and /etc/sudoers.d are required before management account creation")
+
+
 async def mgmt_user(ctx):
     name = ctx.options.get("mgmt_user", "wgoctopus")
     if name == "root" or not name.replace("-", "").replace("_", "").isalnum() or len(name) > 32:
@@ -87,16 +110,37 @@ async def mgmt_user(ctx):
         raise ProvisionError("durable pending management identity is required")
     private_key, pub = candidate_keys
     ctx.secrets.append(private_key)
+    await _ensure_management_sudo(ctx)
+    # Existing accounts do not require a new password.
+    available = await ctx.executor.run(
+        f"getent passwd {shlex.quote(name)} >/dev/null || command -v openssl >/dev/null", check=False)
+    if available.rc:
+        if ctx.extra.get("distro") not in {"debian", "ubuntu"}:
+            raise ProvisionError("openssl is required to create the management account")
+        ctx.log("installing openssl for management account creation")
+        await ctx.executor.run(sh("export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; "
+                                  "apt-get install -y -qq openssl"), timeout=600)
     await _install_user(ctx, name, restricted_authorized_keys(pub, ctx.node.agent_port))
-    verifier = getattr(ctx.executor, "verify_management", None)
+    verifier = getattr(ctx.executor, "open_verified_management", None) or getattr(ctx.executor, "verify_management", None)
     if not callable(verifier) or not callable(ctx.commit_handoff) or not callable(ctx.crypto_encrypt):
         raise ProvisionError("management SSH verification and durable handoff are required")
     from types import SimpleNamespace
     candidate = SimpleNamespace(**vars(ctx.node))
     candidate.ssh_user = name
     candidate.ssh_private_key_enc = ctx.crypto_encrypt(private_key)
-    await verifier(candidate, ctx.settings)
-    ctx.commit_handoff(name, private_key, pub)
+    candidate.ssh_public_key = pub
+    management = await verifier(candidate, ctx.settings)
+    try:
+        ctx.commit_handoff(name, private_key, pub)
+    except BaseException:
+        if management is not None:
+            await _await_cleanup(management.close())
+        raise
+    if management is not None:
+        ctx.executor = management
+        if ctx.cleanup_transport is not None:
+            ctx.cleanup_transport.executor = management
+    ctx.extra["management_handoff_confirmed"] = True
     ctx.extra["ssh_private_key"] = private_key
     ctx.log(f"management user {name} verified; bootstrap cleanup pending")
 
@@ -122,8 +166,7 @@ async def fail2ban(ctx):
         ctx.log("fail2ban hardening disabled")
         return "skipped"
     if ctx.extra.get("distro") not in {"debian", "ubuntu"}:
-        ctx.log("fail2ban hardening skipped: unsupported distribution")
-        return "skipped"
+        raise ProvisionError("fail2ban hardening unavailable: unsupported distribution")
     ex = ctx.executor
     await ex.run("DEBIAN_FRONTEND=noninteractive apt-get update", timeout=600)
     await ex.run("DEBIAN_FRONTEND=noninteractive apt-get install -y python3-systemd", timeout=600)
@@ -138,51 +181,47 @@ async def fail2ban(ctx):
         "if [ $attempt -lt 5 ]; then sleep 1; fi; done; "
         "echo 'fail2ban server did not become ready for reload' >&2; exit 1"), check=False, timeout=30)
     if ready.rc:
-        raise ProvisionError(f"fail2ban startup failed: {(ready.err or ready.out)[-500:]}")
+        raise ProvisionError(f"fail2ban startup failed: {(ready.err or ready.out)}")
     await ex.run("systemctl reload fail2ban", timeout=30)
     result = await ex.run(sh("for attempt in 1 2 3 4 5; do "
         "if systemctl is-active --quiet fail2ban && fail2ban-client status sshd; then exit 0; fi; "
         "if [ $attempt -lt 5 ]; then sleep 1; fi; done; "
         "echo 'fail2ban sshd jail not ready after reload' >&2; exit 1"), check=False, timeout=30)
     if result.rc:
-        raise ProvisionError(f"fail2ban sshd jail verification failed: {(result.err or result.out)[-500:]}")
+        raise ProvisionError(f"fail2ban sshd jail verification failed: {(result.err or result.out)}")
     ctx.log("fail2ban sshd jail active")
 
 
 async def harden(ctx):
-    """Retire a confirmed bootstrap key or fail closed without a transport."""
+    """Disable root SSH after a confirmed management handoff."""
     if ctx.options.get("harden") is not True:
         ctx.log("security hardening disabled")
         return "skipped"
-    transport = getattr(ctx, "cleanup_transport", None)
-    if transport is not None:
-        from .provision_cleanup_transaction import retire_bootstrap_key
-        await retire_bootstrap_key(transport, ctx.node.id, harden=True)
-        ctx.log("bootstrap key retirement completed")
-        return
-    bootstrap_user = getattr(ctx.executor, "bootstrap_user", None)
-    if bootstrap_user:
-        helper = Path(__file__).with_name("provision_cleanup_inspect.py").read_text()
-        try:
-            await ctx.executor.run(f"python3 -c {shlex.quote(helper)} {shlex.quote(bootstrap_user)}")
-        except Exception as exc:
-            raise ProvisionError("bootstrap authorized_keys inspection refused; manual action required") from exc
-        ctx.log("bootstrap authorized_keys inspected; automatic retirement remains unavailable")
-    raise ProvisionError("bootstrap cleanup pending; safe journaled retirement is not yet available")
+    if not ctx.extra.get("management_handoff_confirmed"):
+        raise ProvisionError("confirmed management handoff is required")
+    verifier = getattr(ctx.executor, "verify_management", None)
+    if not callable(verifier):
+        raise ProvisionError("management SSH verification unavailable")
+    await verifier(ctx.node, ctx.settings)
+    await _harden_sshd(ctx, ctx.node.ssh_user, "PermitRootLogin no\n")
+    ctx.log("root SSH login disabled")
 
 
 async def _harden_sshd(ctx, user, config):
     ex = ctx.executor
     if user == "root" or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", user):
         raise ProvisionError("invalid mgmt_user")
+    validator = 'import os, stat, sys\ntry:\n fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)\n st = os.fstat(fd)\n if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 or any(x.startswith("system.posix_acl_") for x in os.listxattr(fd)) or os.read(fd, 1024) != b"PermitRootLogin no\\n": sys.exit(1)\nexcept OSError: sys.exit(1)'
+    validate = f"python3 -c {shlex.quote(validator)}"
+    policy_check = f"if [ -e /etc/ssh/wgoctopus-hardening.conf ] || [ -L /etc/ssh/wgoctopus-hardening.conf ]; then {validate} /etc/ssh/wgoctopus-hardening.conf || exit 1; fi"
+    if (await ex.run(sh(policy_check), check=False)).rc:
+        raise ProvisionError("existing SSH hardening policy conflicts or is untrusted; refusing to overwrite")
     backup = (await ex.run(sh("umask 077; mktemp -d /tmp/wgoctopus-sshd.XXXXXXXXXX"))).out.strip()
     if not re.fullmatch(r"/tmp/wgoctopus-sshd\.[A-Za-z0-9]+", backup):
         raise ProvisionError("could not create SSH configuration backup")
     policy = "/etc/ssh/wgoctopus-hardening.conf"
-    legacy = "/etc/ssh/sshd_config.d/99-wgoctopus-hardening.conf"
     await ex.run(sh(f"cp -p /etc/ssh/sshd_config {backup}/main; "
-                    f"if [ -e {policy} ]; then cp -p {policy} {backup}/policy; fi; "
-                    f"if [ -e {legacy} ]; then cp -p {legacy} {backup}/legacy; fi"))
+                    f"if [ -e {policy} ]; then cp -p {policy} {backup}/policy; fi"))
     try:
         script = r'''
 main=/etc/ssh/sshd_config
@@ -190,11 +229,18 @@ tmp=$(mktemp /etc/ssh/.wgoctopus-config.XXXXXXXXXX)
 trap 'rm -f "$tmp"' EXIT
 printf '%s\n' 'Include /etc/ssh/wgoctopus-hardening.conf' > "$tmp"
 awk 'tolower($1) == "include" && $2 == "/etc/ssh/wgoctopus-hardening.conf" && NF == 2 { next } { print }' "$main" >> "$tmp"
-cat > /etc/ssh/wgoctopus-hardening.conf
-chmod 0644 /etc/ssh/wgoctopus-hardening.conf
+policy=/etc/ssh/wgoctopus-hardening.conf
+policy_tmp=$(mktemp /etc/ssh/.wgoctopus-policy.XXXXXXXXXX)
+printf '%s\n' "$policy_tmp" > BACKUP/policy_tmp
+cat > "$policy_tmp"
+chmod 0644 "$policy_tmp"
+if ! ln "$policy_tmp" "$policy" 2>/dev/null; then
+    :
+fi
+VALIDATE_POLICY "$policy" || exit 1
 cat "$tmp" > "$main"
-rm -f /etc/ssh/sshd_config.d/99-wgoctopus-hardening.conf
 '''
+        script = script.replace("VALIDATE_POLICY", validate).replace("BACKUP", backup)
         await ex.run(sh(script), stdin=config.encode())
         if (await ex.run("sshd -t", check=False)).rc:
             raise ProvisionError("sshd configuration validation failed")
@@ -209,16 +255,8 @@ rm -f /etc/ssh/sshd_config.d/99-wgoctopus-hardening.conf
         context = f"user={user},host={address},addr={address},laddr={local_address},lport={local_port}"
         result = await ex.run(f"sshd -T -C {shlex.quote(context)}", check=False)
         effective = dict(line.split(None, 1) for line in result.out.splitlines() if len(line.split(None, 1)) == 2)
-        expected = {"permitrootlogin": "no", "passwordauthentication": "no",
-                    "kbdinteractiveauthentication": "no", "pubkeyauthentication": "yes",
-                    "allowtcpforwarding": "local", "x11forwarding": "no",
-                    "maxauthtries": "3", "logingracetime": "30"}
-        if result.rc or any(effective.get(key) != value for key, value in expected.items()):
+        if result.rc or effective.get("permitrootlogin") != "no":
             raise ProvisionError("sshd effective configuration does not match hardening policy")
-        allowusers = [entry for line in result.out.splitlines()
-                      if line.startswith("allowusers ") for entry in line.split()[1:]]
-        if set(allowusers) != {user}:
-            raise ProvisionError("sshd effective AllowUsers differs from management user")
         root_context = context.replace(f"user={user},", "user=root,", 1)
         root_result = await ex.run(f"sshd -T -C {shlex.quote(root_context)}", check=False)
         if root_result.rc or "permitrootlogin no" not in root_result.out.splitlines():
@@ -230,22 +268,30 @@ rm -f /etc/ssh/sshd_config.d/99-wgoctopus-hardening.conf
         original_user = ctx.node.ssh_user
         ctx.node.ssh_user = user
         try:
-            await verifier(ctx.node, ctx.settings)
+            for attempt in range(5):
+                try:
+                    await verifier(ctx.node, ctx.settings)
+                    break
+                except ConnectionRefusedError:
+                    if attempt == 4:
+                        raise
+                    await asyncio.sleep(0.5)
         finally:
             ctx.node.ssh_user = original_user
     except BaseException:
-        rollback = (f"cp -p {backup}/main /etc/ssh/sshd_config; "
-                    f"if [ -f {backup}/policy ]; then cp -p {backup}/policy {policy}; "
-                    f"else rm -f {policy}; fi; "
-                    f"if [ -f {backup}/legacy ]; then cp -p {backup}/legacy {legacy}; "
-                    f"else rm -f {legacy}; fi; "
-                    "systemctl reload ssh 2>/dev/null || systemctl reload sshd")
+        rollback = (f"changed=0; if ! cmp -s {backup}/main /etc/ssh/sshd_config; then "
+                    f"cp -p {backup}/main /etc/ssh/sshd_config; changed=1; fi; "
+                    f"if [ -f {backup}/policy_tmp ]; then IFS= read -r tmp < {backup}/policy_tmp; "
+                    f"if [ -e \"$tmp\" ] && [ {policy} -ef \"$tmp\" ]; then rm -f {policy}; changed=1; fi; "
+                    "rm -f -- \"$tmp\"; fi; "
+                    "if [ \"$changed\" = 1 ]; then systemctl reload ssh 2>/dev/null || systemctl reload sshd; fi")
         try:
-            await asyncio.shield(ex.run(sh(rollback)))
+            await _await_cleanup(ex.run(sh(rollback)))
         except Exception as error:
             raise ProvisionError(f"SSH rollback failed; backup retained at {backup}: {error}") from error
         raise
-    await ex.run(sh(f"rm -f {backup}/main {backup}/policy {backup}/legacy; rmdir {backup}"))
+    await ex.run(sh(f"if [ -f {backup}/policy_tmp ]; then IFS= read -r tmp < {backup}/policy_tmp; rm -f -- \"$tmp\"; fi; "
+                    f"rm -f {backup}/main {backup}/policy {backup}/policy_tmp; rmdir {backup}"))
 
 
 async def _install_user(ctx, name, line):
@@ -253,7 +299,6 @@ async def _install_user(ctx, name, line):
     q = shlex.quote(name)
     helper = Path(__file__).with_name("provision_key_install.py").read_text()
     await ex.run(f"python3 -c {shlex.quote(helper)} {q}", stdin=line.encode())
-    await ex.run(sh(_sudoers_install_script(name)))
 
 
 def _sudoers_install_script(name, directory="/etc/sudoers.d"):
@@ -264,8 +309,10 @@ def _sudoers_install_script(name, directory="/etc/sudoers.d"):
     return (
         f"tmp=$(mktemp {template}); trap 'rm -f -- \"$tmp\"' EXIT HUP INT TERM; "
         f"printf '%s\n' {policy} > \"$tmp\"; chmod 0440 \"$tmp\"; "
-        f"visudo -cf \"$tmp\"; ln -T -- \"$tmp\" {destination} || "
-        "{ echo 'sudoers collision; inspect the existing policy and resolve it manually' >&2; exit 1; }"
+        f"visudo -cf \"$tmp\"; if ! ln -T -- \"$tmp\" {destination} 2>/dev/null; then "
+        f"[ ! -L {destination} ] && [ -f {destination} ] && cmp -s \"$tmp\" {destination} && "
+        f"[ \"$(stat -c '%u:%g:%a' {destination})\" = '0:0:440' ] && visudo -cf {destination} || "
+        "{ echo 'sudoers collision; inspect the existing policy and resolve it manually' >&2; exit 1; }; fi"
     )
 
 
@@ -403,7 +450,7 @@ async def wait_healthy(ctx):
     raise ProvisionError("agent did not become healthy")
 
 
-STEPS = [Step("detect", detect), Step("addresses", addresses), Step("hop network", hop_network), Step("packages", packages), Step("docker", docker),
-         Step("management user", mgmt_user), Step("host security", harden), Step("fail2ban", fail2ban),
+STEPS = [Step("detect", detect), Step("management user", mgmt_user), Step("addresses", addresses), Step("hop network", hop_network), Step("packages", packages), Step("docker", docker),
+         Step("host security", harden), Step("fail2ban", fail2ban),
          Step("agent token", token), Step("node key", pull_key),
          Step("agent image", image), Step("agent container", run_agent), Step("health check", wait_healthy)]

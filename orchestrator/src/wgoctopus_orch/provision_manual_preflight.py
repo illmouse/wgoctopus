@@ -9,7 +9,7 @@ from .models import Node, ProvisionHandoff
 from .provision import ProvisionError, open_pinned_management_executor
 from .provision_steps import restricted_authorized_keys
 
-_LOADER = r'''import json,sys,types
+_LOADER = r'''import json,os,sys,types
 try:
  data=sys.stdin.buffer.read(200001)
  if len(data)>200000: raise ValueError()
@@ -20,7 +20,14 @@ try:
   module=types.ModuleType('bundle.'+name); module.__package__='bundle'
   sys.modules[module.__name__]=module
   exec(compile(request['sources'][name],name,'exec'),module.__dict__)
- module.verify_account(request['name'],request['key'].encode())
+ if os.geteuid()!=0: raise ValueError()
+ try:
+  module.verify_account(request['name'],request['key'].encode())
+ except ValueError as exc:
+  errors={'account identity not found':'account_missing','account identity mismatch':'account_mismatch','authorized keys missing':'key_missing','authorized keys mismatch':'key_mismatch'}
+  code=errors.get(str(exc))
+  if code: print(json.dumps({'error':code},separators=(',',':')))
+  sys.exit(1)
  print('{"verified":true}')
 except Exception:
  sys.exit(1)
@@ -96,12 +103,24 @@ async def verify_manual_handoff(session_factory, node_id, executor, snapshot):
                 out = group.create_task(read(process.stdout))
                 err = group.create_task(read(process.stderr))
                 group.create_task(process.wait_closed())
-            if process.exit_status != 0 or err.result() or out.result().strip() != b'{"verified":true}':
-                raise ValueError('verification refused')
+            response = out.result().strip()
+            if process.exit_status == 1 and not err.result():
+                diagnostics = {
+                    b'{"error":"account_missing"}': 'account identity not found',
+                    b'{"error":"account_mismatch"}': 'account identity mismatch',
+                    b'{"error":"key_missing"}': 'authorized keys missing',
+                    b'{"error":"key_mismatch"}': 'authorized keys mismatch',
+                }
+                if response in diagnostics:
+                    raise ProvisionError('manual handoff verification refused: ' + diagnostics[response])
+            if process.exit_status != 0 or err.result() or response != b'{"verified":true}':
+                raise ValueError('sudo or verifier failed')
         try:
             await asyncio.wait_for(exchange(), 30)
+        except ProvisionError:
+            raise
         except Exception as exc:
-            raise ProvisionError('manual handoff verification refused') from exc
+            raise ProvisionError('manual handoff verification refused: sudo or verifier failed') from exc
         with session_factory() as session:
             if _snapshot(session, node_id) != snapshot:
                 raise ProvisionError('manual handoff changed during verification')

@@ -230,7 +230,7 @@ def _guarded_claim(session: Session, identity: Identity) -> ClaimResult:
 
 
 class ManagerGuard:
-    """Process-wide, per-resource guard around a caller-owned transaction.
+    """Per-loop, per-resource guard around a caller-owned transaction.
 
     Use through manager_guard(); do not instantiate directly. All coordinator
     manager paths for a resource must use this interface on one event loop.
@@ -357,9 +357,17 @@ class ManagerGuard:
         self._committed = True
 
 
-_manager_guards: dict[str, ManagerGuard] = {}
+def _manager_guard_with_new(resource_id: str) -> tuple[ManagerGuard, bool]:
+    """Return the resource guard for the running event loop."""
+    loop = asyncio.get_running_loop()
+    guards = getattr(loop, "_wgoctopus_manager_guards", None)
+    if guards is None:
+        guards = loop._wgoctopus_manager_guards = {}
+    if resource_id not in guards:
+        guards[resource_id] = ManagerGuard(resource_id)
+        return guards[resource_id], True
+    return guards[resource_id], False
 
 
 def manager_guard(resource_id: str) -> ManagerGuard:
-    """Return the single guard for this resource in this process and event loop."""
-    return _manager_guards.setdefault(resource_id, ManagerGuard(resource_id))
+    return _manager_guard_with_new(resource_id)[0]

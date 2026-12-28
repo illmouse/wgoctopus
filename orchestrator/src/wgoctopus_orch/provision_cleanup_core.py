@@ -10,7 +10,10 @@ import fcntl
 import hashlib
 import os
 import secrets
+import shlex
 import stat
+import subprocess
+import tempfile
 from contextlib import contextmanager
 
 from . import provision_cleanup_inspect, provision_journal
@@ -200,3 +203,62 @@ def _run(action, state, account, path, identities, preimage=None, postimage=None
         raise CleanupRefused('invalid cleanup action')
     with _target_lock(path):
         return _run_locked(action, state, account, path, identities, preimage, postimage)
+
+
+def _validate_exact_key(key_type, encoded):
+    # Only the fixed-length Ed25519 wire format is supported remotely.
+    if key_type != b'ssh-ed25519':
+        raise CleanupRefused('unsupported public key type')
+    try:
+        blob = base64.b64decode(encoded, validate=True)
+        prefix = bytes.fromhex('0000000b') + key_type + bytes.fromhex('00000020')
+        if base64.b64encode(blob) != encoded or len(blob) != 51 or not blob.startswith(prefix):
+            raise CleanupRefused('invalid public key encoding')
+        # SIGKILL can leave this private directory and its public key behind.
+        with tempfile.TemporaryDirectory(prefix='wgoctopus-key-') as directory:
+            path = os.path.join(directory, 'key.pub')
+            with open(path, 'xb') as key_file:
+                key_file.write(key_type + b' ' + encoded + bytes([10]))
+            result = subprocess.run(['/usr/bin/ssh-keygen', '-l', '-f', path],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=5, check=False)
+            if result.returncode:
+                raise CleanupRefused('public key validation failed')
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise CleanupRefused('public key validation unavailable or invalid') from exc
+
+
+def _apply_exact(path, identities, preimage, postimage):
+    """Apply an exact single-line removal without accessing node-side state."""
+    lines = preimage.splitlines(keepends=True)
+    matches = []
+    for index, line in enumerate(lines):
+        if not line.strip() or line.lstrip().startswith(b'#'):
+            continue
+        try:
+            fields = [part.encode('utf-8') for part in shlex.split(line.decode('utf-8'))]
+        except (ValueError, UnicodeError) as exc:
+            raise CleanupRefused('malformed authorized_keys line') from exc
+        if len(fields) < 2 or fields[0] not in (
+                b'ssh-ed25519', b'ssh-rsa', b'ecdsa-sha2-nistp256',
+                b'ecdsa-sha2-nistp384', b'ecdsa-sha2-nistp521'):
+            raise CleanupRefused('unsupported authorized_keys line')
+        _validate_exact_key(*fields[:2])
+        if any(field.startswith((b'ssh-', b'ecdsa-', b'sk-')) for field in fields[2:]):
+            raise CleanupRefused('ambiguous authorized_keys line')
+        if _digest(b' '.join(fields[:2])) == identities[0]:
+            matches.append(index)
+    if len(matches) != 1 or b''.join(lines[:matches[0]] + lines[matches[0] + 1:]) != postimage:
+        raise CleanupRefused('removal does not match exact bootstrap key')
+    with _target_lock(path):
+        with _target(path) as (directory, name, info, content):
+            if content == postimage:
+                os.fsync(directory)
+                return 'already_applied'
+            if content != preimage:
+                raise CleanupRefused('target has changed')
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                raise CleanupRefused('target identity changed')
+            _replace(directory, name, postimage, stat.S_IMODE(info.st_mode))
+            return 'applied'

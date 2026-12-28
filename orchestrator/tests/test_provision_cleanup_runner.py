@@ -4,7 +4,7 @@ import asyncssh
 import pytest
 from sqlalchemy import event
 from sqlalchemy.orm import Session, sessionmaker
-from test_provision_user_install import first_install  # noqa: F401
+from test_provision_user_install import first_install, management_install  # noqa: F401
 
 from wgoctopus_orch.models import (
     Node,
@@ -24,13 +24,14 @@ class FakeSSH:
     bootstrap_auth_policy = 'keyonly'
     bootstrap_auth_method = 'publickey'
     use_sudo = False
-    conn = object()
+    conn = None
 
     def __init__(self):
         self.key = asyncssh.generate_private_key('ssh-ed25519')
         self.bootstrap_public_key = self.key.export_public_key().decode().strip()
         self.commands = []
         self.account = False
+        self.trusted_account = False
         self.verifications = 0
         self.image = (self.bootstrap_public_key + '\n').encode()
         self.prepared = False
@@ -38,12 +39,21 @@ class FakeSSH:
 
     async def run(self, cmd, **kwargs):
         self.commands.append(cmd)
+        if 'mktemp -d /tmp/wgoctopus-sshd.' in cmd:
+            return ExecResult(0, '/tmp/wgoctopus-sshd.ABC123\n', '')
+        if cmd.startswith("printf '%s'"):
+            return ExecResult(0, '192.0.2.1 1234 192.0.2.2 22', '')
+        if cmd.startswith('sshd -T'):
+            return ExecResult(0, 'permitrootlogin no\n', '')
+        if cmd.startswith('getent passwd ') and 'command -v openssl' in cmd:
+            return ExecResult(0, '', '')
         if cmd.startswith('getent passwd '):
             return ExecResult(0 if self.account else 2, '', '')
         if cmd.startswith('python3 -c '):
-            if self.account:
+            if self.account and not self.trusted_account:
                 raise ProvisionError('existing account refused')
             self.account = True
+            self.trusted_account = True
         return ExecResult(0, '', '')
 
     async def verify_management(self, node, settings):
@@ -95,48 +105,8 @@ def run(runner, node_id, hardening):
     return job
 
 
-def test_root_key_handoff_and_cleanup(setup):
-    factory, runner, ssh, node_id = setup
-    job = run(runner, node_id, True)
-    with factory() as s:
-        assert s.get(ProvisionJob, job).state == 'succeeded'
-        assert s.get(ProvisionHandoff, node_id).status == 'completed'
-        assert s.get(ProvisionCleanupIntent, node_id) is not None
-    assert ssh.image == b''
-    assert ssh.applies == 1
-    assert ssh.verifications == 3
 
 
-def test_completion_failure_retries_without_second_edit(setup):
-    factory, runner, ssh, node_id = setup
-    failures = []
-
-    def fail_completion(session):
-        if any(isinstance(row, ProvisionHandoff) and row.status == 'completed'
-               for row in session.dirty) and not failures:
-            assert ssh.applies == 1
-            failures.append(True)
-            raise RuntimeError('completion commit failed')
-
-    event.listen(Session, 'before_commit', fail_completion)
-    try:
-        job = run(runner, node_id, True)
-    finally:
-        event.remove(Session, 'before_commit', fail_completion)
-    with factory() as s:
-        assert failures == [True]
-        assert s.get(ProvisionJob, job).state == 'failed'
-        assert s.get(ProvisionHandoff, node_id).status != 'completed'
-        intent_key = s.get(ProvisionCleanupIntent, node_id).intent_key
-        private = s.get(Node, node_id).ssh_private_key_enc
-    retry = run(runner, node_id, True)
-    with factory() as s:
-        assert s.get(ProvisionJob, retry).state == 'succeeded'
-        assert s.get(ProvisionHandoff, node_id).status == 'completed'
-        assert s.get(ProvisionCleanupIntent, node_id).intent_key == intent_key
-        assert s.get(Node, node_id).ssh_private_key_enc == private
-        assert s.get(ProvisionCandidate, node_id) is None
-    assert ssh.applies == 1
 
 
 def test_harden_false_keeps_bootstrap(setup):
@@ -160,79 +130,12 @@ def test_existing_admin_refused_before_changes(setup):
     assert ssh.applies == 0
 
 
-def test_disconnect_after_apply_reconciles(setup, monkeypatch):
-    from wgoctopus_orch.provision_cleanup_remote import SshCleanupClient
-    factory, runner, ssh, node_id = setup
-    original = SshCleanupClient.apply
-
-    async def disconnect(client, plan):
-        await original(client, plan)
-        raise ConnectionError('lost response')
-
-    monkeypatch.setattr(SshCleanupClient, 'apply', disconnect)
-    job = run(runner, node_id, True)
-    with factory() as s:
-        assert s.get(ProvisionJob, job).state == 'failed'
-        intent = s.get(ProvisionCleanupIntent, node_id).intent_key
-        key = s.get(Node, node_id).ssh_private_key_enc
-    monkeypatch.setattr(SshCleanupClient, 'apply', original)
-    retry = run(runner, node_id, True)
-    with factory() as s:
-        assert s.get(ProvisionJob, retry).state == 'succeeded'
-        assert s.get(ProvisionCleanupIntent, node_id).intent_key == intent
-        assert s.get(Node, node_id).ssh_private_key_enc == key
-    assert ssh.applies == 1
 
 
-def test_verification_failure_after_apply_retries(setup):
-    factory, runner, ssh, node_id = setup
-    original = ssh.verify_management
-
-    async def fail_after_apply(node, settings):
-        if ssh.applies:
-            raise ProvisionError('verification failed')
-        await original(node, settings)
-
-    ssh.verify_management = fail_after_apply
-    job = run(runner, node_id, True)
-    with factory() as s:
-        assert s.get(ProvisionJob, job).state == 'failed'
-        assert s.get(ProvisionHandoff, node_id).status == 'pending'
-        intent = s.get(ProvisionCleanupIntent, node_id).intent_key
-    ssh.verify_management = original
-    retry = run(runner, node_id, True)
-    with factory() as s:
-        assert s.get(ProvisionJob, retry).state == 'succeeded'
-        assert s.get(ProvisionCleanupIntent, node_id).intent_key == intent
-    assert ssh.applies == 1
 
 
-def test_completed_handoff_retry_does_not_rotate(setup):
-    factory, runner, ssh, node_id = setup
-    run(runner, node_id, True)
-    with factory() as s:
-        key = s.get(Node, node_id).ssh_private_key_enc
-    retry = run(runner, node_id, True)
-    with factory() as s:
-        assert s.get(ProvisionJob, retry).state == 'succeeded'
-        assert s.get(Node, node_id).ssh_private_key_enc == key
-        assert s.get(ProvisionCandidate, node_id) is None
-    assert ssh.applies == 1
 
 
-def test_unknown_status_fails_closed(setup, monkeypatch):
-    from wgoctopus_orch.provision_cleanup_remote import SshCleanupClient
-    factory, runner, ssh, node_id = setup
-
-    async def unknown(client, plan):
-        return 'unexpected'
-
-    monkeypatch.setattr(SshCleanupClient, 'status', unknown)
-    job = run(runner, node_id, True)
-    with factory() as s:
-        assert s.get(ProvisionJob, job).state == 'failed'
-        assert s.get(ProvisionHandoff, node_id).status == 'pending'
-    assert ssh.applies == 0
 
 
 def test_cancelled_job_releases_claim(setup):
@@ -292,28 +195,6 @@ def test_concurrent_jobs_do_not_both_run(setup):
         assert s.get(ProvisionJob, second_id).state == 'queued'
 
 
-def test_failure_after_handoff_reuses_committed_key(setup, monkeypatch):
-    from wgoctopus_orch.provision_cleanup_remote import SshCleanupClient
-    factory, runner, ssh, node_id = setup
-    original = SshCleanupClient.read_preimage
-
-    async def fail_read(client, user):
-        raise ConnectionError('disconnected before cleanup')
-
-    monkeypatch.setattr(SshCleanupClient, 'read_preimage', fail_read)
-    job = run(runner, node_id, True)
-    with factory() as s:
-        assert s.get(ProvisionJob, job).state == 'failed'
-        assert s.get(ProvisionHandoff, node_id).status == 'pending'
-        key = s.get(Node, node_id).ssh_private_key_enc
-        assert s.get(ProvisionCandidate, node_id) is None
-    monkeypatch.setattr(SshCleanupClient, 'read_preimage', original)
-    retry = run(runner, node_id, True)
-    with factory() as s:
-        assert s.get(ProvisionJob, retry).state == 'succeeded'
-        assert s.get(Node, node_id).ssh_private_key_enc == key
-        assert s.get(ProvisionCandidate, node_id) is None
-    assert ssh.applies == 1
 
 
 def test_snapshot_repr_redacts_keys_and_content():
@@ -322,7 +203,7 @@ def test_snapshot_repr_redacts_keys_and_content():
     assert 'secret' not in value
 
 
-def _process_claim_worker(url, key, job_id, entered, release, errors):
+def _process_claim_worker(url, key, job_id, entered, release, results):
     from wgoctopus_orch.crypto import Crypto
     from wgoctopus_orch.db import make_engine, make_session_factory
 
@@ -331,23 +212,23 @@ def _process_claim_worker(url, key, job_id, entered, release, errors):
 
     async def blocking(ctx):
         entered.put(job_id)
-        await asyncio.to_thread(release.wait, 15)
+        if not await asyncio.to_thread(release.wait, 60):
+            raise TimeoutError("parent did not release claim")
 
     try:
         runner = ProvisionRunner(make_session_factory(engine), crypto, crypto,
                                  executor_factory=lambda *_: FakeSSH(),
                                  steps=[Step('blocking', blocking)])
         asyncio.run(runner.run_job(job_id))
+        results.put((job_id, None))
     except Exception as exc:  # noqa: BLE001
-        errors.put(repr(exc))
+        results.put((job_id, repr(exc)))
     finally:
         engine.dispose()
 
 
 def test_file_sqlite_claim_across_processes(session, crypto, master_key):
     import multiprocessing
-    import queue
-
     factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
     with factory.begin() as s:
         node = Node(name='process-claim', ssh_host='host', ssh_user='root', mgmt_mode='push',
@@ -360,20 +241,21 @@ def test_file_sqlite_claim_across_processes(session, crypto, master_key):
         job_ids = [job.id for job in jobs]
         s.add_all(ProvisionStep(job_id=job_id, seq=0, name="blocking", state="pending") for job_id in job_ids)
     context = multiprocessing.get_context('spawn')
-    entered, errors = context.Queue(), context.Queue()
+    entered, results = context.Queue(), context.Queue()
     release = context.Event()
     url = str(session.get_bind().url)
     processes = [context.Process(target=_process_claim_worker,
-                 args=(url, master_key, job_id, entered, release, errors)) for job_id in job_ids]
+                 args=(url, master_key, job_id, entered, release, results)) for job_id in job_ids]
     try:
         for process in processes:
             process.start()
         winner = entered.get(timeout=15)
-        with pytest.raises(queue.Empty):
-            entered.get(timeout=2)
+        loser = next(i for i in job_ids if i != winner)
+        # The competitor must finish while the winner still holds the claim.
+        assert results.get(timeout=40) == (loser, None)
         with factory() as s:
             assert s.get(ProvisionJob, winner).state == 'running'
-            assert s.get(ProvisionJob, next(i for i in job_ids if i != winner)).state == 'queued'
+            assert s.get(ProvisionJob, loser).state == 'queued'
     finally:
         release.set()
         for process in processes:
@@ -382,8 +264,10 @@ def test_file_sqlite_claim_across_processes(session, crypto, master_key):
                 process.terminate()
                 process.join()
     assert [process.exitcode for process in processes] == [0, 0]
-    with pytest.raises(queue.Empty):
-        errors.get(timeout=1)
+    assert results.get(timeout=5) == (winner, None)
+    with factory() as s:
+        assert s.get(ProvisionJob, winner).state == "succeeded"
+        assert s.get(ProvisionJob, loser).state == "queued"
 
 
 def test_data_key_rotation_preserves_pending_provisioning(session, tmp_path, monkeypatch):
@@ -439,88 +323,10 @@ def test_data_key_rotation_before_migration_0032(session, tmp_path, monkeypatch)
     assert 'provision_candidates.private_key_enc' not in rotation_report(factory)['manual_db']
 
 
-@pytest.mark.parametrize('drift', [
-    'host', 'port', 'user', 'private', 'public', 'intent_host', 'intent_user',
-    'intent_fingerprint', 'intent_payload', 'missing_intent',
-])
-def test_completed_handoff_refuses_drift_before_connect(setup, crypto, drift):
-    factory, runner, _ssh, node_id = setup
-    run(runner, node_id, True)
-    other = asyncssh.generate_private_key('ssh-ed25519')
-    with factory.begin() as s:
-        node = s.get(Node, node_id)
-        intent = s.get(ProvisionCleanupIntent, node_id)
-        if drift == 'host':
-            node.ssh_host = 'changed-host'
-        elif drift == 'port':
-            node.ssh_port = 2222
-        elif drift == 'user':
-            node.ssh_user = 'changed-user'
-        elif drift == 'private':
-            node.ssh_private_key_enc = crypto.encrypt(other.export_private_key().decode())
-        elif drift == 'public':
-            node.ssh_public_key = other.export_public_key().decode().strip()
-        elif drift == 'intent_host':
-            intent.original_host = 'changed-host'
-        elif drift == 'intent_user':
-            intent.management_user = 'changed-user'
-        elif drift == 'intent_fingerprint':
-            intent.management_fingerprint = other.get_fingerprint()
-        elif drift == 'intent_payload':
-            intent.recovery_payload_enc = crypto.encrypt('{}')
-        else:
-            s.delete(intent)
-    calls = []
-    runner.executor_factory = lambda *_: calls.append('connected')
-    async def later(ctx):
-        calls.append('later')
-    runner.steps.append(Step('later', later))
-    job = run(runner, node_id, False)
-    with factory() as s:
-        result = s.get(ProvisionJob, job)
-        assert result.state == 'failed'
-        assert 'manual reconciliation required' in result.error
-    assert calls == []
 
 
-def test_completed_handoff_retry_accepts_hardening_disabled(setup):
-    factory, runner, ssh, node_id = setup
-    run(runner, node_id, True)
-    retry = run(runner, node_id, False)
-    with factory() as s:
-        assert s.get(ProvisionJob, retry).state == 'succeeded'
-    assert ssh.applies == 1
 
 
-@pytest.mark.parametrize('damage', ['account', 'policy', 'preimage'])
-def test_completed_handoff_rejects_tampered_recovery_payload(setup, crypto, damage):
-    import base64
-    import hashlib
-    import json
-
-    factory, runner, _ssh, node_id = setup
-    run(runner, node_id, True)
-    with factory.begin() as s:
-        intent = s.get(ProvisionCleanupIntent, node_id)
-        payload = json.loads(crypto.decrypt(intent.recovery_payload_enc))
-        if damage in ('account', 'policy'):
-            del payload['context'][damage]
-        else:
-            payload['preimage'] = base64.b64encode(b'tampered').decode()
-        identity = {key: payload[key] for key in ('context', 'keys', 'pre', 'post')}
-        identity['intent_id'] = payload['intent_id']
-        def canonical(obj):
-            return json.dumps(obj, sort_keys=True, separators=(',', ':'), allow_nan=False)
-        payload['intent_digest'] = hashlib.sha256(canonical(identity).encode()).hexdigest()
-        intent.recovery_payload_enc = crypto.encrypt(canonical(payload))
-    calls = []
-    runner.executor_factory = lambda *_: calls.append('connected')
-    job = run(runner, node_id, False)
-    with factory() as s:
-        result = s.get(ProvisionJob, job)
-        assert result.state == 'failed'
-        assert 'manual reconciliation required' in result.error
-    assert calls == []
 
 
 def test_completed_handoff_direct_drift_before_finish_fails(setup):
@@ -607,52 +413,76 @@ def test_fail2ban_registered_step_runs_after_handoff(setup, enabled):
     assert any('install -y fail2ban' in cmd for cmd in ssh.commands) is enabled
 
 
-def test_retry_after_refused_cleanup_preserves_handoff_journal(setup, first_install, monkeypatch):
-    import json
-    import shlex
 
-    from wgoctopus_orch.provision_cleanup_remote import SshCleanupClient
 
-    factory, runner, ssh, node_id = setup
-    helper, parent, commands = first_install
-    original_run = ssh.run
-    original_read = SshCleanupClient.read_preimage
-    installed_keys = []
+def test_pending_handoff_runs_full_pipeline_and_requires_health(setup):
+    factory, runner, _ssh, node_id = setup
+    events = []
+    failure = ['prepare']
 
-    async def install_with_journal(cmd, **kwargs):
-        if cmd.startswith('python3 -c '):
-            installed_keys.append(kwargs['stdin'])
-            helper.create(shlex.split(cmd)[-1], kwargs['stdin'])
-            return ExecResult(0, '', '')
-        return await original_run(cmd, **kwargs)
+    async def prepare(ctx):
+        events.append('prepare')
+        if failure[0] == 'prepare':
+            raise ProvisionError('preparation failed')
 
-    async def refused(client, user):
-        raise ProvisionError('remote operation refused')
+    async def health(ctx):
+        events.append('health')
+        if failure[0] == 'health':
+            raise ProvisionError('unhealthy')
 
-    ssh.run = install_with_journal
-    monkeypatch.setattr(SshCleanupClient, 'read_preimage', refused)
-    first = run(runner, node_id, True)
-    journal_path = parent.parent / 'state/wgoctopus.json'
-    journal = journal_path.read_bytes()
-    assert json.loads(journal)['phase'] == 'handoff'
+    runner.steps = [Step('management', mgmt_user), Step('prepare', prepare),
+                    Step('security', harden), Step('health', health)]
+    job = run(runner, node_id, True)
     with factory() as s:
-        assert s.get(ProvisionJob, first).state == 'failed'
+        assert s.get(ProvisionJob, job).state == 'failed'
         assert s.get(ProvisionHandoff, node_id).status == 'pending'
-        key = s.get(Node, node_id).ssh_private_key_enc
-        assert s.get(ProvisionCandidate, node_id) is None
-    with pytest.raises(ValueError, match='nonretryable phase'):
-        helper.create('wgoctopus', installed_keys[0])
-    assert journal_path.read_bytes() == journal
-
-    monkeypatch.setattr(SshCleanupClient, 'read_preimage', original_read)
+    failure[0] = 'health'
+    events.clear()
+    retry = run(runner, node_id, True)
+    with factory() as s:
+        assert s.get(ProvisionJob, retry).state == 'failed'
+    assert events == ['prepare', 'health']
+    failure[0] = None
+    events.clear()
     retry = run(runner, node_id, True)
     with factory() as s:
         assert s.get(ProvisionJob, retry).state == 'succeeded'
-        assert s.get(ProvisionHandoff, node_id).status == 'completed'
-        assert s.get(Node, node_id).ssh_private_key_enc == key
+    assert events == ['prepare', 'health']
+
+
+def test_hardening_preserves_bootstrap_and_retry_rotates_key(setup):
+    factory, runner, ssh, node_id = setup
+    original = ssh.image
+    first = run(runner, node_id, True)
+    with factory() as s:
+        assert s.get(ProvisionJob, first).state == 'succeeded'
+        assert s.get(ProvisionHandoff, node_id).status == 'pending'
+        assert s.get(ProvisionCleanupIntent, node_id) is None
+        key = s.get(Node, node_id).ssh_private_key_enc
+    retry = run(runner, node_id, True)
+    with factory() as s:
+        assert s.get(ProvisionJob, retry).state == 'succeeded'
+        assert s.get(Node, node_id).ssh_private_key_enc != key
         assert s.get(ProvisionCandidate, node_id) is None
-    assert len(installed_keys) == 1
-    assert journal_path.read_bytes() == journal
-    assert (parent / 'wgoctopus/.ssh/authorized_keys').read_bytes() == installed_keys[0]
-    assert sum(c[0] == 'useradd' and c[1] != '-D' for c in commands) == 1
-    assert ssh.applies == 1
+    assert ssh.image == original
+    assert ssh.applies == 0
+    assert ssh.verifications >= 2
+
+
+@pytest.mark.parametrize('field', ['ssh_host', 'ssh_port', 'ssh_private_key_enc', 'ssh_public_key'])
+def test_handoff_rejects_endpoint_or_key_drift_before_connect(setup, crypto, field):
+    factory, runner, _ssh, node_id = setup
+    run(runner, node_id, True)
+    other = asyncssh.generate_private_key('ssh-ed25519')
+    values = {'ssh_host': 'changed', 'ssh_port': 2222,
+              'ssh_private_key_enc': crypto.encrypt(other.export_private_key().decode()),
+              'ssh_public_key': other.export_public_key().decode().strip()}
+    with factory.begin() as s:
+        setattr(s.get(Node, node_id), field, values[field])
+    calls = []
+    runner.executor_factory = lambda *_: calls.append('connected')
+    job = run(runner, node_id, False)
+    with factory() as s:
+        assert s.get(ProvisionJob, job).state == 'failed'
+        assert 'manual reconciliation required' in s.get(ProvisionJob, job).error
+    assert calls == []

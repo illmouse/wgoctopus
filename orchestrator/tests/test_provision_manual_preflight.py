@@ -55,7 +55,7 @@ def setup(session, crypto):
         s.flush()
         node_id = node.id
         s.add(ProvisionHandoff(node_id=node_id, status='manual_action', bootstrap_user='root',
-                               original_host='host.invalid', original_port=2222))
+                               original_host='host.invalid', original_port=2222, management_user='manager'))
     return factory, node_id, key
 
 
@@ -206,23 +206,37 @@ async def test_supplied_executor_refuses_snapshot_changes(setup, model, field, v
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('approved, response', [(True, b'{"verified":true}'), (False, b''), (True, b'')])
-async def test_runner_manual_continuation(setup, crypto, monkeypatch, approved, response):
+@pytest.mark.parametrize('approved, response, sudo_rc', [
+    (True, b'{"verified":true}', 0), (False, b'', 0), (True, b'', 0),
+    (True, b'{"verified":true}', 1),
+])
+async def test_runner_manual_continuation(setup, crypto, monkeypatch, approved, response, sudo_rc):
     from wgoctopus_orch.models import ProvisionJob, ProvisionStep
     from wgoctopus_orch.provision import ExecResult, Step
     from wgoctopus_orch.provision_steps import harden, mgmt_user, run_agent, wait_healthy
     from sqlalchemy import select
 
-    factory, node_id, _ = setup
+    factory, node_id, old_key = setup
     host_key = asyncssh.generate_private_key('ssh-ed25519')
     process = Process(response)
     effects = []
     connections = []
+    installed = []
 
     class Connection:
         async def create_process(self, command, **kwargs):
+            if command.startswith('sudo -n flock -x '):
+                from conftest import LockProcess
+                return LockProcess()
             assert command.startswith('sudo -n python3 -I -S -c ')
             return process
+
+        async def run(self, command, **kwargs):
+            assert command == 'sudo -n true'
+            with factory() as s:
+                assert s.get(Node, node_id).ssh_public_key.split()[:2] == old_key.export_public_key().decode().split()[:2]
+            effects.append('sudo')
+            return SimpleNamespace(exit_status=sudo_rc)
 
         def close(self):
             effects.append('closed')
@@ -231,7 +245,7 @@ async def test_runner_manual_continuation(setup, crypto, monkeypatch, approved, 
             pass
 
     async def connect(host, **kwargs):
-        connections.append(host)
+        connections.append(kwargs['client_keys'][0].export_public_key().decode().split()[:2])
         assert kwargs['client_factory']().validate_host_public_key(host, host, 2222, host_key)
         return Connection()
 
@@ -239,6 +253,8 @@ async def test_runner_manual_continuation(setup, crypto, monkeypatch, approved, 
         ctx.extra['image'] = 'test-image'
 
     async def health_run(self, command, **kwargs):
+        if command.startswith('python3 -c '):
+            installed.append(kwargs['stdin'])
         if command.startswith('docker rm'):
             effects.append('remove')
         elif command.startswith('docker run'):
@@ -259,12 +275,48 @@ async def test_runner_manual_continuation(setup, crypto, monkeypatch, approved, 
         job = s.get(ProvisionJob, job_id)
         steps = list(s.scalars(select(ProvisionStep).where(ProvisionStep.job_id == job_id).order_by(ProvisionStep.seq)))
         assert s.get(ProvisionHandoff, node_id).status == 'manual_action'
-        if approved and response:
-            assert job.state == 'succeeded'
-            assert [step.state for step in steps] == ['skipped', 'skipped', 'ok', 'ok', 'ok']
-            assert 'retirement deferred' in steps[1].log
-            assert effects == ['remove', 'install', 'health', 'closed']
+        if approved and response and not sudo_rc:
+            assert job.state == 'succeeded', job.error
+            assert [step.state for step in steps] == ['ok', 'skipped', 'ok', 'ok', 'ok']
+            assert len(connections) == 2
+            assert connections[0] == old_key.export_public_key().decode().split()[:2]
+            assert connections[1] != connections[0]
+            assert connections[1] == s.get(Node, node_id).ssh_public_key.split()[:2]
+            assert ' '.join(connections[1]).encode() in installed[0]
+            assert 'security hardening disabled' in steps[1].log
+            assert effects == ['sudo', 'remove', 'install', 'health', 'closed', 'closed']
         else:
             assert job.state == 'failed'
+            assert s.get(Node, node_id).ssh_public_key.split()[:2] == old_key.export_public_key().decode().split()[:2]
+            if sudo_rc:
+                assert 'passwordless sudo' in job.error
             assert 'install' not in effects and 'health' not in effects
-    assert len(connections) == int(approved)
+    assert len(connections) == (2 if approved and response else int(approved))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('code,stderr,expected', [
+    ('account_missing', b'', 'account identity not found'),
+    ('account_mismatch', b'', 'account identity mismatch'),
+    ('key_missing', b'', 'authorized keys missing'),
+    ('key_mismatch', b'', 'authorized keys mismatch'),
+    (None, b'sudo: secret diagnostic', 'sudo or verifier failed'),
+    ('secret output', b'', 'sudo or verifier failed'),
+])
+async def test_safe_failure_diagnostics(setup, code, stderr, expected):
+    factory, node_id, _ = setup
+    response = json.dumps({'error': code}, separators=(',', ':')).encode() if code else b''
+    process = Process(response)
+    process.stderr = Stream(stderr)
+    process.exit_status = 1
+
+    class Connection:
+        async def create_process(self, *args, **kwargs):
+            return process
+
+    with factory() as session:
+        snapshot = preflight._snapshot(session, node_id)
+    with pytest.raises(ProvisionError, match=expected) as exc:
+        await preflight.verify_manual_handoff(factory, node_id, SimpleNamespace(conn=Connection()), snapshot)
+    assert 'secret' not in str(exc.value)
+    assert process.closed

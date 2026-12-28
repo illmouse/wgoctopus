@@ -65,6 +65,7 @@ from .failover import FailoverError, build_failover
 from .health import HealthChecker
 from .keystore import DeferredCrypto, data_dir_for, load_crypto
 from .metrics import render_metrics
+from .operation_lifecycle import open_manager
 from .models import (
     AgentImage,
     Event,
@@ -515,6 +516,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     async def lifespan(app):
         owned_pull_server = None
         health_task = None
+        operation_manager = None
         try:
             if migrate if migrate is not None else os.getenv("WGOCTOPUS_AUTO_MIGRATE", "true").lower() == "true":
                 try:
@@ -522,6 +524,10 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 except Exception:
                     log.exception("Database migration failed")
                     raise
+            operation_manager = await open_manager(sessions)
+            app.state.operation_manager = operation_manager
+            from .operation_queue import OperationQueue
+            app.state.operation_queue = OperationQueue(operation_manager)
             with sessions.begin() as session:
                 users.ensure_system_user(session)
             if defer_crypto:
@@ -579,7 +585,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             validate_observation_mode()
             observation_only = alert_settings.reconcile_observation_only
             app.state.observation_only = observation_only
-            app.state.provision = provision or ProvisionRunner(sessions, cipher, alert_settings)
+            app.state.provision = provision or ProvisionRunner(
+                sessions, cipher, alert_settings, operation_manager=operation_manager)
             try:
                 if not observation_only:
                     app.state.provision.recover_interrupted()
@@ -640,7 +647,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                         pass
             failover_task = asyncio.create_task(failover_loop()) if app.state.failover else None
             rotation_task = (asyncio.create_task(
-                key_rotation.rotation_loop(stop, alert_settings, cipher, sessions))
+                key_rotation.rotation_loop(stop, alert_settings, cipher, sessions, app.state.operation_queue))
                 if not observation_only else None)
             if observation_only:
                 app.state.telegram_bot = None
@@ -656,43 +663,49 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             bot_task = asyncio.create_task(app.state.telegram_bot.run()) if app.state.telegram_bot else None
             yield
         finally:
-            service.set_revision_keep_source(None)
-            if 'stop' in locals():
-                stop.set()
-            if 'retention_task' in locals() and retention_task:
-                await retention_task
-            if 'bot_task' in locals() and bot_task:
-                bot_task.cancel()
+            try:
+                service.set_revision_keep_source(None)
+                if 'stop' in locals():
+                    stop.set()
+                if 'retention_task' in locals() and retention_task:
+                    await retention_task
+                if 'bot_task' in locals() and bot_task:
+                    bot_task.cancel()
+                    try:
+                        await bot_task
+                    except asyncio.CancelledError:
+                        pass
+                    await app.state.telegram_bot.client.aclose()
+                if 'failover_task' in locals() and failover_task:
+                    await failover_task
+                if 'rotation_task' in locals() and rotation_task:
+                    rotation_task.cancel()
+                    try:
+                        await rotation_task
+                    except asyncio.CancelledError:
+                        pass
+                if 'task' in locals() and task:
+                    app.state.reconciler._kick.set()
+                    await task
+                if health_task:
+                    await health_task
+                if 'watchdog_task' in locals() and watchdog_task:
+                    await watchdog_task
+                if 'ssh_pool' in locals() and ssh_pool:
+                    await ssh_pool.close_all()
+                if 'alert_task' in locals() and alert_task:
+                    await alert_task
+                if owned_pull_server:
+                    await owned_pull_server.stop()
+                if app.state.provision is not None:
+                    await app.state.provision.shutdown()
+            finally:
                 try:
-                    await bot_task
-                except asyncio.CancelledError:
-                    pass
-                await app.state.telegram_bot.client.aclose()
-            if 'failover_task' in locals() and failover_task:
-                await failover_task
-            if 'rotation_task' in locals() and rotation_task:
-                rotation_task.cancel()
-                try:
-                    await rotation_task
-                except asyncio.CancelledError:
-                    pass
-            if 'task' in locals() and task:
-                app.state.reconciler._kick.set()
-                await task
-            if health_task:
-                await health_task
-            if 'watchdog_task' in locals() and watchdog_task:
-                await watchdog_task
-            if 'ssh_pool' in locals() and ssh_pool:
-                await ssh_pool.close_all()
-            if 'alert_task' in locals() and alert_task:
-                await alert_task
-            if owned_pull_server:
-                await owned_pull_server.stop()
-            if app.state.provision is not None:
-                await app.state.provision.shutdown()
-            if engine:
-                engine.dispose()
+                    if operation_manager is not None:
+                        await operation_manager.shutdown()
+                finally:
+                    if engine:
+                        engine.dispose()
 
     docs = os.getenv("WGOCTOPUS_API_DOCS", "false").lower() == "true"
     app = FastAPI(lifespan=lifespan, openapi_url="/openapi.json" if docs else None,
@@ -2202,7 +2215,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     async def rotate_ssh_keys():
         if app.state.observation_only:
             raise HTTPException(409, "SSH key rotation disabled in observation-only mode")
-        results=await key_rotation.rotate_all_nodes(alert_settings,cipher,sessions,actor="api")
+        results=await key_rotation.rotate_all_nodes(alert_settings,cipher,sessions,actor="api",
+                                                    operation_queue=app.state.operation_queue)
         rotated=sum(r["status"]=="rotated" for r in results)
         return {"results":results,"rotated":rotated,"failed":len(results)-rotated}
 
@@ -2211,7 +2225,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         if app.state.observation_only:
             raise HTTPException(409, "SSH key rotation disabled in observation-only mode")
         try:
-            return await key_rotation.rotate_node_ssh_key(ident,alert_settings,cipher,sessions,actor="api")
+            return await key_rotation.rotate_node_ssh_key_queued(ident,alert_settings,cipher,sessions,
+                                                                  app.state.operation_queue,actor="api")
         except key_rotation.KeyRotationError as exc:
             raise HTTPException({"no_per_node_key":409,"not_found":404}.get(exc.code,502),exc.code) from None
 

@@ -67,6 +67,7 @@ class _Task:
     executor_task: asyncio.Task | None = None
     context: AttemptContext = field(init=False)
     cancel_durable: bool = False
+    released: bool = False
 
     def __post_init__(self):
         self.context = AttemptContext(self.identity)
@@ -77,6 +78,15 @@ class OperationResult:
     state: str
     result: object = None
     error: str | None = None
+
+
+class TicketNotWaiting(RuntimeError):
+    """A start cannot be retried: the ticket is terminal or missing."""
+
+    def __init__(self, identity, state):
+        self.identity = identity
+        self.state = state
+        super().__init__(f"ticket {identity.ticket_id} is {state or 'missing'}")
 
 
 async def _await_cleanup(task):
@@ -156,8 +166,45 @@ class OperationManager:
         self._tasks = {}
         self._registered = set()
         self._registrations = set()
+        self._recovery_reads = set()
         self._registration_error = None
         self._closing = False
+        self._queue_versions = {}
+        self._queue_events = {}
+        self._queue_errors = {}
+        self._queue_cancel_errors = {}
+
+    def queue_version(self, resource_id):
+        """Snapshot before start; versions are local to this manager and loop."""
+        return self._queue_versions.get(resource_id, 0)
+
+    def _queue_changed(self, resource_id):
+        self._queue_versions[resource_id] = self._queue_versions.get(resource_id, 0) + 1
+        event = self._queue_events.pop(resource_id, None)
+        if event is not None:
+            event.set()
+
+    async def wait_queue_change(self, resource_id, version):
+        """Wait for a newer version, or raise on shutdown/finalization failure.
+
+        Snapshot before start, then wait with that snapshot when not acquired.
+        start raises TicketNotWaiting for a terminal or missing ticket.
+        A wakeup is a hint to retry, not a reservation. One manager and event
+        loop must own the resource; out-of-process mutations are not observed.
+        """
+        while True:
+            if self._closing:
+                raise RuntimeError('operation manager is shutting down')
+            if resource_id in self._queue_errors:
+                raise RuntimeError('queue finalization failed') from self._queue_errors[resource_id]
+            errors = self._queue_cancel_errors.get(resource_id)
+            if errors:
+                raise RuntimeError('queue finalization failed') from next(iter(errors.values()))
+            current = self.queue_version(resource_id)
+            if current != version:
+                return current
+            event = self._queue_events.setdefault(resource_id, asyncio.Event())
+            await event.wait()
 
     async def recover_resource(self, resource_id):
         """Recover local tickets after the previous manager has stopped.
@@ -209,14 +256,21 @@ class OperationManager:
                 except asyncio.CancelledError:
                     cancelled = True
                 except Exception:
-                    if not cancelled:
-                        raise
                     break
+            try:
+                result = task.result()
+            except BaseException as exc:
+                self._queue_errors[resource_id] = exc
+                self._queue_changed(resource_id)
+                if cancelled:
+                    raise asyncio.CancelledError from exc
+                raise
+            self._queue_errors.pop(resource_id, None)
+            self._queue_cancel_errors.pop(resource_id, None)
+            self._queue_changed(resource_id)
             if cancelled:
-                if not task.cancelled():
-                    task.exception()
                 raise asyncio.CancelledError
-            return task.result()
+            return result
 
         return await guard.reconcile(recover)
 
@@ -226,17 +280,31 @@ class OperationManager:
             with self.sessions() as session:
                 return list(session.scalars(select(CoordinatorResource.resource_id)))
 
-        ids = set(await asyncio.to_thread(resources)) | set(resource_ids)
+        if self._closing:
+            raise RuntimeError('operation manager is shutting down')
+        task = asyncio.create_task(asyncio.to_thread(resources))
+        self._recovery_reads.add(task)
+        task.add_done_callback(self._recovery_reads.discard)
+        ids = set(await _await_cleanup(task)) | set(resource_ids)
         return {resource_id: await self.recover_resource(resource_id) for resource_id in ids}
+
+    def _check_shutdown_caller(self):
+        if any(entry.executor_task is asyncio.current_task() for entry in self._tasks.values()):
+            raise RuntimeError('shutdown cannot be awaited from an executor')
 
     async def shutdown(self):
         """Reject new work and await cleanup despite caller cancellation."""
+        self._check_shutdown_caller()
         self._closing = True
+        for event in self._queue_events.values():
+            event.set()
+        self._queue_events.clear()
         if not hasattr(self, '_shutdown_task'):
             self._shutdown_task = asyncio.create_task(self._shutdown())
         return await _await_cleanup(self._shutdown_task)
 
     async def _shutdown(self):
+        await asyncio.gather(*(asyncio.shield(t) for t in self._recovery_reads), return_exceptions=True)
         registrations = await asyncio.gather(
             *(asyncio.shield(t) for t in self._registrations), return_exceptions=True
         )
@@ -293,11 +361,18 @@ class OperationManager:
     async def start(
         self, identity: fifo.Identity, executor: Callable[[AttemptContext], Awaitable[object]]
     ) -> fifo.ClaimResult:
-        """Run executor(context) only after a confirmed claim."""
+        """Run after a confirmed claim; raise TicketNotWaiting if not retryable.
+
+        The exception state is the terminal ticket state, or None if missing.
+        A non-acquired ClaimResult means the ticket is still waiting.
+        """
         if self._closing:
             raise RuntimeError('operation manager is shutting down')
-        if identity in self._tasks:
-            raise fifo.AlreadyActive(identity.ticket_id)
+        existing = self._tasks.get(identity)
+        if existing is not None:
+            if not existing.released or not existing.task.done():
+                raise fifo.AlreadyActive(identity.ticket_id)
+            self._tasks.pop(identity)
         gate = asyncio.get_running_loop().create_future()
         entry = _Task(identity)
         run_coro = self._run_gated(entry, executor, gate)
@@ -314,7 +389,11 @@ class OperationManager:
             result = ops.claim()
             if result.acquired:
                 transition_operation(session, identity.operation_id, identity.attempt_id, 'queued', 'running')
-            return result
+            else:
+                ticket = fifo._ticket(session, identity)
+                if ticket is None or ticket.state != 'waiting':
+                    return result, TicketNotWaiting(identity, ticket.state if ticket else None)
+            return result, None
 
         cancelled = False
         try:
@@ -331,7 +410,7 @@ class OperationManager:
                     cancelled = True
                 except Exception:
                     break
-            result = claim_task.result()
+            result, terminal = claim_task.result()
         except BaseException:
             gate.set_result(False)
             self._tasks.pop(identity, None)
@@ -343,6 +422,8 @@ class OperationManager:
             self._tasks.pop(identity, None)
         if cancelled:
             raise asyncio.CancelledError
+        if terminal is not None:
+            raise terminal
         return result
 
     def _task_done(self, identity, task):
@@ -429,7 +510,19 @@ class OperationManager:
             if not ops.release():
                 raise RuntimeError('active ticket disappeared')
 
-        await guard.run_guarded_transaction(self.sessions, entry.identity, finish)
+        try:
+            await guard.run_guarded_transaction(self.sessions, entry.identity, finish)
+        except BaseException as exc:
+            self._queue_errors[entry.identity.resource_id] = exc
+            self._queue_changed(entry.identity.resource_id)
+            raise
+        entry.released = True
+        errors = self._queue_cancel_errors.get(entry.identity.resource_id)
+        if errors is not None:
+            errors.pop(entry.identity, None)
+            if not errors:
+                self._queue_cancel_errors.pop(entry.identity.resource_id, None)
+        self._queue_changed(entry.identity.resource_id)
         if external is not None:
             raise external
 
@@ -439,6 +532,13 @@ class OperationManager:
             return None
         ctx = entry.context
         return CancellationStatus(ctx._requests, ctx._acknowledged, entry.cancel_durable)
+
+    async def drain_on_error(self, identity=None):
+        if identity is not None:
+            try:
+                await self.cancel(identity)
+            finally:
+                await self.wait(identity)
 
     async def cancel(self, identity):
         entry = self._tasks.get(identity)
@@ -490,11 +590,29 @@ class OperationManager:
                 )
             if waiting:
                 self._registered.discard(identity)
+                errors = self._queue_cancel_errors.get(identity.resource_id)
+                if errors is not None:
+                    errors.pop(identity, None)
+                    if not errors:
+                        self._queue_cancel_errors.pop(identity.resource_id, None)
+                self._queue_changed(identity.resource_id)
             if durable:
                 entry.cancel_durable = True
             return changed
 
-        return await _await_cleanup(asyncio.create_task(cancel_and_track()))
+        async def cancel_with_error_notification():
+            try:
+                return await cancel_and_track()
+            except BaseException as exc:
+                if active_only:
+                    if not entry.released:
+                        self._queue_cancel_errors.setdefault(identity.resource_id, {})[identity] = exc
+                else:
+                    self._queue_cancel_errors.setdefault(identity.resource_id, {})[identity] = exc
+                self._queue_changed(identity.resource_id)
+                raise
+
+        return await _await_cleanup(asyncio.create_task(cancel_with_error_notification()))
 
     async def wait(self, identity):
         entry = self._tasks.get(identity)

@@ -18,7 +18,7 @@ It rate-limits re-arms to once per peer per 30 seconds. The default interval is
 
 The agent accepts `--apply-timeout` (default `60s`) to bound how long its management API waits for a state apply; expired requests receive HTTP 504.
 
-- **Orchestrator:** central source of truth for servers, interfaces, peers, and obfuscation parameters. Initially FastAPI with SQLite; PostgreSQL may replace SQLite later. It renders desired state, reconciles it to agents, exposes a REST API for bot/UI clients, and monitors liveness. The initial Telegram bot is a module in this service.
+- **Orchestrator:** central source of truth for servers, interfaces, peers, and obfuscation parameters. It uses FastAPI and SQLite. It renders desired state, reconciles it to agents, exposes a REST API for bot/UI clients, and monitors liveness. The initial Telegram bot is a module in this service.
 - **Agent:** one per node, managing N AWG interfaces alongside `amneziawg-go`. It accepts declarative state over an authenticated management API, applies incremental UAPI changes, sets up tunnel addresses and forwarding/NAT rules, persists last applied state, and restarts a failed daemon.
 
 On shutdown, the agent stops managed daemons but leaves its owned iptables rules in place. This avoids unnecessary firewall changes during process shutdown; the next boot idempotently reconciles rules to the persisted desired state.
@@ -36,6 +36,29 @@ Hop nodes use the same orchestrator push/reconcile path and `/v1/state` agent co
 The failover engine evaluates each linked instance with a synthetic probe. A probe must remain `DOWN` for `WGOCTOPUS_FAILOVER_DOWN_SECONDS`; `UNKNOWN` neither triggers nor resets the timer, while `UP` resets it. The probe runner may be the active node (it is not an independent vantage point, but is permitted). The hop must be `IN_SYNC`, and when multiple probes exist, failover is suppressed if all are down. A runner that is not `IN_SYNC` has an `UNKNOWN` probe status and does not trigger failover.
 
 Candidates are enabled AWG standby placements with `IN_SYNC` node status and a successful latest scrape showing the instance interface up. Highest placement weight wins, then lowest node ID. No candidate emits one `failover.no_candidate` event per down episode. One pending proposal per instance and the post-execution cooldown prevent repeated switching. Proposals expire, cancel if the signal/active placement/candidate becomes invalid, and can be confirmed or rejected; `auto` executes immediately and `off` disables evaluation. Switching updates placement and hop revisions through the normal service path. Signal timers reset on restart.
+
+## Storage and recovery
+
+SQLite is the only supported database. Deployment must run only one orchestrator
+instance at a time, including during upgrades. Stop the old instance before
+starting its replacement. This is a deployment precondition, not an application
+invariant. Do not design detection, exclusion or other safeguards against a
+second instance. SQLite WAL relies on host-local shared memory: different hosts
+cannot concurrently access the same live WAL database via shared storage.
+
+Regular, consistent SQLite backups and a way to restore them are required.
+Snapshots must include committed WAL changes; copying just the live database
+file is insufficient. Keep the matching master key separately. If the database
+prevents startup, the orchestrator must log the cause clearly without secrets
+and explain how to recover from the default backup location even when the
+service cannot start. The backup interval, default location and choice of
+manual or automatic restore are open. These are requirements, not claims about
+[current tooling](backup-restore.md).
+
+After a restart, remote work may still be running or may have completed even
+if the local operation was interrupted. An unknown outcome is not evidence of
+database corruption. Restoring a snapshot cannot undo remote effects or prove
+completion. Check the target before retrying; do not replay work blindly.
 
 ## Configuration principle
 
@@ -81,6 +104,12 @@ If an agent already holds the desired revision but the orchestrator has no match
 | Obfuscation S/H parameters changed | Existing client compatibility is broken. | Treat as a dangerous change and require explicit acknowledgement. |
 
 ## Trust and security
+
+Diagnostic text must pass through a shared module that masks exact matches of
+available current secrets before database writes, without changing functional
+data or credentials. Unknown secrets and partial secret values are not guaranteed
+to be masked. Currently only provisioning diagnostics are connected; other
+diagnostic write paths still need integration, so this is not global protection.
 
 The push control plane uses an outbound SSH connection from the orchestrator to each node. SSH forwards an ephemeral orchestrator loopback port to `127.0.0.1:<agent_port>` on the node; HTTP requests then use bearer authentication. The agent remains loopback-bound and is not exposed publicly. SSH host keys are strictly checked against `WGOCTOPUS_SSH_KNOWN_HOSTS` by default; an unknown key is rejected. With `WGOCTOPUS_SSH_TOFU=true`, the first presented key is recorded atomically in the known-hosts file (created mode 0600), and subsequent connections verify it strictly; a changed key is rejected even when TOFU remains enabled. TOFU is vulnerable to interception during first enrollment, so verify host keys out of band whenever possible. The agent token is decrypted only when opening a session.
 

@@ -739,3 +739,32 @@ def test_run_transaction_commit_ack_and_callback_failure(tmp_path, monkeypatch):
         asyncio.run(exercise())
     finally:
         engine.dispose()
+
+
+def test_manager_guard_sequential_loops_same_resource_fifo():
+    resource = 'sequential-loop-resource'
+
+    async def exercise():
+        guard = c.manager_guard(resource)
+        assert c.manager_guard(resource) is guard
+        with pytest.raises(c.IndeterminateResource):
+            async with guard:
+                pass
+        assert await guard.reconcile(FakeManager().safe)
+        entered = []
+        async with guard:
+            async def waiter(number):
+                async with c.manager_guard(resource):
+                    entered.append(number)
+                    await asyncio.sleep(0)
+
+            tasks = []
+            for number in range(4):
+                tasks.append(asyncio.create_task(waiter(number)))
+                await asyncio.sleep(0)
+            assert entered == []
+        await asyncio.gather(*tasks)
+        assert entered == list(range(4))
+
+    asyncio.run(exercise())
+    asyncio.run(exercise())

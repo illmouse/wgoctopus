@@ -106,3 +106,23 @@ async def test_old_agent_rejecting_bind_keeps_hop_blocked(session, crypto):
     assert observed is None or observed.bind_ack_revision is None
     with pytest.raises(HopBindUnconfirmed):
         render_node_state(session, hop.id, crypto)
+
+
+def test_handoff_upgrade_preserves_existing_records(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    config = Config(str(root / 'alembic.ini'))
+    config.set_main_option('script_location', str(root / 'migrations'))
+    url = f"sqlite:///{tmp_path / 'handoff-upgrade.db'}"
+    config.set_main_option('sqlalchemy.url', url)
+    command.upgrade(config, '0035_verified_bind_ack')
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO nodes (id, name, ssh_host, ssh_port, ssh_user, mgmt_mode, agent_port, agent_token_enc, enabled, pinned, created_at) VALUES (1, 'old', '192.0.2.10', 22, 'manager', 'push', 18080, 'token', 1, 0, '2026-01-01')"))
+            conn.execute(text("INSERT INTO provision_handoffs (node_id, bootstrap_user, bootstrap_public_key, bootstrap_auth_method, status, original_host, original_port, harden_opt_in) VALUES (1, 'root', 'key', 'publickey', 'completed', '192.0.2.10', 22, 1)"))
+        command.upgrade(config, '0038_handoff_management_user')
+        with engine.connect() as conn:
+            assert conn.execute(text('SELECT node_id, bootstrap_user, bootstrap_public_key, bootstrap_auth_method, status, original_host, original_port, harden_opt_in, management_user FROM provision_handoffs')).one() == (1, 'root', 'key', 'publickey', 'completed', '192.0.2.10', 22, 1, None)
+            assert conn.execute(text('PRAGMA foreign_key_check')).all() == []
+    finally:
+        engine.dispose()

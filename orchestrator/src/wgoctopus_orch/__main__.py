@@ -169,68 +169,106 @@ def _recovery_command(name, argv):
 
 def _rotate_ssh_key_command(argv):
     import argparse
-    import asyncio
+    import ipaddress
+    import math
+    from urllib.parse import urlsplit
+    from pathlib import Path
 
-    from sqlalchemy import select
+    import httpx
 
-    from . import key_rotation, keystore
-    from .config import database_url
-    from .db import make_engine, make_session_factory, upgrade_to_head
-    from .models import Node
-    from .settings_live import LiveSettings
     parser = argparse.ArgumentParser(prog="wgoctopus-orch rotate-ssh-key")
     parser.add_argument("--node", help="node id or unique name")
     parser.add_argument("--all", action="store_true", help="rotate every node with a per-node key")
-    parser.add_argument("--db", default=database_url())
+    parser.add_argument("--api-url", default=os.getenv("WGOCTOPUS_API_URL", "http://127.0.0.1:8080"),
+                        help="orchestrator API URL (or WGOCTOPUS_API_URL)")
+    parser.add_argument("--timeout", type=float, default=300, help="request timeout in seconds (1-3600)")
     args = parser.parse_args(argv)
+    if not math.isfinite(args.timeout) or not 1 <= args.timeout <= 3600:
+        print("error: timeout must be between 1 and 3600 seconds", file=sys.stderr)
+        return 1
     if bool(args.node) == bool(args.all):
         print("error: pass exactly one of --node NODE or --all", file=sys.stderr)
         return 1
+    token = None
+    posting = False
     try:
-        upgrade_to_head(args.db)
-        engine = make_engine(args.db)
+        url = urlsplit(args.api_url)
+        host = url.hostname
+        if not host or url.username is not None or url.password is not None:
+            raise ValueError("invalid API URL")
         try:
-            factory = make_session_factory(engine)
-            live = LiveSettings(os.environ)
-            crypto = keystore.crypto_for_url(args.db)
-            live.attach_db(factory, crypto)
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host.lower() == "localhost"
+        if url.scheme != "https" and not (url.scheme == "http" and loopback):
+            print("error: API URL must use HTTPS except for loopback HTTP", file=sys.stderr)
+            return 1
+        token = os.getenv("WGOCTOPUS_API_TOKEN")
+        if token is None and os.getenv("WGOCTOPUS_API_TOKEN_FILE"):
+            token = Path(os.environ["WGOCTOPUS_API_TOKEN_FILE"]).read_text().strip()
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        with httpx.Client(base_url=args.api_url.rstrip("/"), headers=headers,
+                          timeout=args.timeout, follow_redirects=False, trust_env=False) as client:
             if args.all:
-                results = asyncio.run(key_rotation.rotate_all_nodes(live, crypto, factory, actor="cli"))
+                posting = True
+                response = client.post("/v1/nodes/rotate-ssh-keys")
             else:
                 try:
                     node_id = int(args.node)
                 except ValueError:
-                    node_id = None
-                with factory() as session:
-                    node = (session.get(Node, node_id) if node_id is not None
-                            else session.scalar(select(Node).where(Node.name == args.node)))
-                    if node is None:
-                        print(f"error: node {args.node!r} not found", file=sys.stderr)
+                    response = client.get("/v1/nodes")
+                    response.raise_for_status()
+                    matches = [node for node in response.json() if node["name"] == args.node]
+                    if len(matches) != 1:
+                        print(f"error: node {args.node!r} not found or not unique", file=sys.stderr)
                         return 1
-                    node_id = node.id
-                result = asyncio.run(key_rotation.rotate_node_ssh_key(
-                    node_id, live, crypto, factory, actor="cli"))
-                results = [result]
-        finally:
-            engine.dispose()
-    except (key_rotation.KeyRotationError, RuntimeError, OSError) as exc:
-        code = exc.code if isinstance(exc, key_rotation.KeyRotationError) else str(exc)
-        print(f"error: {code}", file=sys.stderr)
+                    node_id = matches[0]["id"]
+                posting = True
+                response = client.post(f"/v1/nodes/{node_id}/rotate-ssh-key")
+            response.raise_for_status()
+            payload = response.json()
+            results = payload["results"] if args.all else [payload]
+    except httpx.HTTPStatusError as exc:
+        try:
+            detail = exc.response.json().get("detail")
+        except (ValueError, AttributeError):
+            detail = None
+        if isinstance(detail, str):
+            if token:
+                detail = detail.replace(token, "[redacted]")
+            detail = "".join(c if c.isprintable() else " " for c in detail)[:1000]
+        else:
+            detail = ""
+        print(f"error: API request failed: HTTP {exc.response.status_code}" +
+              (f": {detail}" if detail else ""), file=sys.stderr)
         return 1
+    except httpx.RequestError:
+        suffix = "; rotation outcome unknown; check before retrying" if posting else ""
+        print(f"error: API request failed{suffix}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError):
+        print("error: API request failed: invalid configuration or response", file=sys.stderr)
+        return 1
+    def safe(value):
+        text = str(value)
+        if token:
+            text = text.replace(token, "[redacted]")
+        return "".join(c if c.isprintable() else " " for c in text)[:1000]
+
     failed = 0
     for result in results:
         if result["status"] == "rotated":
-            print(f"{result['name']}: rotated (fingerprint {result['fingerprint']})")
+            print(f"{safe(result['name'])}: rotated (fingerprint {safe(result['fingerprint'])})")
         else:
             failed += 1
-            print(f"{result['name']}: failed ({result['error']})")
+            print(f"{safe(result['name'])}: failed ({safe(result['error'])})")
     print(f"{len(results) - failed} rotated, {failed} failed")
     return 1 if failed else 0
 
 
 def _print_rotation_report(report: dict) -> None:
     node_keys = report["auto_rotated"]["node_ssh_keys"]
-    print(f"auto-rotated: per-node SSH keys — {node_keys} node(s)")
+    print(f"pending API rotation: per-node SSH keys — {node_keys} node(s)")
     print("manual — database secrets (re-encrypted under the new data key; rotate at their source):")
     if report["manual_db"]:
         for label, count in sorted(report["manual_db"].items()):
@@ -244,14 +282,12 @@ def _print_rotation_report(report: dict) -> None:
 
 
 def _rotate_keys_command(name, argv):
-    """Danger-zone rotation of the master key, the data key and the per-node SSH keys."""
+    """Rotate database keys offline; SSH rotation is a separate API operation."""
     import argparse
-    import asyncio
 
-    from . import key_rotation, keystore
+    from . import keystore, ownership
     from .config import database_url
     from .db import make_engine, make_session_factory, upgrade_to_head
-    from .settings_live import LiveSettings
 
     parser = argparse.ArgumentParser(prog=f"wgoctopus-orch {name}")
     parser.add_argument("--db", default=database_url())
@@ -259,14 +295,24 @@ def _rotate_keys_command(name, argv):
                         help="actually rotate; without it this is a dry run")
     args = parser.parse_args(argv)
     try:
-        upgrade_to_head(args.db)
+        with ownership.acquire(args.db):
+            return _rotate_keys_owned(args, keystore, make_engine, make_session_factory, upgrade_to_head)
+    except ownership.OwnershipError as exc:
+        print(f"error: {exc}; stop the API before rotating keys", file=sys.stderr)
+        return 1
+
+
+def _rotate_keys_owned(args, keystore, make_engine, make_session_factory, upgrade_to_head):
+    try:
+        if args.confirm:
+            upgrade_to_head(args.db)
         engine = make_engine(args.db)
         try:
             factory = make_session_factory(engine)
             data_dir = keystore.data_dir_for(args.db)
             if not args.confirm:
                 _print_rotation_report(keystore.rotation_report(factory))
-                print("DRY RUN — no changes made. Re-run with --confirm to rotate.")
+                print("DRY RUN — no changes made. Stop the API and re-run with --confirm; restart the API, then run rotate-ssh-key --all.")
                 return 0
             kek = keystore.find_kek(data_dir)
             if kek is not None and kek[1] in ("env", "env_file"):
@@ -285,22 +331,11 @@ def _rotate_keys_command(name, argv):
                   f"new fingerprint {data['new_fingerprint']}")
             for table, count in sorted(data["reencrypted"].items()):
                 print(f"  re-encrypted {table}: {count}")
-            crypto = keystore.crypto_for_url(args.db)
-            live = LiveSettings(os.environ)
-            live.attach_db(factory, crypto)
-            results = asyncio.run(key_rotation.rotate_all_nodes(live, crypto, factory, actor="cli"))
-            failed = 0
-            for result in results:
-                if result["status"] == "rotated":
-                    print(f"{result['name']}: rotated (fingerprint {result['fingerprint']})")
-                else:
-                    failed += 1
-                    print(f"{result['name']}: failed ({result['error']})")
-            print(f"{len(results) - failed} rotated, {failed} failed")
+            print("Restart the API, then run: wgoctopus-orch rotate-ssh-key --all")
             print()
             print("Still needs manual rotation:")
             _print_rotation_report(keystore.rotation_report(factory))
-            return 1 if failed else 0
+            return 0
         finally:
             engine.dispose()
     except (RuntimeError, OSError) as exc:

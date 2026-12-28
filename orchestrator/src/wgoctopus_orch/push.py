@@ -10,8 +10,9 @@ from sqlalchemy import select
 
 from .agent_client import AgentClient, ErrorKind
 from .crypto import Crypto
+from .diagnostic_secrets import redact
 from .models import Event, Node, NodeObserved, NodeRevision, NodeRevisionHistory, now_utc
-from .revision_history import checksum_state, current_state, load_state
+from .revision_history import SECRET_KEYS, checksum_state, current_state, load_state
 
 
 class PushStatus(StrEnum):
@@ -205,10 +206,23 @@ async def push_node(session, node_id, *, transport, allow_dangerous=False, crypt
             ErrorKind.INVALID: PushStatus.INVALID,
         }.get(result.error_kind, PushStatus.FAILED)
         healthy = False if result.error_kind in {ErrorKind.UNREACHABLE, ErrorKind.TIMEOUT} else None
-        message = result.message or "agent request failed"
+        message = redact(result.message or "agent request failed",
+                         [str(crypto.decrypt(node.agent_token_enc)), *_state_secrets(desired)])
         _record(session, node, observed, "push.failed", {"error_kind": result.error_kind.value},
                 error=message, healthy=healthy)
         return PushOutcome(status, desired_revision, result.reasons, message)
+
+
+def _state_secrets(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(item, str) and any(part in key.lower() for part in SECRET_KEYS):
+                yield item
+            else:
+                yield from _state_secrets(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _state_secrets(item)
 
 
 def _record(session, node, observed, kind, data, *, error=None, healthy=None,

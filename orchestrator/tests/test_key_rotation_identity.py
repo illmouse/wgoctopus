@@ -18,7 +18,9 @@ async def test_rotation_rechecks_approval_before_swap(
                            ssh_private_key_enc=crypto.encrypt(old_key.export_private_key().decode()))
     factory, node = approved_ssh_node(node, host_key)
     identity = ssh_identity.load_approved_identity(factory, node)
-    executor = SimpleNamespace(identity=identity, run=AsyncMock(), close=AsyncMock())
+    from conftest import LockConnection
+    executor = SimpleNamespace(identity=identity, run=AsyncMock(), close=AsyncMock(),
+                               conn=LockConnection(), use_sudo=True)
     monkeypatch.setattr(key_rotation, 'open_executor', AsyncMock(return_value=executor))
 
     async def verify(snapshot, settings, private, session_factory, approved):

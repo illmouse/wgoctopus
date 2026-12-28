@@ -104,6 +104,7 @@ class ProvisionHandoff(Base):
     original_host: Mapped[str | None] = mapped_column(String)
     original_port: Mapped[int | None] = mapped_column(Integer)
     harden_opt_in: Mapped[bool | None] = mapped_column(Boolean)
+    management_user: Mapped[str | None] = mapped_column(String)
 
 
 class ProvisionCleanupIntent(Base):

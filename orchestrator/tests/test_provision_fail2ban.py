@@ -77,6 +77,16 @@ def test_opt_in_required(value):
     assert not ssh.commands
 
 
+@pytest.mark.parametrize('distro', ['fedora', None])
+def test_unsupported_distribution_fails_closed(distro):
+    ssh = FakeSSH()
+    ctx = context(ssh)
+    ctx.extra['distro'] = distro
+    with pytest.raises(ProvisionError, match='unsupported distribution'):
+        asyncio.run(fail2ban(ctx))
+    assert not ssh.commands
+
+
 def test_registered_after_cleanup():
     funcs = [step.fn for step in STEPS]
     assert funcs.index(fail2ban) == funcs.index(harden) + 1

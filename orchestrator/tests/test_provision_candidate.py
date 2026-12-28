@@ -5,7 +5,7 @@ import asyncssh
 import pytest
 from sqlalchemy.orm import sessionmaker
 from test_provision_handoff import FakeExecutor
-from test_provision_user_install import first_install as helper_install_fixture  # noqa: F401
+from test_provision_user_install import first_install, management_install as helper_install_fixture  # noqa: F401
 
 from wgoctopus_orch.models import Node, ProvisionCandidate, ProvisionJob
 from wgoctopus_orch.provision import ProvisionError, ProvisionRunner, Step
@@ -89,9 +89,6 @@ def test_promotion_failure_preserves_candidate_and_checkpoint(candidate_setup, c
 
     factory, runner, executor, node_id = candidate_setup
     executor.fail = False
-    with factory.begin() as s:
-        s.add(ProvisionHandoff(node_id=node_id, bootstrap_user='root',
-                               bootstrap_public_key='original', status='deferred'))
     job = runner.create_job(node_id)
 
     def fail_update(mapper, connection, target):
@@ -109,8 +106,7 @@ def test_promotion_failure_preserves_candidate_and_checkpoint(candidate_setup, c
         assert (node.ssh_user, node.ssh_private_key_enc) == ('root', None)
         assert crypto.decrypt(node.ssh_password_enc) == 'password'
         assert pending is not None and crypto.decrypt(pending.private_key_enc)
-        assert (checkpoint.bootstrap_user, checkpoint.bootstrap_public_key, checkpoint.status) == (
-            'root', 'original', 'deferred')
+        assert checkpoint is None
         assert s.get(ProvisionJob, job).state == 'failed'
     assert executor.verifications == 1
 
@@ -129,29 +125,26 @@ def test_candidate_is_committed_before_prerequisite_commands(candidate_setup):
     assert executor.commands[0] == 'prerequisite mutation'
 
 
-def test_cross_job_retry_uses_real_pending_journal(candidate_setup, helper_install_fixture, monkeypatch, crypto, caplog):  # noqa: F811
-    import hashlib
-    import json
+def test_cross_job_retry_after_install_disconnect(candidate_setup, helper_install_fixture, monkeypatch, crypto, caplog):  # noqa: F811
     import shlex
 
     from wgoctopus_orch.provision import ExecResult
 
     factory, _, _, node_id = candidate_setup
-    helper, parent, commands = helper_install_fixture
-    publish = helper.publish_state
+    helper, parent, policy_dir, commands = helper_install_fixture
+    journal_path = parent.parent / 'state/wgoctopus.json'
+    journal_path.parent.mkdir()
+    journal_path.write_bytes(b'legacy journal')
     keys = []
     verified = []
-
-    def interrupted(directory, name, record):
-        if record['phase'] == 'handoff':
-            raise OSError('interrupted before handoff')
-        publish(directory, name, record)
 
     class HelperExecutor(FakeExecutor):
         async def run(self, cmd, **kwargs):
             if cmd.startswith('python3 -c '):
                 keys.append(kwargs['stdin'])
-                helper.create(shlex.split(cmd)[-1], kwargs['stdin'])
+                helper.install_management(shlex.split(cmd)[-1], kwargs['stdin'], str(policy_dir))
+                if len(keys) == 1:
+                    raise ProvisionError('connection lost after install')
             return ExecResult(0, '', '')
 
         async def verify_management(self, node, settings):
@@ -164,7 +157,6 @@ def test_cross_job_retry_uses_real_pending_journal(candidate_setup, helper_insta
         return ProvisionRunner(factory, crypto, crypto, executor_factory=lambda *_: HelperExecutor(),
                                steps=[Step('management', mgmt_user)])
 
-    monkeypatch.setattr(helper, 'publish_state', interrupted)
     first_runner = runner()
     first = first_runner.create_job(node_id)
     asyncio.run(first_runner.run_job(first))
@@ -175,30 +167,26 @@ def test_cross_job_retry_uses_real_pending_journal(candidate_setup, helper_insta
         assert s.get(ProvisionJob, first).state == 'failed'
         assert s.get(Node, node_id).ssh_private_key_enc is None
         assert s.get(Node, node_id).ssh_user == 'root'
-    journal_path = parent.parent / 'state/wgoctopus.json'
-    journal = json.loads(journal_path.read_text())
-    assert journal['phase'] == 'pending'
-    assert journal['fingerprint'] == hashlib.sha256(keys[0]).hexdigest()
-    assert list((parent / 'wgoctopus').iterdir()) == []
+    assert journal_path.read_bytes() == b'legacy journal'
+    assert (parent / 'wgoctopus/.ssh/authorized_keys').read_bytes() == keys[0]
 
-    monkeypatch.setattr(helper, 'publish_state', publish)
     second_runner = runner()
     second = second_runner.create_job(node_id)
     asyncio.run(second_runner.run_job(second))
     with factory() as s:
         node = s.get(Node, node_id)
         assert s.get(ProvisionJob, second).state == 'succeeded'
-        assert crypto.decrypt(node.ssh_private_key_enc) == private
+        new_private = crypto.decrypt(node.ssh_private_key_enc)
+        assert new_private != private
         assert node.ssh_user == 'wgoctopus'
         assert s.get(ProvisionCandidate, node_id) is None
         assert all(private not in str(s.get(ProvisionJob, job).error)
                    and private not in str(s.get(ProvisionJob, job).options) for job in (first, second))
-    assert keys[0] == keys[1]
+    assert keys[0] != keys[1]
     assert public.encode() in keys[0]
     assert asyncssh.import_private_key(private).get_fingerprint() == fingerprint
-    assert verified == [private]
-    assert (parent / 'wgoctopus/.ssh/authorized_keys').read_bytes() == keys[0]
-    assert json.loads(journal_path.read_text())['phase'] == 'handoff'
-    assert sum(c[0] == 'useradd' and c[1] != '-D' for c in commands) == 1
-    assert sum(c[0] == 'usermod' for c in commands) == 1
+    assert verified == [new_private]
+    assert (parent / 'wgoctopus/.ssh/authorized_keys').read_bytes() == keys[0] + keys[1]
+    assert journal_path.read_bytes() == b'legacy journal'
+    assert [args[0] for args, _ in commands] == ['useradd', 'visudo']
     assert private not in caplog.text

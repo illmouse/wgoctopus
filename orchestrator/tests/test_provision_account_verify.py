@@ -52,19 +52,8 @@ def test_verify_read_only(account_tree, monkeypatch):
     before = (journal.read_bytes(), target.read_bytes(), sorted(os.listdir(state)))
     for name in ('mkdir', 'fsync', 'unlink', 'replace'):
         monkeypatch.setattr(os, name, lambda *a, **k: pytest.fail('unexpected mutation'))
-    assert verify.verify_account('manager', key, state) == record
+    assert verify.verify_account('manager', key, state) == {k: record[k] for k in ('name', 'home', 'uid', 'gid')}
     assert (journal.read_bytes(), target.read_bytes(), sorted(os.listdir(state))) == before
-
-
-@pytest.mark.parametrize('field,value', [('phase', 'pending'), ('phase', 'committed'),
-                                         ('uid', 1236), ('gid', 1236), ('home', '/other'),
-                                         ('fingerprint', 'bad')])
-def test_rejects_journal_mismatch(account_tree, field, value):
-    state, _, _, journal, record, key, _ = account_tree
-    record[field] = value
-    journal.write_text(json.dumps(record))
-    with pytest.raises(ValueError):
-        verify.verify_account('manager', key, state)
 
 
 def test_rejects_modified_restrictions(account_tree):
@@ -74,10 +63,10 @@ def test_rejects_modified_restrictions(account_tree):
         verify.verify_account('manager', key, state)
 
 
-@pytest.mark.parametrize('which', ['journal', 'key', 'ssh'])
+@pytest.mark.parametrize('which', ['home', 'key', 'ssh'])
 def test_rejects_unsafe_permissions(account_tree, which):
     state, home, target, journal, _, key, _ = account_tree
-    {'journal': journal, 'key': target, 'ssh': home / '.ssh'}[which].chmod(0o777)
+    {'home': home, 'key': target, 'ssh': home / '.ssh'}[which].chmod(0o777)
     with pytest.raises(ValueError):
         verify.verify_account('manager', key, state)
 
@@ -90,8 +79,51 @@ def test_rejects_key_symlink(account_tree):
         verify.verify_account('manager', key, state)
 
 
-def test_missing_state_is_not_created(tmp_path):
+def test_missing_state_is_not_created(tmp_path, account_tree):
     state = tmp_path / 'missing'
-    with pytest.raises((OSError, PermissionError)):
-        verify.verify_account('manager', b'key', state)
+    assert verify.verify_account('manager', account_tree[5], state)['name'] == 'manager'
     assert not state.exists()
+
+
+def test_journal_ignored(account_tree):
+    state, _, target, journal, _, key, _ = account_tree
+    journal.write_text("invalid")
+    journal.chmod(0o777)
+    before = journal.read_bytes(), target.read_bytes()
+    assert verify.verify_account("manager", key, state)["name"] == "manager"
+    assert (journal.read_bytes(), target.read_bytes()) == before
+
+
+def test_extra_key_allowed(account_tree):
+    state, _, target, _, _, key, _ = account_tree
+    target.write_bytes(key + b"ssh-ed25519 OTHER\n")
+    assert verify.verify_account("manager", key, state)["name"] == "manager"
+
+
+def test_identity_mismatch(account_tree, monkeypatch):
+    monkeypatch.setattr(verify.pwd, "getpwuid", lambda _: None)
+    with pytest.raises(ValueError, match="account identity mismatch"):
+        verify.verify_account("manager", account_tree[5])
+
+
+def test_empty_expected_key(account_tree):
+    with pytest.raises(ValueError, match="invalid restricted key"):
+        verify.verify_account("manager", b"\n")
+
+
+def test_missing_account(account_tree, monkeypatch):
+    def missing(_):
+        raise KeyError('secret')
+    monkeypatch.setattr(verify.pwd, 'getpwnam', missing)
+    with pytest.raises(ValueError, match='account identity not found'):
+        verify.verify_account('manager', account_tree[5])
+
+
+@pytest.mark.parametrize('missing', ['ssh', 'key'])
+def test_missing_key(account_tree, missing):
+    _, home, target, _, _, key, _ = account_tree
+    target.unlink()
+    if missing == 'ssh':
+        (home / '.ssh').rmdir()
+    with pytest.raises(ValueError, match='authorized keys missing'):
+        verify.verify_account('manager', key)

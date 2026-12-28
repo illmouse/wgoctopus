@@ -59,9 +59,14 @@ def test_csrf_and_validation(setup_rename):
     client, sessions, peer_id, app = setup_rename
     assert login(client).status_code == 200
     token = hidden_token(client, peer_id)
-    with TestClient(app, follow_redirects=False) as other:
+    # A second browser shares the running app, not a second app lifespan.
+    other = TestClient(app, follow_redirects=False)
+    try:
         assert login(other).status_code == 200
         other_token = hidden_token(other, peer_id)
+    finally:
+        other.close()
+    assert other_token != token
     before = state(sessions, peer_id)
     kicks = list(app.state.reconciler.kicks)
     url = f'/ui/peers/{peer_id}/rename'

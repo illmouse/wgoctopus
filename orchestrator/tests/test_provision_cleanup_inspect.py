@@ -77,33 +77,39 @@ def test_harden_requires_explicit_true_and_never_mutates():
             self.commands.append(command)
 
     executor = Executor()
-    ctx = SimpleNamespace(executor=executor, options={}, log=lambda message: None)
+    ctx = SimpleNamespace(executor=executor, options={}, extra={}, log=lambda message: None)
     assert asyncio.run(harden(ctx)) == 'skipped'
     ctx.options = {'harden': False}
     assert asyncio.run(harden(ctx)) == 'skipped'
     assert not executor.commands
     ctx.options = {'harden': True}
-    with pytest.raises(ProvisionError, match='safe journaled retirement'):
+    with pytest.raises(ProvisionError, match='confirmed management handoff'):
         asyncio.run(harden(ctx))
-    assert len(executor.commands) == 1
-    assert executor.commands[0].startswith('python3 -c ')
-    assert 'iptables' not in executor.commands[0]
-    assert 'PermitRootLogin' not in executor.commands[0]
+    assert not executor.commands
 
 
-def test_harden_success_only_retires_bootstrap_key(monkeypatch):
+def test_harden_success_disables_root_without_retiring_bootstrap_key(monkeypatch):
     calls = []
-    transport = object()
+    node = SimpleNamespace(id=42, ssh_user='wgoctopus')
+    settings = object()
 
-    async def retire(actual_transport, node_id, *, harden):
-        calls.append((actual_transport, node_id, harden))
+    async def verify_management(actual_node, actual_settings):
+        calls.append(('verify', actual_node, actual_settings))
 
+    async def harden_sshd(ctx, user, config):
+        calls.append(('sshd', user, config))
+
+    async def retire(*args, **kwargs):
+        pytest.fail('normal hardening must not retire bootstrap keys')
+
+    monkeypatch.setattr('wgoctopus_orch.provision_steps._harden_sshd', harden_sshd)
     monkeypatch.setattr(
         'wgoctopus_orch.provision_cleanup_transaction.retire_bootstrap_key', retire
     )
     ctx = SimpleNamespace(
-        options={'harden': True}, cleanup_transport=transport,
-        node=SimpleNamespace(id=42), log=lambda message: None,
+        options={'harden': True}, extra={'management_handoff_confirmed': True},
+        executor=SimpleNamespace(verify_management=verify_management),
+        node=node, settings=settings, log=lambda message: None,
     )
     asyncio.run(harden(ctx))
-    assert calls == [(transport, 42, True)]
+    assert calls == [('verify', node, settings), ('sshd', 'wgoctopus', 'PermitRootLogin no\n')]

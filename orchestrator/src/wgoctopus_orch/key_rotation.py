@@ -20,6 +20,7 @@ from sqlalchemy import or_, select
 
 from .models import Node, now_utc
 from .provision import ProvisionError, open_executor
+from .remote_lock import remote_operation_lock
 from .provision_steps import restricted_authorized_keys, sh
 from .service import _event
 from . import ssh_identity
@@ -132,12 +133,16 @@ async def rotate_node_ssh_key(node_id: int, settings, crypto, session_factory, *
     private_text, public_line = generate_management_keypair()
     fingerprint = asyncssh.import_public_key(public_line).get_fingerprint()
     executor = None
+    lock = None
     try:
         try:
             executor = await open_executor(snapshot, settings, crypto, session_factory)
+            pending_lock = remote_operation_lock(executor.conn, use_sudo=executor.use_sudo)
+            await pending_lock.__aenter__()
+            lock = pending_lock
             line = restricted_authorized_keys(public_line, snapshot.agent_port)
             await executor.run(_append_command(snapshot.ssh_user), stdin=line.encode())
-        except (ProvisionError, OSError, TimeoutError, asyncssh.Error, ValueError) as exc:
+        except (ProvisionError, OSError, TimeoutError, asyncssh.Error, ValueError, RuntimeError) as exc:
             raise KeyRotationError("unreachable") from exc
         try:
             await _verify_new_key(snapshot, settings, private_text, session_factory, executor.identity)
@@ -176,11 +181,54 @@ async def rotate_node_ssh_key(node_id: int, settings, crypto, session_factory, *
             log.warning("could not remove the old key from node %s (%s)", node_id,
                         type(exc).__name__)
     finally:
-        if executor is not None:
-            await executor.close()
+        try:
+            if lock is not None:
+                await lock.__aexit__(None, None, None)
+        finally:
+            if executor is not None:
+                await executor.close()
     return {"node_id": node_id, "name": name, "status": "rotated",
             "fingerprint": fingerprint, "rotated_at": rotated_at,
             "old_key_removed": old_key_removed}
+
+
+async def rotate_node_ssh_key_queued(node_id, settings, crypto, session_factory, queue, *, actor='auto'):
+    failure = None
+
+    async def execute(ctx):
+        async def rotate():
+            nonlocal failure
+            try:
+                value = await rotate_node_ssh_key(node_id, settings, crypto, session_factory, actor=actor)
+            except KeyRotationError as exc:
+                failure = exc.code
+                raise
+            value = dict(value)
+            value['rotated_at'] = value['rotated_at'].isoformat()
+            return {'value': value}
+
+        work = asyncio.create_task(rotate())
+        signal = asyncio.create_task(ctx.wait_cancel())
+        try:
+            await asyncio.wait((work, signal), return_when=asyncio.FIRST_COMPLETED)
+            if signal.done() and not work.done():
+                work.cancel()
+            try:
+                return await work
+            except asyncio.CancelledError:
+                if ctx.cancel_requested:
+                    ctx.acknowledge_cancel()
+                raise
+        finally:
+            signal.cancel()
+            await asyncio.gather(signal, return_exceptions=True)
+
+    result = await queue.run(f'node:{node_id}', execute)
+    if result.state == 'cancelled':
+        raise asyncio.CancelledError
+    if result.state != 'succeeded':
+        raise KeyRotationError(failure or 'error')
+    return result.result['value']
 
 
 def nodes_due_for_rotation(session, settings) -> list[int]:
@@ -194,7 +242,7 @@ def nodes_due_for_rotation(session, settings) -> list[int]:
 
 
 async def rotate_all_nodes(settings, crypto, session_factory, *, actor: str = "auto",
-                           node_ids=None) -> list[dict]:
+                           node_ids=None, operation_queue=None) -> list[dict]:
     """Rotate every node with a per-node key (or just ``node_ids``); one failure never aborts the rest."""
     with session_factory() as session:
         query = select(Node.id, Node.name).where(Node.ssh_private_key_enc.is_not(None))
@@ -207,8 +255,12 @@ async def rotate_all_nodes(settings, crypto, session_factory, *, actor: str = "a
     results = []
     for node_id, name in rows:
         try:
-            results.append(await rotate_node_ssh_key(node_id, settings, crypto, session_factory,
-                                                     actor=actor))
+            if operation_queue is None:
+                result = await rotate_node_ssh_key(node_id, settings, crypto, session_factory, actor=actor)
+            else:
+                result = await rotate_node_ssh_key_queued(
+                    node_id, settings, crypto, session_factory, operation_queue, actor=actor)
+            results.append(result)
         except KeyRotationError as exc:
             log.warning("key rotation failed for node %s (%s)", node_id, exc.code)
             results.append({"node_id": node_id, "name": name, "status": "failed",
@@ -220,7 +272,7 @@ async def rotate_all_nodes(settings, crypto, session_factory, *, actor: str = "a
     return results
 
 
-async def rotation_loop(stop, settings, crypto, session_factory):
+async def rotation_loop(stop, settings, crypto, session_factory, operation_queue=None):
     """Rotate due per-node keys on the live ``key_rotation_interval`` (seconds; 0 disables)."""
     while not stop.is_set():
         interval = float(settings.key_rotation_interval)
@@ -230,7 +282,8 @@ async def rotation_loop(stop, settings, crypto, session_factory):
                     due = nodes_due_for_rotation(session, settings)
                 if due:
                     results = await rotate_all_nodes(settings, crypto, session_factory,
-                                                     actor="auto", node_ids=due)
+                                                     actor="auto", node_ids=due,
+                                                     operation_queue=operation_queue)
                     failed = sum(result["status"] != "rotated" for result in results)
                     log.info("key rotation: %d rotated, %d failed", len(results) - failed, failed)
             except Exception as exc:  # noqa: BLE001 - the loop must never die

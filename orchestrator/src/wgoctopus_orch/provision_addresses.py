@@ -5,11 +5,13 @@ Only ever ADDS addresses. Existing addresses, DHCP configuration and files not o
 modified or removed. Persistence goes to a wgoctopus-owned file/drop-in per network manager; when no safe
 persistent route exists the address is added live (`ip addr add`) with a warning that it won't survive reboot.
 """
+import fnmatch
 import ipaddress
 import json
 import re
 import shlex
 
+import yaml
 from sqlalchemy import select
 
 from .models import NodeAddress
@@ -99,6 +101,12 @@ def reconcile(rows, found):
         if f is None:
             missing.append(row)
             continue
+        if row["mode"] == "static" and (
+            (row["interface"] and row["interface"] != f["iface"])
+            or (row["prefix_len"] is not None and row["prefix_len"] != f["prefix"])
+        ):
+            missing.append(row)
+            continue
         ch = {"state": "present"}
         if not row["interface"]:
             ch["interface"] = f["iface"]
@@ -165,21 +173,97 @@ def _esc(name):
 
 
 async def _persist_netplan(ex, plan, warn):
-    ok = {}
-    for iface, adds in plan.items():
-        # Only touch interfaces already defined by other netplan files: a new definition could take the iface
-        # over from another manager (and drop its DHCP lease).
-        defined = await ex.run(
-            f"grep -lsE -e {shlex.quote('^[[:space:]]+' + _esc(iface) + ':[[:space:]]*$')} /etc/netplan/*.yaml "
-            "| grep -v 90-wgoctopus-addresses.yaml", check=False)
-        if defined.rc == 0:
-            ok[iface] = adds
-        else:
-            warn(f"{iface} is not defined in any other netplan file; not writing netplan config")
-    if not ok:
+    # Ask netplan to merge foreign files with its own precedence rules.
+    cmd = '''tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT;
+for dir in lib etc run; do if [ -d /$dir/netplan ]; then
+mkdir -p "$tmp/$dir/netplan" || exit 1;
+cp -a /$dir/netplan/. "$tmp/$dir/netplan/" || exit 1; fi; done;
+rm -f "$tmp/etc/netplan/90-wgoctopus-addresses.yaml";
+netplan get --root-dir "$tmp"'''
+    config = await ex.run(cmd, check=False)
+    links = await ex.run("ip -j link show", check=False)
+    try:
+        if config.rc or links.rc:
+            raise ValueError("cannot read netplan configuration or interfaces")
+        ethernets = (yaml.safe_load(config.out) or {}).get("network", {}).get("ethernets", {}) or {}
+        names = [link["ifname"] for link in json.loads(links.out)]
+        if not isinstance(ethernets, dict):
+            raise TypeError("invalid ethernet definitions")
+    except (ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as exc:
+        warn(f"cannot safely resolve netplan interfaces: {exc}")
         return set()
     old = await _read(ex, NETPLAN_FILE)
-    merged = {i: set(a) for i, a in ok.items()}
+    if old:
+        try:
+            previous = yaml.safe_load(old)["network"]["ethernets"]
+            if not isinstance(previous, dict):
+                raise ValueError("invalid ethernet definitions")
+            for net_id, definition in previous.items():
+                foreign = ethernets.get(net_id)
+                match = foreign.get("match") if isinstance(foreign, dict) else None
+                iface = match.get("name") if isinstance(match, dict) else net_id
+                if (not isinstance(net_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", net_id)
+                        or not isinstance(definition, dict) or set(definition) != {"addresses"}
+                        or not isinstance(definition["addresses"], list)
+                        or any(not isinstance(a, str) for a in definition["addresses"])
+                        or not isinstance(foreign, dict) or not isinstance(iface, str) or iface not in names
+                        or (match is not None and (not isinstance(match, dict) or set(match) != {"name"}
+                                                   or any(c in iface for c in "*?[") or foreign.get("set-name")))):
+                    raise ValueError(f"unsafe existing definition {net_id}")
+                for other_id, other in ethernets.items():
+                    if other_id == net_id:
+                        continue
+                    other_match = other.get("match") if isinstance(other, dict) else None
+                    if (other_match is None and other_id == iface) or (isinstance(other_match, dict)
+                            and isinstance(other_match.get("name"), str)
+                            and fnmatch.fnmatchcase(iface, other_match["name"])):
+                        raise ValueError(f"ambiguous existing definition {net_id}")
+            if old != render_netplan({key: value["addresses"] for key, value in previous.items()}):
+                raise ValueError("file is not in the managed format")
+        except (ValueError, TypeError, KeyError, AttributeError, yaml.YAMLError) as exc:
+            warn(f"cannot safely update {NETPLAN_FILE}: {exc}; file left unchanged")
+            return set()
+    ok, by_id = {}, {}
+    for iface, adds in plan.items():
+        candidates, unsafe = [], False
+        for net_id, definition in ethernets.items():
+            if not isinstance(net_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", net_id):
+                unsafe = True
+                continue
+            if not isinstance(definition, dict):
+                unsafe = True
+                continue
+            match = definition.get("match")
+            if match is None:
+                matches = net_id == iface
+            elif isinstance(match, dict) and isinstance(match.get("name"), str):
+                matches = fnmatch.fnmatchcase(iface, match["name"])
+                if matches and (match["name"] != iface or set(match) != {"name"} or definition.get("set-name")
+                                or any(n != iface and fnmatch.fnmatchcase(n, match["name"]) for n in names)):
+                    unsafe = True
+            else:
+                unsafe = True
+                continue
+            if matches:
+                candidates.append(net_id)
+        if unsafe or len(candidates) != 1:
+            warn(f"{iface}: netplan definition missing or ambiguous; not writing netplan config")
+            continue
+        configured = ethernets[candidates[0]].get("addresses", []) or []
+        if not isinstance(configured, list):
+            warn(f"{iface}: invalid netplan addresses; not writing netplan config")
+            continue
+        ok[iface] = adds
+        existing = {a for a in configured if isinstance(a, str)}
+        needed = set(adds) - existing
+        if needed:
+            by_id.setdefault(candidates[0], set()).update(needed)
+    if not ok:
+        return set()
+    if not by_id:
+        return set(ok)
+    old = await _read(ex, NETPLAN_FILE)
+    merged = by_id
     cur = None
     for line in old.splitlines():
         if m := re.match(r"^    (\S+):$", line):
@@ -239,12 +323,21 @@ async def _persist_nm(ex, plan, warn):
         if not con or con == "--":
             warn(f"no NetworkManager connection is active on {iface}; not writing config")
             continue
-        for a in adds:
-            key = "ipv6" if ":" in a else "ipv4"
-            await ex.run(f"nmcli connection modify {shlex.quote(con)} +{key}.addresses {shlex.quote(a)}")
-        if (await ex.run(f"nmcli device reapply {shlex.quote(iface)}", check=False)).rc != 0:
-            warn(f"nmcli device reapply {iface} failed; connection updated but may not be active")
-        done.add(iface)
+        existing = {}
+        for key in ("ipv4", "ipv6"):
+            res = await ex.run(f"nmcli -e no -g {key}.addresses connection show {shlex.quote(con)}", check=False)
+            if res.rc:
+                warn(f"cannot read NetworkManager {key} addresses for {iface}; not writing config")
+                break
+            existing[key] = set(res.out.replace(",", " " ).split())
+        else:
+            for a in set(adds):
+                key = "ipv6" if ":" in a else "ipv4"
+                if a not in existing[key]:
+                    await ex.run(f"nmcli connection modify {shlex.quote(con)} +{key}.addresses {shlex.quote(a)}")
+            if (await ex.run(f"nmcli device reapply {shlex.quote(iface)}", check=False)).rc != 0:
+                warn(f"nmcli device reapply {iface} failed; connection updated but may not be active")
+            done.add(iface)
     return done
 
 
@@ -293,6 +386,13 @@ async def addresses(ctx):
             warn(f"{r['address']} ({r['mode']}) is absent on the node and is not managed by wgoctopus")
     mgmt = _mgmt_iface(ctx.node, found)
     plan, targets = {}, {}
+    # Runtime presence does not establish persistence.
+    by_addr = {f["address"]: f for f in found}
+    for r in rows:
+        f = by_addr.get(norm(r["address"]))
+        if (r not in missing and r["mode"] == "static" and f and not f["dynamic"]
+                and IFACE_RE.fullmatch(f["iface"]) and f["prefix"] is not None):
+            plan.setdefault(f["iface"], []).append(f"{r['address']}/{f['prefix']}")
     defaults = {}
     for r in add_rows:
         fam = family_of(r["address"])
@@ -325,18 +425,27 @@ async def addresses(ctx):
         else:
             for iface in set(plan) - persisted:
                 warn(f"addresses on {iface} are live only and will NOT survive reboot")
+        add_failures = {}
+        runtime_plan = {(iface, f"{addr}/{prefix}") for iface, prefix, addr in targets.values()}
         for iface, items in plan.items():
             for a in items:
+                if (iface, a) not in runtime_plan:
+                    continue
                 res = await ex.run(f"ip addr add {shlex.quote(a)} dev {shlex.quote(iface)}", check=False)
-                if res.rc and "exists" not in (res.err + res.out).lower():
-                    errors.append(f"ip addr add {a} dev {iface} failed: {res.err.strip()[-200:]}")
+                if res.rc:
+                    add_failures[(iface, a)] = res.err.strip()
                 else:
                     ctx.log(f"added {a} dev {iface}")
         after = {f["address"]: f for f in await scan(ex)}
         for rid, (iface, prefix, addr) in targets.items():
             f = after.get(norm(addr))
             row = next(r for r in add_rows if r["id"] == rid)
-            if f:
+            failure = add_failures.get((iface, f"{addr}/{prefix}"))
+            if not (f and f["iface"] == iface and f["prefix"] == prefix):
+                errors.append(f"ip addr add {addr}/{prefix} dev {iface} verification failed: "
+                              f"{failure or 'unexpected interface, prefix or absent address'}")
+                updates[rid] = {"state": "missing", "interface": iface, "prefix_len": prefix}
+            elif f:
                 updates[rid] = {"state": "added", **({"interface": f["iface"]} if not row["interface"] else {}),
                                 **({"prefix_len": f["prefix"]} if row["prefix_len"] is None else {})}
             else:
@@ -346,7 +455,7 @@ async def addresses(ctx):
     for e in errors:
         ctx.log("error: " + e)
     if errors:
-        raise ProvisionError("; ".join(errors)[:500])
+        raise ProvisionError("; ".join(errors))
     ctx.log("addresses verified: " + ", ".join(f"{r['address']}={updates[r['id']]['state']}" for r in rows))
 
 

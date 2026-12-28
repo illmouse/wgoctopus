@@ -104,3 +104,25 @@ def approved_ssh_node(session):
         return factory, node
 
     return approve
+
+
+class LockProcess:
+    def __init__(self):
+        self.stdout = self
+        self.closed = False
+
+    async def readline(self):
+        return b'wgoctopus-lock-ready\n'
+
+    def close(self):
+        self.closed = True
+
+    async def wait_closed(self):
+        assert self.closed
+
+
+class LockConnection:
+    async def create_process(self, command, *, encoding):
+        assert command.startswith('sudo -n flock -x ')
+        assert encoding is None
+        return LockProcess()

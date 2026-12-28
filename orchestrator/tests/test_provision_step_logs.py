@@ -57,3 +57,50 @@ def test_step_logs_are_isolated(session, crypto, outcome):
             "ok": "succeeded", "skipped": "succeeded",
             "failed": "failed", "cancelled": "cancelled",
         }[outcome]
+
+
+@pytest.mark.parametrize('status', [7, None])
+def test_command_failure_logs_output_and_redacts_before_truncation(session, crypto, status):
+    from types import SimpleNamespace
+
+    from wgoctopus_orch.provision import SshExecutor
+
+    class Process:
+        async def wait(self):
+            return SimpleNamespace(exit_status=status, stdout=b'x' * 1800 + b' agent-token tail',
+                                   stderr=b'error agent-token')
+
+    class Connection:
+        async def create_process(self, command, **kwargs):
+            if command.startswith('flock -x '):
+                from conftest import LockProcess
+                return LockProcess()
+            return Process()
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    async def command(ctx):
+        await ctx.executor.run('test')
+
+    factory = sessionmaker(bind=session.get_bind(), expire_on_commit=False)
+    with factory.begin() as s:
+        node = Node(name='command-logs', ssh_host='host', ssh_user='root', mgmt_mode='push',
+                    agent_token_enc=crypto.encrypt('agent-token'))
+        s.add(node)
+        s.flush()
+        node_id = node.id
+    runner = ProvisionRunner(factory, crypto, crypto,
+        executor_factory=lambda *_: SshExecutor(Connection()), steps=[Step('command', command)])
+    job_id = runner.create_job(node_id)
+    asyncio.run(runner.run_job(job_id))
+    with factory() as s:
+        job = s.get(ProvisionJob, job_id)
+        step = s.scalar(select(ProvisionStep).where(ProvisionStep.job_id == job_id))
+        assert job.state == step.state == 'failed'
+        assert 'agent-token' not in job.error and 'agent-token' not in step.log
+        assert 'tail' in step.log and 'error ***' in step.log
+        assert ('rc=7' if status else 'outcome unknown') in step.log

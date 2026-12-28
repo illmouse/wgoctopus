@@ -1,13 +1,19 @@
 # Backup and Restore
 
-Status: tooling and procedure are implemented for the current production store
-(SQLite). The restore drill is documented below but **has not been executed yet**;
+Status: this guide covers the online backup command and manual restore procedure.
+The restore drill is documented below but **has not been executed yet**;
 run it before relying on these backups in production.
 
 Scope: the single-process orchestrator with a SQLite database
 (`WGOCTOPUS_DATABASE_URL`, default `sqlite:///./wgoctopus.db`). The backup command
-refuses in-memory and non-SQLite databases; for PostgreSQL/MySQL use that database's
-native online backup and keep the master key separately as described here.
+refuses in-memory and non-SQLite databases. SQLite is the only supported store.
+
+The [storage and recovery requirements](architecture.md#storage-and-recovery)
+call for regular snapshots and recovery from a default backup location when
+startup fails. The backup paths below are examples, not defaults. The manual
+procedure does not imply automatic recovery on startup. A startup error alone
+does not prove corruption: check the path, permissions and matching key before
+restoring.
 
 ## What must be captured
 
@@ -185,7 +191,7 @@ Run this before production, on a disposable instance or a copy of real data:
 | `the destination is a symbolic link` | Choose a regular file path; symlinks are never followed. |
 | `<path> exists; pass --force` | The destination is already present; move it away or use `--force` deliberately. |
 | `backup integrity check failed` | The copy is corrupt; discard it and retry from the live source. |
-| `online backup supports SQLite only` | Use the database's native online backup and handle the key separately. |
+| `online backup supports SQLite only` | Check that the source is the intended on-disk SQLite database. |
 | `master key does not match the database` | Wrong/old key for this snapshot; supply the key captured with it. |
 | `no master key is available` | Place `master.key` in the data directory or set `WGOCTOPUS_MASTER_KEY_FILE`. |
 

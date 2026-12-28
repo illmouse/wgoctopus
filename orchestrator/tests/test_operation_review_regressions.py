@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import uuid
 
 import pytest
@@ -6,6 +7,61 @@ import pytest
 from wgoctopus_orch.db import make_engine, make_session_factory
 from wgoctopus_orch.models import Base
 from wgoctopus_orch.operation_manager import OperationManager
+
+
+@pytest.mark.parametrize('cancel_recovery', [False, True])
+def test_recovery_read_drains_before_shutdown(tmp_path, cancel_recovery):
+    engine = make_engine(f"sqlite:///{tmp_path / 'recovery-read.db'}")
+    Base.metadata.create_all(engine)
+    sessions = make_session_factory(engine)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def blocked_session():
+        entered.set()
+        try:
+            if not release.wait(5):
+                raise TimeoutError('read worker not released')
+            return sessions()
+        finally:
+            finished.set()
+
+    async def scenario():
+        manager = OperationManager(blocked_session)
+        recovery = asyncio.create_task(manager.recover_pending())
+        shutdown = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            if cancel_recovery:
+                recovery.cancel()
+                await asyncio.sleep(0)
+                recovery.cancel()
+            shutdown = asyncio.create_task(manager.shutdown())
+            await asyncio.sleep(0)
+            shutdown.cancel()
+            await asyncio.sleep(0)
+            shutdown.cancel()
+            assert not recovery.done()
+            assert not shutdown.done()
+            assert not finished.is_set()
+            with pytest.raises(RuntimeError, match='shutting down'):
+                await manager.recover_pending()
+        finally:
+            release.set()
+        if cancel_recovery:
+            with pytest.raises(asyncio.CancelledError):
+                await recovery
+        else:
+            assert await recovery == {}
+        with pytest.raises(asyncio.CancelledError):
+            await shutdown
+        assert finished.is_set()
+        await manager.shutdown()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+        engine.dispose()
 
 
 def test_cancelled_shutdown_waits_for_executor_cleanup(tmp_path):

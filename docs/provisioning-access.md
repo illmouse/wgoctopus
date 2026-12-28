@@ -1,35 +1,26 @@
 # Provisioning access limitations
 
-The installer refuses existing accounts and homes unless a root-owned pending
-journal proves an earlier attempt created the same account with the same key.
-A retry is allowed only before handoff, while the recorded home remains empty
-and root-owned. Other partial states require manual investigation. Provisioning
-jobs can reuse the persisted candidate key for a matching retry.
+The current management installer creates an absent account using `useradd`,
+adds the key to its guarded home, and stages a `visudo`-validated policy at
+`/etc/sudoers.d/wgoctopus-<username>`. It refuses an existing account unless
+the exact root-owned policy already exists. In particular an interruption after
+`useradd` and before policy publication requires manual investigation: there is
+no durable ownership evidence for safely distinguishing that account from an
+unrelated existing account. A trusted existing policy is retained on retry;
+conflicting files are not replaced. `/etc/sudoers.d/<username>` is not changed.
+The management account controls its home; root and the account database are
+trusted, and stale UID-based grants on recycled hosts are outside this check.
+Each new provisioning job generates a fresh candidate, including after a failed
+job. A matching pending candidate is validated before replacement; previously
+installed authorized keys are retained. The stored management identity changes
+only after the new key passes SSH and passwordless sudo verification. Failed
+attempts can leave unused keys on the host and require later operator review.
 
-First creation requires Python 3, OpenSSL, and shadow-utils on the target. The
-default home parent comes from `useradd -D`; it must already exist and every
-ancestor must be a root-owned directory without group or world write access.
-Symlinks and existing home paths are refused. The new home is exclusively
-created as root-owned, and the account is initially created with a locked
-password and non-login shell. The installer writes and syncs its key before
-transferring ownership and enabling the shell. To support SSH configurations
-that reject locked accounts, it installs a randomly generated, discarded
-password hash when enabling the account. The threat boundary assumes root
-and the account database are trusted and that no other process can already act
-as the newly allocated UID. Account provisioning also assumes there are no stale
-UID-based filesystem grants, ACLs, scheduled jobs, or other resources belonging
-to a prior account with that UID. A numeric account lookup does not establish
-that the UID has never been used. On recycled hosts, operators must establish an
-appropriate account identity policy outside this installer. Once ownership is transferred, the new account
-controls its home; this procedure provides no protection against that account
-after handoff.
-
-The sudoers policy is staged and checked with `visudo` before it is linked at
-`/etc/sudoers.d/wgoctopus-<username>`. An existing destination is left untouched
-and requires manual investigation. `/etc/sudoers.d/<username>` is not changed.
-
-The installer journal permits the limited pending retry described above;
-failures before the journal is recorded or after handoff require investigation.
+Migration 0038 records the management username independently at new handoffs.
+Historical handoffs lack independent username evidence. Retry uses the current
+node username with the approved host identity and verifies its management key
+and sudo access; it cannot detect username drift predating the retry. It never
+falls back to bootstrap credentials. Newly recorded usernames reject drift.
 The cleanup transaction uses `provision_journal.py` for durable target-side
 state. The cleanup planner refuses authorized_keys entries with options,
 including quoted options, rather than approximating their grammar.
@@ -49,12 +40,12 @@ has not been used on a live node. Older checkpoints default to unknown even if t
 contain a configured key. Same-user or confirmed shared-key handoffs are
 protected. Existing checkpoint status and provenance are preserved on retry.
 
-With explicit `harden: true` and confirmed key-only root bootstrap, the runner
-verifies management SSH and sudo, records an encrypted durable intent and exact
-preimage and postimage, and removes only the confirmed bootstrap key using the
-retained connection. It verifies management access again before marking cleanup
-complete. This is bootstrap key retirement, not global SSH, firewall, PAM or
-fail2ban hardening. `harden: false` retains bootstrap access.
+With explicit `harden: true`, the runner verifies management SSH and sudo,
+then disables root SSH login and enables the fail2ban sshd jail. It does not
+change non-root SSH authentication settings. Unsupported distributions or
+fail2ban setup failures fail the job. `harden: false` leaves these settings
+unchanged. The separate bootstrap key cleanup machinery is not invoked by this
+hardening step.
 
 Cleanup supports only root's existing root-controlled authorized_keys file. It
 checks the effective sshd policy for the connection, requires UseDNS=no and no
@@ -111,6 +102,22 @@ that verifies the new account is never activated. The four old malformed passwd
 records (empty, root UID, unsafe home, wrong name) are tested against the
 production creation helper; mismatched home has an additional explicit test.
 
+## Legacy handoff identity
+
+Handoffs created before the management username was persisted have a NULL
+`management_user`. A retry does not reject them solely for that reason: it
+validates the stored management key pair and other available identity data,
+then verifies management SSH and sudo before continuing. Missing or invalid
+keys, unavailable access, and other identity mismatches fail the job without
+bootstrap fallback. A fresh management key is installed and verified before
+the new credentials are committed. Previously installed keys are retained.
+
+The current node username is not independent evidence of the account originally
+verified. A successful retry cannot establish whether that username drifted
+before the retry; operators must investigate using trusted records if that
+assurance is required. Existing NULL usernames are not backfilled by retry.
+Recorded non-NULL usernames reject drift.
+
 ## Cleanup intent interface
 
 The runner reads the guarded remote preimage and records a validated encrypted
@@ -118,3 +125,18 @@ recovery plan after fresh management verification. The standalone
 `verify_and_record_cleanup_intent` instead accepts caller-supplied bytes; these
 are not an authenticated remote snapshot. `FreshManagementProof` is a trusted
 caller assertion, not a security token.
+
+SSH hardening refuses an existing `/etc/ssh/wgoctopus-hardening.conf` unless
+it exactly matches the managed policy and is root-owned, regular, not writable
+by group or others, and has no POSIX ACL; unavailable ACL metadata fails closed.
+Symlinks are refused. Rollback restores the original main configuration and
+removes the policy only if it is still the file created by that invocation.
+
+For a new management account, the installer generates a random 256-bit password
+and uses the system `openssl passwd` utility to store its SHA-512 hash. The
+plaintext is sent through stdin and is not stored or logged. This is an unknown
+password, not a disabled password: a correct password can authenticate if the
+SSH and PAM policy permits it. An existing account password is not changed, but its management SSH key may be added. The node
+must have OpenSSL and a compatible system password verifier; management SSH
+and sudo are verified before handoff. Compatibility with every distribution
+and PAM policy is not guaranteed.
