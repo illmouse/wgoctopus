@@ -11,7 +11,6 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from .config import database_url
 from .db import make_engine, make_session_factory, upgrade_to_head
 from .importer import _columns, _database_url
 from .models import AdminUsernameHistory, BotUser, Peer, UserRequest
@@ -52,6 +51,7 @@ def run_import(source, *, dry_run=False, db_url=None, out=None):
     problems = 0
     engine = None
     try:
+        url = _database_url(db_url)
         path = Path(source).resolve()
         with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as src:
             users, requests, history = (_rows(src, table) for table in
@@ -96,7 +96,6 @@ def run_import(source, *, dry_run=False, db_url=None, out=None):
                 problems += 1
         if problems:
             raise ValueError("INVALID_SOURCE")
-        url = _database_url(db_url or database_url())
         upgrade_to_head(url)
         engine = make_engine(url)
         factory = make_session_factory(engine)

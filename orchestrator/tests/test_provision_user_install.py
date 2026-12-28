@@ -100,7 +100,7 @@ def first_install(tmp_path, monkeypatch):
     def fake_fstat(fd):
         info = original_fstat(fd)
         path = os.readlink(f'/proc/self/fd/{fd}')
-        if path in ('/', '/tmp') or (path.startswith('/tmp/') and not path.startswith(str(home))):
+        if path in {str(ancestor) for ancestor in home.parents}:
             values = list(info)
             values[4] = 0
             if path == '/tmp':

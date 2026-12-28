@@ -1,11 +1,25 @@
+import os
+from configparser import Error as ConfigParserError
 from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
+from wgoctopus_orch.config import DatabaseURLInvalid, validate_database_url
 from wgoctopus_orch.models import Base
 
 config = context.config
+if config.attributes.get("wgoctopus_explicit_url"):
+    url = config.get_main_option("sqlalchemy.url")
+elif config.cmd_opts is not None and "WGOCTOPUS_DATABASE_URL" in os.environ:
+    url = os.environ["WGOCTOPUS_DATABASE_URL"]
+else:
+    try:
+        url = config.file_config.get(config.config_ini_section, "sqlalchemy.url", fallback="")
+    except ConfigParserError:
+        raise DatabaseURLInvalid("Database URL must be a file-backed SQLite URL") from None
+validate_database_url(url)
+config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
 if config.config_file_name:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 target_metadata = Base.metadata

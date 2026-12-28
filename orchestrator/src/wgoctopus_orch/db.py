@@ -7,11 +7,11 @@ from alembic.config import Config
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
-from .config import database_url
+from .config import database_url, validate_database_url
 
 
 def make_engine(url: str | None = None):
-    url = url or database_url()
+    url = validate_database_url(database_url() if url is None else url)
     kwargs = {"connect_args": {"check_same_thread": False, "timeout": 30}} if url.startswith("sqlite") else {}
     engine = create_engine(url, **kwargs)
     if url.startswith("sqlite"):
@@ -31,12 +31,11 @@ def make_session_factory(engine):
 
 
 def upgrade_to_head(url: str | None = None) -> None:
+    url = validate_database_url(database_url() if url is None else url)
     here = Path(__file__).resolve().parents[2]
     root = Path(__import__("os").getenv("WGOCTOPUS_MIGRATIONS_PATH", str(here / "migrations")))
     config = Config(__import__("os").getenv("WGOCTOPUS_ALEMBIC_CONFIG", str(here / "alembic.ini")))
     config.set_main_option("script_location", str(root))
-    if url:
-        config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
-    elif database_url() != "sqlite:///./wgoctopus.db":
-        config.set_main_option("sqlalchemy.url", database_url().replace("%", "%%"))
+    config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
+    config.attributes["wgoctopus_explicit_url"] = True
     command.upgrade(config, "head")

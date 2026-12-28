@@ -23,7 +23,7 @@ from sqlalchemy import select
 from . import service
 from .awgcps import validate_cps_chain
 from .awgparams import validate_3x_fields
-from .config import database_url
+from .config import database_url, validate_database_url
 from .crypto import Crypto
 from .db import make_engine, make_session_factory, upgrade_to_head
 from .keys import derive_public, generate_keypair
@@ -683,8 +683,11 @@ _apply = apply_parsed  # backward-compatible internal alias
 
 
 def _database_url(value: str | None) -> str:
-    url = value or database_url()
-    return url if "://" in url else f"sqlite:///{Path(url).resolve()}"
+    url = database_url() if value is None else value
+    if (value is not None and value and "://" not in value
+            and value != ":memory:" and not value.startswith(("file:", "sqlite:")) and not re.match(r"^sqlite[+][^/]*:", value)):
+        url = f"sqlite:///{Path(value).resolve()}"
+    return validate_database_url(url)
 
 
 def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = False,
@@ -700,6 +703,7 @@ def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = Fals
     status, result = "DRY-RUN" if dry_run else "COMMITTED", "OK"
     failure = None
     try:
+        url = _database_url(db_url)
         parsed = parse_amnezia(source) if kind == "amnezia" else parse_wgeasy(source, bot_db)
         problems = validate_parsed(parsed)
         if problems:
@@ -732,7 +736,6 @@ def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = Fals
                     rendered_peers = sum(len(interface.get("peers", [])) for interface in state["interfaces"])
                 engine.dispose()
             if not dry_run:
-                url = _database_url(db_url)
                 if os.getenv("WGOCTOPUS_AUTO_MIGRATE", "true").lower() == "true":
                     upgrade_to_head(url)
                 engine = make_engine(url)

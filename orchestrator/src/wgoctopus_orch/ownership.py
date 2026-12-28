@@ -37,7 +37,7 @@ def _database_path(url: str) -> Path:
             or not name or name == ":memory:" or name.startswith("file:")):
         raise OwnershipError("Only local file-backed SQLite URLs without URI options are supported")
     try:
-        path = Path(name).resolve(strict=True)
+        path = Path(os.path.abspath(name)).resolve(strict=True)
         info = path.stat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OwnershipError("Database must be a regular file without hard links")

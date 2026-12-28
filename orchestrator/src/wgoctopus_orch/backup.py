@@ -13,6 +13,8 @@ from pathlib import Path
 
 from sqlalchemy.engine import make_url
 
+from .config import validate_database_url
+
 
 class BackupError(RuntimeError):
     """A backup that cannot be taken safely; the message is meant for the operator."""
@@ -37,6 +39,7 @@ def _sidecars(database: Path) -> tuple[Path, ...]:
 def sqlite_path(url: str) -> Path:
     """Resolve a SQLite database URL to an existing file, never creating the source."""
     try:
+        validate_database_url(url)
         parsed = make_url(url)
     except Exception:  # noqa: BLE001 - SQLAlchemy raises ArgumentError for malformed URLs
         raise BackupError("invalid database URL; check --db / WGOCTOPUS_DATABASE_URL") from None
@@ -49,7 +52,7 @@ def sqlite_path(url: str) -> Path:
     name = parsed.database
     if not name or name == ":memory:":
         raise BackupError("cannot back up an in-memory SQLite database")
-    path = Path(name).expanduser()
+    path = Path(os.path.abspath(name))
     path = _resolve(path)
     if not path.is_file():
         raise BackupError(

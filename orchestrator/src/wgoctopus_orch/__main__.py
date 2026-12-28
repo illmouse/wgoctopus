@@ -5,6 +5,7 @@ import sys
 import uvicorn
 
 from .api import create_app
+from .config import validate_database_url
 
 
 def _key_command(name, argv):
@@ -24,8 +25,9 @@ def _key_command(name, argv):
         parser.add_argument("--stdout", action="store_true")
         parser.add_argument("--force", action="store_true")
     args = parser.parse_args(argv)
-    data_dir = keystore.data_dir_for(args.db)
     try:
+        validate_database_url(args.db)
+        data_dir = keystore.data_dir_for(args.db)
         if name == "export-key":
             if bool(args.out) == args.stdout:
                 raise RuntimeError("pass exactly one of --out FILE or --stdout")
@@ -106,6 +108,7 @@ def _recovery_command(name, argv):
         parser.add_argument("--password-file")
     args = parser.parse_args(argv)
     try:
+        validate_database_url(args.db)
         if name == "reset-admin":
             if args.password_file:
                 password = Path(args.password_file).read_text().rstrip("\r\n")
@@ -295,9 +298,10 @@ def _rotate_keys_command(name, argv):
                         help="actually rotate; without it this is a dry run")
     args = parser.parse_args(argv)
     try:
+        validate_database_url(args.db)
         with ownership.acquire(args.db):
             return _rotate_keys_owned(args, keystore, make_engine, make_session_factory, upgrade_to_head)
-    except ownership.OwnershipError as exc:
+    except RuntimeError as exc:
         print(f"error: {exc}; stop the API before rotating keys", file=sys.stderr)
         return 1
 

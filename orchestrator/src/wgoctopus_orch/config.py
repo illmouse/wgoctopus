@@ -7,6 +7,30 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+class DatabaseURLInvalid(RuntimeError):
+    """The database URL is not a supported file-backed SQLite URL."""
+
+
+def validate_database_url(value: str) -> str:
+    from sqlalchemy.engine import make_url
+
+    try:
+        parsed = make_url(value)
+        valid = (parsed.drivername in ("sqlite", "sqlite+pysqlite")
+                 and not parsed.query and "?" not in value
+                 and parsed.username is None and parsed.password is None
+                 and parsed.host is None and parsed.port is None
+                 and parsed.database and parsed.database != ":memory:"
+                 and not parsed.database.startswith("file:"))
+    except Exception:
+        valid = False
+    if not valid:
+        raise DatabaseURLInvalid(
+            "Database URL must be a file-backed sqlite:/// or sqlite+pysqlite:/// URL without query parameters"
+        ) from None
+    return value
+
+
 def database_url() -> str:
     return os.getenv("WGOCTOPUS_DATABASE_URL", "sqlite:///./wgoctopus.db")
 

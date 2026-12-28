@@ -76,7 +76,7 @@ def data_dir_for(url: str | None) -> Path | None:
     if url:
         parsed = make_url(url)
         if parsed.get_backend_name() == "sqlite" and parsed.database not in (None, "", ":memory:"):
-            return Path(parsed.database).resolve().parent
+            return Path(os.path.abspath(parsed.database)).resolve().parent
     return None
 
 

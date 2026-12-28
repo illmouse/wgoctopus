@@ -52,7 +52,7 @@ from . import service_users as users
 from . import setup as setup_mode
 from .alerts import AlertDispatcher, NotifyError, TelegramNotifier
 from .backend import backend_details, hop_link_details, require_instance_backend, validate_node_backends
-from .config import database_url
+from .config import database_url, validate_database_url
 from .crypto import Crypto
 from .db import make_engine, make_session_factory, upgrade_to_head
 from .device_stats import (
@@ -459,7 +459,15 @@ class ProbeIn(Strict):
 
 
 def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=None, alerts=None, notifier=None, failover=None, bot=None, pull_server=None, provision=None, oidc_transport=None):
-    engine = make_engine(database_url()) if session_factory is None else None
+    if session_factory is not None and migrate is True:
+        raise ValueError("Migrate injected session factories separately")
+    if session_factory is None:
+        from sqlalchemy.engine import make_url
+        parsed = make_url(validate_database_url(database_url()))
+        db_url = parsed.set(database=os.path.abspath(parsed.database)).render_as_string(hide_password=False)
+    else:
+        db_url = None
+    engine = make_engine(db_url) if session_factory is None else None
     sessions = session_factory or make_session_factory(engine)
     if crypto is None and session_factory is None:
         cipher = DeferredCrypto()  # real key is loaded in lifespan, after migrations
@@ -518,9 +526,9 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         health_task = None
         operation_manager = None
         try:
-            if migrate if migrate is not None else os.getenv("WGOCTOPUS_AUTO_MIGRATE", "true").lower() == "true":
+            if session_factory is None and (migrate if migrate is not None else os.getenv("WGOCTOPUS_AUTO_MIGRATE", "true").lower() == "true"):
                 try:
-                    upgrade_to_head()
+                    upgrade_to_head(db_url)
                 except Exception:
                     log.exception("Database migration failed")
                     raise
@@ -531,7 +539,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             with sessions.begin() as session:
                 users.ensure_system_user(session)
             if defer_crypto:
-                cipher.bind(load_crypto(sessions, data_dir_for(database_url())))
+                cipher.bind(load_crypto(sessions, data_dir_for(db_url if db_url is not None else database_url())))
                 app.state.key_info = cipher.info
             try:
                 api_tokens.adopt_legacy_hash(sessions, cipher)  # needs the key; must precede the first request
@@ -570,7 +578,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                             log.warning("admin password re-applied from env")
             setup_state.begin(sessions, web_enabled=alert_settings.web_enabled,
                               password_configured=bool(alert_settings.web_admin_password),
-                              oidc_enabled=bool(alert_settings.oidc_enabled), data_dir=data_dir_for(database_url()))
+                              oidc_enabled=bool(alert_settings.oidc_enabled), data_dir=data_dir_for(db_url if db_url is not None else database_url()))
             app.state.bootstrap_last_apply = None
             if alert_settings.bootstrap_file and alert_settings.bootstrap_apply:
                 try:

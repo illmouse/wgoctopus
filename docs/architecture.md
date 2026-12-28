@@ -39,11 +39,23 @@ Candidates are enabled AWG standby placements with `IN_SYNC` node status and a s
 
 ## Storage and recovery
 
-SQLite is the only supported database. Deployment must run only one orchestrator
-instance at a time, including during upgrades. Stop the old instance before
+The application database contract permits only file-backed `sqlite:///...` and
+`sqlite+pysqlite:///...` URLs, with relative or absolute paths. The default is
+`sqlite:///./wgoctopus.db` when `WGOCTOPUS_DATABASE_URL` is absent. Empty URLs,
+in-memory and SQLite URI databases, query parameters, other drivers and other
+backends are rejected before engine creation or migration. Import commands also
+accept an ordinary filesystem path. Direct Alembic uses the environment URL when
+set and otherwise its configured URL; the application migration helper uses its
+explicit target or the application default. Other programmatic Alembic callers
+use their configured URL. Filesystem ownership checks are separate.
+
+Deployment must run only one orchestrator instance and one worker at a time,
+including during upgrades. Stop the old instance before
 starting its replacement. This is a deployment precondition, not an application
 invariant. Do not design detection, exclusion or other safeguards against a
-second instance. SQLite WAL relies on host-local shared memory: different hosts
+second instance. Existing cooperative local ownership protects its participating
+operations only; it is not a general instance-exclusion guarantee. Remote flock
+is separate. SQLite WAL relies on host-local shared memory: different hosts
 cannot concurrently access the same live WAL database via shared storage.
 
 Regular, consistent SQLite backups and a way to restore them are required.
