@@ -72,7 +72,6 @@ def load_approved_identity_in_session(session, node, expected=None):
     """Validate an approval in the caller's write transaction.
 
     The caller must serialize writers using BEGIN IMMEDIATE on SQLite.
-    PostgreSQL locks Node then NodeIdentity until the caller ends the transaction.
     """
     node_id = getattr(node, 'id', None)
     if session is None or not session.in_transaction() or node_id is None:

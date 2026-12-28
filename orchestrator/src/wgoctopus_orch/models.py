@@ -555,8 +555,7 @@ class CoordinatorTicket(Base):
         CheckConstraint("state IN ('waiting', 'active', 'cancelled', 'released')",
                         name="ck_coordinator_ticket_state"),
         Index("uq_coordinator_active", "resource_id", unique=True,
-              sqlite_where=text("state = 'active'"),
-              postgresql_where=text("state = 'active'")),
+              sqlite_where=text("state = 'active'")),
         Index("ix_coordinator_queue", "resource_id", "state", "sequence"),
     )
 

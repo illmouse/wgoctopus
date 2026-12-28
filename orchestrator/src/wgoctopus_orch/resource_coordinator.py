@@ -7,7 +7,6 @@ from threading import get_ident
 from typing import Awaitable, Callable, Protocol
 
 from sqlalchemy import select, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -45,8 +44,6 @@ def begin(session: Session) -> None:
     dialect = session.get_bind().dialect.name
     if dialect == "sqlite":
         session.execute(text("BEGIN IMMEDIATE"))
-    elif dialect == "postgresql":
-        session.begin()
     else:
         raise ValueError(f"unsupported coordinator database: {dialect}")
 
@@ -66,8 +63,6 @@ def _lock(session: Session, resource_id: str) -> CoordinatorResource:
         if not raw.in_transaction:
             raise RuntimeError("SQLite requires begin() before any SQL")
         insert = sqlite_insert
-    elif dialect == "postgresql":
-        insert = pg_insert
     else:
         raise ValueError(f"unsupported coordinator database: {dialect}")
     session.execute(

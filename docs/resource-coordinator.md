@@ -30,13 +30,8 @@ not permission to launch a second task. Manager integration must reconcile task
 identity and ownership. Restart recovery, periodic scans, remote fencing and
 GC are outside this module.
 
-Only SQLite is supported. Optional PostgreSQL tests do not imply deployment
-support. They require an explicitly configured `WGOCTOPUS_TEST_POSTGRES_URL`
-pointing to a dedicated local test database whose name begins with `test_`.
-Only localhost TCP addresses are accepted and URL query options are rejected.
-Each test creates and drops its own randomly named schema; the test user needs
-CREATE privileges. Never use a production server or database. SQLite uses
-temporary files and serializes writers across resources.
+Only SQLite is supported. Tests use temporary SQLite files, which serialize
+writers across resources.
 The #23 integration must test combined transactions and manager races.
 
 ## Experimental manager guard
@@ -87,8 +82,7 @@ SQLite fake-manager tests persist exact operation identity and cleanup
 confirmation alongside release in one transaction, then re-read both in a fresh
 session after lost acknowledgement and simulated restart. This models durable
 evidence only. Manager tests separately cover actual local task completion
-and cleanup with FIFO integration. Multi-process fencing and PostgreSQL
-recovery integration remain outside the supported scope.
+and cleanup with FIFO integration. Multi-process fencing remains outside the supported scope.
 
 ## Operation manager status and retention
 

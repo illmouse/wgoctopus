@@ -67,8 +67,8 @@ Migration 0032 stores candidate keys and cleanup recovery state. Back up the
 database and encryption key before upgrade or downgrade. Downgrading 0032 drops
 all three provisioning tables, including pending candidates and recovery images;
 resolve pending handoffs first and retain a consistent restorable backup. The
-DEK rotation includes both encrypted provisioning fields. PostgreSQL execution
-has not been tested; the multiprocess claim test uses file-backed SQLite. The
+DEK rotation includes both encrypted provisioning fields. The multiprocess claim
+test uses file-backed SQLite. The
 AsyncSSH loopback test exercises the bundled engine and SQLite intent with a
 disposable file; it substitutes binding and root ownership in the test process.
 Binding and ownership guards have separate tests. Root-only permission tests

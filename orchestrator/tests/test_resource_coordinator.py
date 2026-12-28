@@ -1,13 +1,11 @@
 import asyncio
-import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, select, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from wgoctopus_orch import resource_coordinator as c
@@ -15,37 +13,8 @@ from wgoctopus_orch.models import CoordinatorResource, CoordinatorTicket
 
 
 @pytest.fixture
-def postgres_url():
-    raw = os.getenv("WGOCTOPUS_TEST_POSTGRES_URL")
-    if not raw:
-        pytest.skip("WGOCTOPUS_TEST_POSTGRES_URL not set")
-    url = make_url(raw)
-    if (url.get_backend_name() != "postgresql"
-            or url.host not in ("localhost", "127.0.0.1", "::1")
-            or not url.database or not url.database.startswith("test_") or url.query):
-        pytest.fail("Test DSN must use localhost and a test_ database, without options")
-    schema = f"wgoctopus_test_{uuid4().hex}"
-    engine = create_engine(url)
-    with engine.begin() as conn:
-        conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-    try:
-        yield url.update_query_dict({"options": f"-csearch_path={schema}"}).render_as_string(
-            hide_password=False
-        )
-    finally:
-        try:
-            with engine.begin() as conn:
-                conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-        finally:
-            engine.dispose()
-
-
-@pytest.fixture(params=["sqlite", "postgresql"])
-def factory(request, tmp_path):
-    if request.param == "postgresql":
-        url = request.getfixturevalue("postgres_url")
-    else:
-        url = f"sqlite:///{tmp_path}/queue.db"
+def factory(tmp_path):
+    url = f"sqlite:///{tmp_path}/queue.db"
     engine = create_engine(url)
     try:
         CoordinatorResource.__table__.create(engine)
@@ -237,6 +206,53 @@ def test_migration_sqlite(tmp_path):
         engine.dispose()
 
 
+def test_migration_sqlite_partial_unique_index(tmp_path):
+    from sqlalchemy.exc import IntegrityError
+
+    from wgoctopus_orch.db import upgrade_to_head
+
+    url = f"sqlite:///{tmp_path}/migration-index.db"
+    upgrade_to_head(url)
+    engine = create_engine(url)
+    tickets = CoordinatorTicket.__table__
+
+    def values(number, state):
+        return dict(ticket_id=f"t{number}", resource_id="r",
+                    operation_id=f"o{number}", attempt_id=f"a{number}",
+                    sequence=number, state=state)
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(CoordinatorResource.__table__.insert().values(
+                resource_id="r", next_sequence=5))
+            conn.execute(tickets.insert(), [values(1, "waiting"), values(2, "waiting"),
+                                            values(3, "active")])
+        with pytest.raises(IntegrityError, match="coordinator_tickets.resource_id"):
+            with engine.begin() as conn:
+                conn.execute(tickets.insert(), values(4, "active"))
+        with engine.connect() as conn:
+            states = conn.execute(select(tickets.c.state).order_by(tickets.c.sequence))
+            assert states.scalars().all() == ["waiting", "waiting", "active"]
+    finally:
+        engine.dispose()
+
+
+def test_begin_rejects_postgresql_without_connection_or_sql():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from sqlalchemy.dialects.postgresql import dialect
+    from sqlalchemy.orm import Session
+
+    session = Mock(spec=Session)
+    session.in_transaction.return_value = False
+    session.get_bind.return_value = SimpleNamespace(dialect=dialect())
+    with pytest.raises(ValueError, match="unsupported coordinator database: postgresql"):
+        c.begin(session)
+    session.connection.assert_not_called()
+    session.execute.assert_not_called()
+
+
 def test_unique_identifiers(factory):
     from sqlalchemy.exc import IntegrityError
 
@@ -335,52 +351,6 @@ def test_client_commit_ack_lost(factory, monkeypatch):
             run(factory, c.claim, owner)
     assert run(factory, c.claim, waiter).blocker == owner
     assert run(factory, c.claim, owner).acquired
-
-
-def test_postgresql_distinct_resources_do_not_block(factory):
-    if factory.kw['bind'].dialect.name != 'postgresql':
-        pytest.skip('SQLite serializes writers database-wide')
-    first, second = identity(101, 'first'), identity(102, 'second')
-    for ticket in (first, second):
-        run(factory, c.enqueue, ticket)
-    locked, release = Event(), Event()
-
-    def hold_first():
-        with factory() as session:
-            c.begin(session)
-            assert c.claim(session, first).acquired
-            locked.set()
-            assert release.wait(10)
-            session.commit()
-
-    with ThreadPoolExecutor(2) as pool:
-        held = pool.submit(hold_first)
-        try:
-            assert locked.wait(10)
-            other = pool.submit(run, factory, c.claim, second)
-            assert other.result(timeout=5).acquired
-        finally:
-            release.set()
-            held.result(timeout=10)
-
-
-def test_migration_postgresql(postgres_url):
-    from sqlalchemy import inspect
-    from wgoctopus_orch.db import upgrade_to_head
-
-    upgrade_to_head(postgres_url)
-    engine = create_engine(postgres_url)
-    try:
-        inspector = inspect(engine)
-        assert {'coordinator_resources', 'coordinator_tickets'} <= set(inspector.get_table_names())
-        indexes = inspector.get_indexes('coordinator_tickets')
-        active = next(index for index in indexes if index['name'] == 'uq_coordinator_active')
-        assert active['unique']
-        assert 'state' in str(active['dialect_options']['postgresql_where'])
-        with engine.connect() as conn:
-            assert conn.scalar(text('SELECT version_num FROM alembic_version')) == '0036_resource_coordinator'
-    finally:
-        engine.dispose()
 
 
 def test_reconcile_worker_cancellation_waits_for_session_close(factory):
