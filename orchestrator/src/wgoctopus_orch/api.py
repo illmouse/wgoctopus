@@ -40,6 +40,7 @@ from . import (
     bootstrap,
     bot_notifications,
     key_rotation,
+    scheduled_backup,
     service,
     settings_api,
     settings_store,
@@ -626,6 +627,10 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
             else:
                 app.state.alerts = None
             stop = asyncio.Event()
+            if db_url is not None:
+                backup_dir, backup_interval = scheduled_backup.settings(db_url)
+                backup_task = asyncio.create_task(
+                    scheduled_backup.backup_loop(stop, db_url, backup_dir, backup_interval))
             retention_task = asyncio.create_task(
                 retention_loop(stop, sessions, lambda: alert_settings.events_retention_days))
             task = asyncio.create_task(app.state.reconciler.run(stop)) if app.state.reconciler else None
@@ -675,6 +680,8 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                 service.set_revision_keep_source(None)
                 if 'stop' in locals():
                     stop.set()
+                if 'backup_task' in locals():
+                    await backup_task
                 if 'retention_task' in locals() and retention_task:
                     await retention_task
                 if 'bot_task' in locals() and bot_task:

@@ -10,9 +10,8 @@ refuses in-memory and non-SQLite databases. SQLite is the only supported store.
 
 The [storage and recovery requirements](architecture.md#storage-and-recovery)
 call for regular snapshots and recovery from a default backup location when
-startup fails. The backup paths below are examples, not defaults. The manual
-procedure does not imply automatic recovery on startup. A startup error alone
-does not prove corruption: check the path, permissions and matching key before
+startup fails. The manual procedure does not imply automatic recovery on startup.
+A startup error alone does not prove corruption: check the path, permissions and matching key before
 restoring.
 
 ## What must be captured
@@ -34,6 +33,40 @@ never reads or rewrites the master key or the backup files.
 The generated default `<data_dir>/master.key` is a file next to the database and is
 not part of a single-file SQLite backup. Export it explicitly and store it separately
 from database backups.
+
+## Automatic backups
+
+The single-process orchestrator takes an online snapshot at startup and then after
+each interval (default 86400 seconds). `WGOCTOPUS_BACKUP_INTERVAL_SECONDS` sets
+a positive finite interval in seconds; changes require a restart. Failures are
+logged without exception details or paths and retried at the next interval.
+The worker stops with the application; there is no backup while it is down.
+
+`WGOCTOPUS_BACKUP_DIR` selects the destination directory. By default it is
+`backups` under `WGOCTOPUS_DATA_DIR`, or under the database directory if that
+variable is unset. In the container default this is `/var/lib/wgoctopus/backups`
+on the application volume. Ensure the orchestrator user can create directories,
+write and remove files there, and restrict directory access: snapshots contain
+sensitive data and are mode 0600. Existing directory permissions are not changed.
+The three newest successfully published managed copies are retained; unrelated
+files are not removed. Use a trusted directory on a filesystem that supports
+hard links, advisory locking and directory `fsync`. The worker syncs every parent
+of the resolved backup directory on each run, including retries after interrupted
+directory creation. It needs permission to open those directories for reading.
+
+The worker verifies and syncs the snapshot privately, then links it as a hidden
+`.ready` file and syncs the directory **before** linking the public `.db` name.
+It syncs the public entry before removing `.ready`, then syncs that removal before
+pruning. A failure can temporarily leave extra copies. On the next run, under the
+lock, the worker discards unfinished temporary and `.pending` files and completes
+publication for any surviving `.ready` file. It accepts an existing final name only
+if it points to the same inode; a conflict stops the run without overwriting either
+file. Recovery never rolls back a public snapshot. Copy only `wgoctopus-*.db`
+files and leave hidden worker files alone.
+
+The default shares the application volume: losing that volume loses both the
+database and its local backups. Copy snapshots to a separately protected volume
+or backup system, and store the matching master key separately as described below.
 
 ## Taking a backup
 
@@ -69,8 +102,8 @@ What the command does:
 - Does **not** read, print, or embed the master key.
 
 The online copy holds a read snapshot for a short time. It does not run migrations or
-change the live database. No timer or scheduler is shipped: run it from the operator's
-existing backup system.
+change the live database. The manual command can also be run by an external
+backup system.
 
 ### Capturing the master key
 
