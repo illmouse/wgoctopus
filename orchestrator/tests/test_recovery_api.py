@@ -333,3 +333,17 @@ def test_quarantine_release_expiry_and_lock(snapshot):
         with ownership.maintenance_lock(f'sqlite:///{db}', exclusive=True):
             assert c.post('/quarantine/release', headers=headers).status_code == 409
     assert marker.exists()
+
+
+def test_standalone_recovery_assets_are_public_but_api_is_protected(tmp_path):
+    with client(tmp_path, None) as c:
+        for path, content_type in (('/recovery', 'text/html'),
+                                   ('/recovery.js', 'text/javascript'),
+                                   ('/recovery.css', 'text/css')):
+            response = c.get(path)
+            assert response.status_code == 200
+            assert response.headers['content-type'].startswith(content_type)
+            assert response.headers['cache-control'] == 'no-store'
+            assert "frame-ancestors 'none'" in response.headers['content-security-policy']
+        assert c.get('/status').status_code == 401
+        assert c.post('/fresh-init').status_code == 401

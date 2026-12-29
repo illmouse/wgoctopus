@@ -295,3 +295,17 @@ An interrupted transaction can leave `<database>.fresh-init`, private staging fi
 
 
 The orchestrator image overrides startup recovery to listen on `0.0.0.0:8080`, matching its normal container port. Restrict published ports and network access to trusted operators; for remote access use TLS terminated by a trusted proxy or an encrypted tunnel. Recovery itself serves plain HTTP. Protect the one-time log token: holders can perform privileged recovery actions until expiry or revocation; keep logs private. Override `WGOCTOPUS_RECOVERY_HOST` and `WGOCTOPUS_RECOVERY_PORT` if needed and align port publication. Standalone `recovery-api` remains loopback-only. `/livez` reports process liveness in normal service and recovery, and is used by the image healthcheck. `/readyz` returns 503 during recovery; use it for normal-service traffic readiness, not restart decisions. `/healthz` remains normal-service-only. A stopped or unresponsive process still fails liveness; configure external supervisors accordingly.
+
+### Standalone recovery page
+
+When the isolated recovery listener is running, open `/recovery` over a
+protected TLS connection or tunnel. Enter the short-lived token printed on the
+server console; the page keeps it only in memory. Configure the master key on
+the server, not in the browser. Choose a published server backup or upload a
+snapshot and validate it. Before restore, stop external SQLite clients and
+inhibit their restarts, then explicitly confirm maintenance. Restore validates
+again and restarts into quarantine. Reconnect using the new token and explicitly
+release quarantine only after accepting the stale-snapshot risk. For a missing
+database, empty initialization is a separate action with its own confirmation.
+If a destructive operation loses its connection or reports uncertain durability,
+keep maintenance in effect and inspect server state offline before retrying.

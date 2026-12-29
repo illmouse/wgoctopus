@@ -10,6 +10,7 @@ dependencies = ["sqlalchemy>=2", "alembic", "cryptography", "jsonschema", "async
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio", "ruff"]
+browser = ["playwright"]
 
 
 [project.scripts]

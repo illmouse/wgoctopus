@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
@@ -45,9 +45,17 @@ def create_recovery_app(*, token: str, expires_at: float, backup_dir: Path,
 
     @app.middleware('http')
     async def authorize(request, call_next):
-        if request.method == 'GET' and request.url.path in ('/livez', '/readyz'):
+        if request.method == 'GET' and request.url.path in (
+            '/livez', '/readyz', '/recovery', '/recovery.js', '/recovery.css'
+        ):
             response = await call_next(request)
             response.headers['Cache-Control'] = 'no-store'
+            response.headers['Content-Security-Policy'] = (
+                "default-src 'none'; script-src 'self'; style-src 'self'; "
+                "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+            )
+            response.headers['X-Content-Type-Options'] = 'nosniff'
+            response.headers['Referrer-Policy'] = 'no-referrer'
             return response
         supplied = request.headers.get('authorization', '')
         now = time.monotonic()
@@ -71,6 +79,20 @@ def create_recovery_app(*, token: str, expires_at: float, backup_dir: Path,
         if getattr(request.state, 'installed', False):
             response.background = BackgroundTask(restart)
         return response
+
+    assets = Path(__file__).parent / 'static'
+
+    @app.get('/recovery', include_in_schema=False)
+    def recovery_page():
+        return FileResponse(assets / 'recovery.html', media_type='text/html')
+
+    @app.get('/recovery.js', include_in_schema=False)
+    def recovery_script():
+        return FileResponse(assets / 'recovery.js', media_type='text/javascript')
+
+    @app.get('/recovery.css', include_in_schema=False)
+    def recovery_style():
+        return FileResponse(assets / 'vendor/tabler/tabler.min.css', media_type='text/css')
 
     @app.get('/livez')
     def live():
