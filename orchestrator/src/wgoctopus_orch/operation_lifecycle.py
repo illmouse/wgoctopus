@@ -176,6 +176,7 @@ async def open_manager(session_factory, resource_ids=()):
     owner = ownership.acquire(url)
     try:
         path = ownership._database_path(url)
+        ownership.check_journal(path)
 
         def checked_session():
             session = session_factory()

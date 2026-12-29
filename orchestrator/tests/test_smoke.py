@@ -156,11 +156,33 @@ def test_node_address_scan_empty_and_permissions(ui, monkeypatch):
     assert calls == [node_id]
 
 
+def test_setup_mode_liveness_does_not_open_api(tmp_path, crypto, monkeypatch):
+    monkeypatch.delenv("WGOCTOPUS_API_TOKEN", raising=False)
+    monkeypatch.setenv("WGOCTOPUS_DATA_DIR", str(tmp_path))
+    url = f"sqlite:///{tmp_path / 'setup.db'}"
+    upgrade_to_head(url)
+    engine = make_engine(url)
+    sessions = make_session_factory(engine)
+    app = create_app(session_factory=sessions, reconciler=RecordingReconciler(),
+                     crypto=crypto, migrate=False)
+    try:
+        with TestClient(app, follow_redirects=False) as client:
+            assert app.state.setup.active
+            assert client.get("/livez").json() == {"status": "ok"}
+            assert client.get("/healthz").status_code == 200
+            assert client.get("/readyz").status_code == 200
+            assert client.get("/v1/instances").json() == {"error": "setup_required"}
+            assert client.get("/ui").status_code == 303
+    finally:
+        engine.dispose()
+
+
 def test_fresh_db_startup_readiness_and_auth(tmp_path, crypto, monkeypatch):
     app, sessions, engine = build(tmp_path, crypto, monkeypatch)
     with sessions.begin() as s:
         webauth.create_account(s, "admin", PW, "admin")
     with TestClient(app, follow_redirects=False) as client:
+        assert client.get("/livez").json() == {"status": "ok"}
         assert client.get("/healthz").json() == {"status": "ok"}
         assert client.get("/readyz").json() == {"status": "ready"}
         assert client.get("/v1/instances").status_code == 401

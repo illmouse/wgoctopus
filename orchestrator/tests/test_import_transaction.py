@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from wgoctopus_orch import importer
 from wgoctopus_orch.crypto import Crypto
-from wgoctopus_orch.db import make_engine, make_session_factory
+from wgoctopus_orch.db import make_engine, make_session_factory, upgrade_to_head
 from wgoctopus_orch.keys import generate_keypair
 from wgoctopus_orch.models import Event, Instance, Peer
 
@@ -39,6 +39,7 @@ def source(tmp_path):
 
 def test_import_persists_instance_peer_and_events(source, tmp_path):
     url = f"sqlite:///{tmp_path / 'target.db'}"
+    upgrade_to_head(url)
     out = io.StringIO()
     crypto = Crypto(Fernet.generate_key())
     config = json.loads((source / "config" / "config.json").read_text())
@@ -66,6 +67,7 @@ def test_import_persists_instance_peer_and_events(source, tmp_path):
 
 def test_import_rolls_back_flushed_rows_on_failure(source, tmp_path, monkeypatch):
     url = f"sqlite:///{tmp_path / 'target.db'}"
+    upgrade_to_head(url)
     apply = importer.apply_parsed
     calls = 0
 
@@ -123,6 +125,7 @@ def test_dry_run_does_not_create_destination(source, tmp_path):
 @pytest.mark.parametrize('name', ['existing', 'different'])
 def test_duplicate_name_or_port_preserves_destination(source, tmp_path, name):
     url = f"sqlite:///{tmp_path / 'target.db'}"
+    upgrade_to_head(url)
     crypto = Crypto(Fernet.generate_key())
     assert importer.run_import('amnezia', source, 'existing', db_url=url, crypto=crypto, out=io.StringIO()) == 0
     before = database_snapshot(url)
@@ -142,6 +145,7 @@ def test_failure_preserves_existing_rows_and_rolls_back_ownership(source, tmp_pa
     from sqlalchemy.orm import Session
 
     url = f"sqlite:///{tmp_path / 'target.db'}"
+    upgrade_to_head(url)
     crypto = Crypto(Fernet.generate_key())
     parse = importer.parse_amnezia
     owner = 'oldowner'

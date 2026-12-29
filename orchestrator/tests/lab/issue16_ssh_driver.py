@@ -17,7 +17,7 @@ from cryptography.fernet import Fernet
 
 from wgoctopus_orch import node_identity, ssh_identity
 from wgoctopus_orch.agent_client import AgentClient
-from wgoctopus_orch.db import make_engine, make_session_factory
+from wgoctopus_orch.db import consumer_scope, make_engine, make_session_factory
 from wgoctopus_orch.models import Base, Node
 from wgoctopus_orch.config import Settings
 from wgoctopus_orch.crypto import Crypto
@@ -55,51 +55,51 @@ async def exercise(agent_port, token, directory):
 
     engine = make_engine(f'sqlite:///{directory}/ssh-lab.db')
     Base.metadata.create_all(engine)
-    sessions = make_session_factory(engine)
-    with sessions.begin() as session:
-        session.add(Node(id=1, name='lab', ssh_host=node.ssh_host, ssh_port=port,
-                         ssh_user='lab', agent_port=agent_port, mgmt_mode='push',
-                         ssh_private_key_enc=node.ssh_private_key_enc, agent_token_enc=node.agent_token_enc))
-
-    def pin(key):
+    with consumer_scope(make_session_factory(engine)) as sessions:
         with sessions.begin() as session:
-            current = session.get(Node, 1)
-            from wgoctopus_orch.models import NodeIdentity
-            identity = session.get(NodeIdentity, 1)
-            revision = identity.revision if identity else 0
-            node_identity.record_observation(session, 1, current.ssh_host, port, key.export_public_key(), revision)
-            node_identity.confirm(session, 1, revision + 1, key.get_fingerprint(), 'lab')
+            session.add(Node(id=1, name='lab', ssh_host=node.ssh_host, ssh_port=port,
+                             ssh_user='lab', agent_port=agent_port, mgmt_mode='push',
+                             ssh_private_key_enc=node.ssh_private_key_enc, agent_token_enc=node.agent_token_enc))
 
-    try:
-        pin(wrong_key)
-        transport = SshTunnelTransport(settings, crypto=crypto, session_factory=sessions)
+        def pin(key):
+            with sessions.begin() as session:
+                current = session.get(Node, 1)
+                from wgoctopus_orch.models import NodeIdentity
+                identity = session.get(NodeIdentity, 1)
+                revision = identity.revision if identity else 0
+                node_identity.record_observation(session, 1, current.ssh_host, port, key.export_public_key(), revision)
+                node_identity.confirm(session, 1, revision + 1, key.get_fingerprint(), 'lab')
+
         try:
+            pin(wrong_key)
+            transport = SshTunnelTransport(settings, crypto=crypto, session_factory=sessions)
             try:
-                async with transport.open(node):
-                    raise AssertionError('mismatched host key accepted')
-            except ssh_identity.IdentityFailure as exc:
-                assert exc.code == 'identity_mismatch'
-                print('mismatched host key rejected: PASS', flush=True)
-        finally:
-            await transport.close()
+                try:
+                    async with transport.open(node):
+                        raise AssertionError('mismatched host key accepted')
+                except ssh_identity.IdentityFailure as exc:
+                    assert exc.code == 'identity_mismatch'
+                    print('mismatched host key rejected: PASS', flush=True)
+            finally:
+                await transport.close()
 
-        pin(host_key)
-        transport = SshTunnelTransport(settings, crypto=crypto, session_factory=sessions)
-        try:
-            async with transport.open(node) as session:
-                receipt = session.verified_identity_receipt()
-                assert receipt and receipt.host_key_fingerprint == host_key.get_fingerprint()
-                client = AgentClient(session)
-                health = await client.healthz()
-                revision, checksum, state = await client.get_state()
-                assert health and revision == 1 and state['revision'] == 1 and checksum
-                print(f'healthz: {health.strip()} PASS; state revision={revision} PASS; pinned receipt PASS', flush=True)
+            pin(host_key)
+            transport = SshTunnelTransport(settings, crypto=crypto, session_factory=sessions)
+            try:
+                async with transport.open(node) as session:
+                    receipt = session.verified_identity_receipt()
+                    assert receipt and receipt.host_key_fingerprint == host_key.get_fingerprint()
+                    client = AgentClient(session)
+                    health = await client.healthz()
+                    revision, checksum, state = await client.get_state()
+                    assert health and revision == 1 and state['revision'] == 1 and checksum
+                    print(f'healthz: {health.strip()} PASS; state revision={revision} PASS; pinned receipt PASS', flush=True)
+            finally:
+                await transport.close()
         finally:
-            await transport.close()
-    finally:
-        server.close()
-        await server.wait_closed()
-        engine.dispose()
+            server.close()
+            await server.wait_closed()
+            engine.dispose()
 
 
 def main():

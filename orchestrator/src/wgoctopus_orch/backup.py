@@ -14,6 +14,7 @@ from pathlib import Path
 from sqlalchemy.engine import make_url
 
 from .config import validate_database_url
+from .ownership import RELEASE_SUFFIX, OwnershipError, maintenance_lock
 
 
 class BackupError(RuntimeError):
@@ -23,6 +24,7 @@ class BackupError(RuntimeError):
 # SQLite writes these next to a database while it is open or in WAL/rollback mode.
 # They belong to one database file and must never be reused for a new snapshot.
 SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+_RESERVED = SIDECAR_SUFFIXES + (".maintenance.lock", ".ownership.lock", ".restore.json", ".restore.quarantine", RELEASE_SUFFIX)
 
 
 def _resolve(path: Path) -> Path:
@@ -33,7 +35,7 @@ def _resolve(path: Path) -> Path:
 
 
 def _sidecars(database: Path) -> tuple[Path, ...]:
-    return tuple(database.with_name(database.name + suffix) for suffix in SIDECAR_SUFFIXES)
+    return tuple(database.with_name(database.name + suffix) for suffix in _RESERVED)
 
 
 def sqlite_path(url: str) -> Path:
@@ -94,6 +96,14 @@ def create_backup(url: str, out: str | Path, *, force: bool = False) -> dict:
     a single-file database with mode 0600.
     """
     source = sqlite_path(url)
+    try:
+        with maintenance_lock(url):
+            return _create_backup(source, out, force)
+    except OwnershipError as exc:
+        raise BackupError(str(exc)) from exc
+
+
+def _create_backup(source, out, force):
     requested = Path(out).expanduser()
     if requested.is_symlink():
         raise BackupError(

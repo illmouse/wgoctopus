@@ -145,7 +145,7 @@ def install(app, *, state: SetupState, sessions, sessions_store, live, api_open,
         path = request.url.path
         if not await run_in_threadpool(state.is_active, sessions):
             return not_found() if path == "/setup" else await call_next(request)
-        if path in ("/setup", "/healthz", "/readyz") or path.startswith("/static/"):
+        if path in ("/setup", "/livez", "/healthz", "/readyz") or path.startswith("/static/"):
             return await call_next(request)
         if path in ("/", "/login", "/ui") or path.startswith("/ui/"):
             return RedirectResponse("/setup", status_code=303, headers=SECURITY_HEADERS)

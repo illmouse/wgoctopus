@@ -55,7 +55,7 @@ from .alerts import AlertDispatcher, NotifyError, TelegramNotifier
 from .backend import backend_details, hop_link_details, require_instance_backend, validate_node_backends
 from .config import database_url, validate_database_url
 from .crypto import Crypto
-from .db import make_engine, make_session_factory, upgrade_to_head
+from .db import consumer_scope, make_engine, make_session_factory, upgrade_to_head
 from .device_stats import (
     device_stats,  # noqa: F401 - compatibility import for existing callers
     peer_snapshot_is_stale,
@@ -469,7 +469,7 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     else:
         db_url = None
     engine = make_engine(db_url) if session_factory is None else None
-    sessions = session_factory or make_session_factory(engine)
+    sessions = make_session_factory(engine) if session_factory is None else session_factory
     if crypto is None and session_factory is None:
         cipher = DeferredCrypto()  # real key is loaded in lifespan, after migrations
         defer_crypto = True
@@ -523,10 +523,23 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
 
     @asynccontextmanager
     async def lifespan(app):
+        with consumer_scope(sessions):
+            async with running(app):
+                yield
+
+    @asynccontextmanager
+    async def running(app):
         owned_pull_server = None
         health_task = None
         operation_manager = None
+        # The engine is lazy. Guard migrations and keep restore out past manager shutdown.
         try:
+            if engine is not None:
+                from .startup_recovery import recovery_reason
+                reason = recovery_reason(db_url)
+                auto_init = os.getenv('WGOCTOPUS_AUTO_INIT', '').lower() == 'true'
+                if reason and not (reason == 'missing' and auto_init):
+                    raise RuntimeError(f'Database {reason}; use recovery before startup')
             if session_factory is None and (migrate if migrate is not None else os.getenv("WGOCTOPUS_AUTO_MIGRATE", "true").lower() == "true"):
                 try:
                     upgrade_to_head(db_url)
@@ -1316,6 +1329,9 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
     @app.exception_handler(IntegrityError)
     async def integrity_error(_, exc):
         return JSONResponse(status_code=409,content={"error":"conflict","detail":"resource conflicts with existing state"})
+
+    @app.get("/livez")
+    def live(): return {"status":"ok"}
 
     @app.get("/healthz")
     def health(): return {"status":"ok"}

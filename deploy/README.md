@@ -10,13 +10,18 @@ setup is [`bootstrap.example.yaml`](bootstrap.example.yaml); local setup is in
 `ghcr.io/illmouse/wgoctopus-orchestrator`, `-bot` and `-agent`. Tags:
 `main-latest` (tip of main) and `v*` (releases).
 
+When building the orchestrator with Podman, use Docker image format to retain
+the Dockerfile healthcheck, for example from the repository root:
+`podman build --format docker -f orchestrator/Dockerfile .`. The default Podman
+OCI format does not preserve Dockerfile `HEALTHCHECK` metadata.
+
 ## Orchestrator requirements
 
 - Run a **single replica**: state is SQLite and must not be shared.
 - Persistent data dir `/var/lib/wgoctopus` (SQLite DB).
-- Listens on port 8080; health check at `/healthz`.
+- Listens on port 8080; `/livez` checks liveness and `/readyz` checks normal-service readiness. The image healthcheck uses `/livez`; recovery stays live but is not ready. `/healthz` remains a normal-service-only compatibility endpoint.
 - Runs as non-root uid 10001; make the data dir writable by it.
-- Nothing is strictly required but a persistent volume. For a zero-env start, open the UI: the log shows one WARNING line `Setup required: open /setup and enter the token from <path> (also printed here once: <token>)`; enter that token (also in `/var/lib/wgoctopus/setup.token`) at `/setup` to create the first admin. Until then the UI redirects to `/setup` and the API answers 503 `setup_required` (unless an API token is already configured). A fresh token is generated at each start while setup is needed; treat the log as sensitive. Limits: needs `WEB_ENABLED` (default), a persistent data dir and a single replica.
+- For a new empty installation, first initialize the database using the explicit recovery procedure (or temporarily set `WGOCTOPUS_AUTO_INIT=true` with automatic migration enabled). Check mounts and backups first; see [initialization and recovery](../docs/backup-restore.md). Disable auto-init after installation. Once initialized, open the UI: the log shows one WARNING line `Setup required: open /setup and enter the token from <path> (also printed here once: <token>)`; enter that token (also in `/var/lib/wgoctopus/setup.token`) at `/setup` to create the first admin. Until then the UI redirects to `/setup` and the API answers 503 `setup_required` (unless an API token is already configured). A fresh token is generated at each start while setup is needed; treat the log as sensitive. Limits: needs `WEB_ENABLED` (default), a persistent data dir and a single replica.
 - Recovery without the UI (run inside the container, same data dir): `wgoctopus-orch reset-admin [--username admin] [--password-file F]` and `wgoctopus-orch reset-token [--revoke-others]` (adds a new named API token and prints it once; other tokens stay valid unless `--revoke-others`). Named tokens are managed in the UI at `/ui/api-tokens`. Management SSH keys can be generated or imported (encrypted in the database) at `/ui/ssh-keys`; `WGOCTOPUS_SSH_KEY_FILE` still works and takes precedence over the database default.
 - Optional env pre-configuration (each also accepts a `_FILE` variant for secrets mounted as files), which skips setup mode:
   - `WGOCTOPUS_API_TOKEN` (shared with the bot as `ORCH_TOKEN`)

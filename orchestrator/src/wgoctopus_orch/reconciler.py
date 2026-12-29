@@ -473,9 +473,8 @@ class Reconciler:
 
 
 def build_reconciler(settings, session_factory=None, pull_server=None):
-    if session_factory is None:
-        from .db import make_engine, make_session_factory
-        session_factory = make_session_factory(make_engine())
+    from .db import require_consumer
+    require_consumer(session_factory)
     from .ssh_pool import SshPool
     from .transport import RoutingTransport
     pool = SshPool(settings, session_factory=session_factory) if settings.transport == "ssh" else None

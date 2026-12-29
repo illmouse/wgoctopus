@@ -146,6 +146,7 @@ def test_alembic_ini_percent_never_leaks_and_env_wins(tmp_path, env_url):
     env['PYTHONPATH'] = str(root / 'src')
     if env_url is not None:
         env['WGOCTOPUS_DATABASE_URL'] = env_url
+        env['WGOCTOPUS_AUTO_INIT'] = 'true'
     result = subprocess.run([sys.executable, '-m', 'alembic', '-c', str(config), 'upgrade', 'head'],
                             cwd=tmp_path, env=env, text=True, capture_output=True)
     assert 'secret' not in result.stdout + result.stderr
@@ -155,6 +156,26 @@ def test_alembic_ini_percent_never_leaks_and_env_wins(tmp_path, env_url):
     else:
         assert result.returncode == 0, result.stderr
         assert (tmp_path / 'chosen.db').is_file()
+
+
+def test_quarantine_destination_reserved_for_backup_and_export(tmp_path, monkeypatch):
+    import sqlite3
+    from wgoctopus_orch.backup import BackupError, create_backup
+    from wgoctopus_orch.__main__ import _key_command
+
+    database = tmp_path / 'live.db'
+    with sqlite3.connect(database) as db:
+        db.execute('CREATE TABLE example (id INTEGER)')
+    url = f'sqlite:///{database}'
+    marker = tmp_path / 'live.db.restore.quarantine'
+    monkeypatch.setattr('wgoctopus_orch.keystore.export_key', lambda *args: b'secret')
+    for present in (False, True):
+        if present:
+            marker.write_bytes(b'protected')
+        with pytest.raises(BackupError):
+            create_backup(url, marker, force=True)
+        assert _key_command('export-key', ['--db', url, '--out', str(marker), '--force']) == 1
+        assert marker.read_bytes() == b'protected' if present else not marker.exists()
 
 
 def test_symlink_parent_targets_same_database(tmp_path, monkeypatch):
@@ -204,6 +225,7 @@ def test_alembic_ini_interpolation(tmp_path, target, success):
     env = os.environ.copy()
     env.pop('WGOCTOPUS_DATABASE_URL', None)
     env['PYTHONPATH'] = str(root / 'src')
+    env['WGOCTOPUS_AUTO_INIT'] = 'true'
     result = subprocess.run([sys.executable, '-m', 'alembic', '-c', str(config), 'upgrade', 'head'],
                             cwd=tmp_path, env=env, text=True, capture_output=True)
     assert (result.returncode == 0) == success, result.stderr
@@ -278,14 +300,15 @@ def test_cli_invalid_database_blocks_actual_side_effect_calls(tmp_path, monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('migrate', [None, False])
-async def test_injected_factory_reaches_lifespan_without_migration(monkeypatch, migrate):
+async def test_injected_factory_reaches_lifespan_without_migration(monkeypatch, migrate, tmp_path):
     from unittest.mock import AsyncMock, Mock
     from wgoctopus_orch import api
 
     class StartupReached(Exception):
         pass
 
-    factory = Mock(name='injected_factory')
+    from wgoctopus_orch.db import make_session_factory
+    factory = make_session_factory(make_engine(f'sqlite:///{tmp_path}/injected.db'))
     migrate_spy = Mock(name='upgrade_to_head')
     manager_spy = AsyncMock(side_effect=StartupReached)
     monkeypatch.setenv('WGOCTOPUS_DATABASE_URL', 'invalid')
@@ -313,9 +336,9 @@ async def test_api_pins_relative_database_before_cwd_change(tmp_path, monkeypatc
     a.mkdir()
     b.mkdir()
     (a / 'link').symlink_to(tmp_path, target_is_directory=True)
-    target = a / 'data%20.db'
-    # Existing empty file forces the real Alembic chain rather than the test template.
-    sqlite3.connect(target).close()
+    target = a / 'data .db'
+    # Initialize the database before testing path pinning.
+    upgrade_to_head(f'sqlite:///{target}')
     monkeypatch.chdir(a)
     monkeypatch.setenv('WGOCTOPUS_DATABASE_URL', 'sqlite+pysqlite:///link/../data%20.db')
     monkeypatch.setenv('WGOCTOPUS_RECONCILER_ENABLED', 'false')
@@ -328,5 +351,5 @@ async def test_api_pins_relative_database_before_cwd_change(tmp_path, monkeypatc
             assert session.connection().exec_driver_sql('SELECT version_num FROM alembic_version').scalar()
         assert app.state.operation_manager._owner.sidecar.parent == a
         assert (a / "master.key").is_file()
-    assert not (b / 'data%20.db').exists()
+    assert not (b / 'data .db').exists()
     assert not list(b.iterdir())

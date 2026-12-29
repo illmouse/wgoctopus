@@ -492,6 +492,7 @@ def test_migration_0032_round_trip(tmp_path):
     config.set_main_option('script_location', str(root / 'migrations'))
     url = f"sqlite:///{tmp_path / 'migration.db'}"
     config.set_main_option('sqlalchemy.url', url)
+    config.attributes['wgoctopus_explicit_url'] = True
     command.upgrade(config, '0031_client_parameters')
     engine = create_engine(url)
     try:

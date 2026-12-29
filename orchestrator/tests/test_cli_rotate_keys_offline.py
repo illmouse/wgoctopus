@@ -18,8 +18,8 @@ def test_dry_run_and_confirm_hold_ownership(tmp_path, monkeypatch, capsys):
     from wgoctopus_orch import db
 
     path = tmp_path / 'database.db'
-    path.touch()
     url = f'sqlite:///{path}'
+    db.upgrade_to_head(url)
     events = []
 
     def check(event):

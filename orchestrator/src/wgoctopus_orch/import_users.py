@@ -11,8 +11,8 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from .db import make_engine, make_session_factory, upgrade_to_head
-from .importer import _columns, _database_url
+from .db import cli_engine, make_session_factory
+from .importer import _columns, _database_url, import_source
 from .models import AdminUsernameHistory, BotUser, Peer, UserRequest
 from .service_users import UserError, normalize_username
 
@@ -49,11 +49,10 @@ def run_import(source, *, dry_run=False, db_url=None, out=None):
               "requests_existing": 0, "history_total": 0, "history_created": 0,
               "owners_without_user": 0}
     problems = 0
-    engine = None
     try:
         url = _database_url(db_url)
         path = Path(source).resolve()
-        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as src:
+        with import_source(path, live_url=url) as src:
             users, requests, history = (_rows(src, table) for table in
                                          ("users", "requests", "admin_username_history"))
         counts["users_total"], counts["requests_total"], counts["history_total"] = (
@@ -96,10 +95,7 @@ def run_import(source, *, dry_run=False, db_url=None, out=None):
                 problems += 1
         if problems:
             raise ValueError("INVALID_SOURCE")
-        upgrade_to_head(url)
-        engine = make_engine(url)
-        factory = make_session_factory(engine)
-        with factory() as session:
+        with cli_engine(url) as engine, make_session_factory(engine)() as session:
             for username, tg_id, role, limit, status, created, disabled_at, disabled_by in parsed_users:
                 counts["admins"] += role == "admin"
                 counts["disabled"] += status == "disabled"
@@ -144,9 +140,6 @@ def run_import(source, *, dry_run=False, db_url=None, out=None):
         result, mode = f"FAILED:{failure}", "FAILED"
     else:
         result, mode = "OK", "DRY-RUN" if dry_run else "COMMITTED"
-    finally:
-        if engine:
-            engine.dispose()
     warnings = (f"OWNERS_WITHOUT_USER {counts['owners_without_user']}"
                 if counts["owners_without_user"] else "-")
     values = [("mode", mode), *counts.items(), ("warnings", warnings), ("problems", problems), ("result", result)]

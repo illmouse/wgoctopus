@@ -400,13 +400,10 @@ def export_key(data_dir: Path | None) -> bytes:
 
 def crypto_for_url(url: str) -> Crypto:
     """Load the Crypto for a migrated database URL (CLI helpers, importer, dev seed)."""
-    from .db import make_engine, make_session_factory
+    from .db import cli_engine, make_session_factory
 
-    engine = make_engine(url)
-    try:
+    with cli_engine(url, migrate=False) as engine:
         return load_crypto(make_session_factory(engine), data_dir_for(url))
-    finally:
-        engine.dispose()
 
 
 class DeferredCrypto:

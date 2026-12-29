@@ -113,11 +113,10 @@ class SshTunnelTransport(AgentTransport):
 
     def __init__(self, settings: Settings | None = None, *, crypto: Crypto | None = None,
                  pool: SshPool | None = None, session_factory=None):
+        from .db import require_consumer
+        require_consumer(getattr(pool, 'session_factory', None) if pool is not None else session_factory)
         self.settings = settings or Settings.from_env()
         self.crypto = crypto or Crypto()
-        if pool is None and session_factory is None:
-            from .db import make_engine, make_session_factory
-            session_factory = make_session_factory(make_engine())
         self.pool = pool or SshPool(self.settings, self.crypto, session_factory=session_factory)
 
     async def close(self):

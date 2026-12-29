@@ -93,11 +93,12 @@ def test_import_users_before_peers_preserves_identity_and_grant(tmp_path, crypto
     import io
     import sqlite3
 
-    from wgoctopus_orch.db import make_engine, make_session_factory
+    from wgoctopus_orch.db import make_engine, make_session_factory, upgrade_to_head
     from wgoctopus_orch.import_users import run_import
 
     legacy = tmp_path / 'users.db'
     target = tmp_path / 'target.db'
+    upgrade_to_head(f'sqlite:///{target}')
     with sqlite3.connect(legacy) as db:
         db.execute('CREATE TABLE users (username, tg_id, role, config_limit, status)')
         db.execute('INSERT INTO users VALUES (?, ?, ?, ?, ?)', ('alice', 12345, 'user', 7, 'active'))

@@ -13,6 +13,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,10 +26,11 @@ from .awgcps import validate_cps_chain
 from .awgparams import validate_3x_fields
 from .config import database_url, validate_database_url
 from .crypto import Crypto
-from .db import make_engine, make_session_factory, upgrade_to_head
+from .db import cli_engine, make_session_factory
 from .keys import derive_public, generate_keypair
 from .keystore import crypto_for_url
 from .models import Instance, Node, Placement
+from .ownership import _database_path
 from .renderer import render_node_state
 
 
@@ -393,98 +395,111 @@ def _client_fields(row: dict, prefix: str = "") -> dict[str, Any]:
     return result
 
 
-def parse_wgeasy(source_dir: str | Path, bot_db: str | Path | None = None) -> ParsedInstance:
+def parse_wgeasy(source_dir: str | Path, bot_db: str | Path | None = None, *, live_url=None) -> ParsedInstance:
     """Parse a wg-easy backup directory opened strictly read-only."""
-    return parse_wgeasy_db(Path(source_dir) / "wg-easy.db", bot_db)
+    return parse_wgeasy_db(Path(source_dir) / "wg-easy.db", bot_db, live_url=live_url)
 
 
-def parse_wgeasy_db(path: str | Path, bot_db: str | Path | None = None) -> ParsedInstance:
+@contextmanager
+def import_source(path, *, live_url=None):
+    path = Path(path).resolve(strict=True)
+    # External sources need no writable sidecar; never bypass the live barrier.
+    for url in {database_url(), live_url or database_url()}:
+        live = _database_path(url, allow_missing=True)
+        if path == live or (live.exists() and path.samefile(live)):
+            raise ValueError("Import source must not be the live database")
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+        yield conn
+
+
+def parse_wgeasy_db(path: str | Path, bot_db: str | Path | None = None, *, live_url=None) -> ParsedInstance:
     """Parse a wg-easy SQLite database file opened strictly read-only."""
     path = Path(path)
     if not path.is_file():
         raise _failure("MISSING_FILE")
     warnings: list[Warning] = []
     try:
-        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=5.0)
-        conn.execute("PRAGMA query_only = ON")
-        conn.execute("PRAGMA trusted_schema = OFF")
-        interface = _first(conn, "interfaces_table")
-        if not {"name", "port", "private_key", "public_key", "ipv4_cidr"} <= interface.keys():
-            raise _failure("BAD_STRUCTURE")
-        _verified_private(interface["private_key"], interface["public_key"])
-        network = ipaddress.ip_interface(interface["ipv4_cidr"])
-        address = f"{next(network.network.hosts())}/{network.network.prefixlen}"
-        obf: dict[str, Any] = {}
-        for key in ("j_c", "j_min", "j_max", "s1", "s2", "s3", "s4"):
-            if interface.get(key) is not None:
-                obf["jc" if key == "j_c" else "jmin" if key == "j_min" else
-                    "jmax" if key == "j_max" else key] = int(interface[key])
-        for key in ("h1", "h2", "h3", "h4"):
-            if interface.get(key) is not None:
-                obf[key] = str(interface[key])
-        extras = ("header_protection_key", "content_padding_addition", "rekey_after_time",
-                  "rekey_timeout", "reject_after_time", "keepalive_timeout",
-                  "max_handshake_attempts", "random_trailers")
-        for key in extras:
-            value = interface.get(key)
-            if value is not None:
-                obf[key] = str(value) if key != "random_trailers" else _bool(value)
-        if interface.get("disable_cookies") is not None and _bool(interface["disable_cookies"]):
-            obf["disable_cookies"] = True
-        for index in range(1, 6):
-            value = interface.get(f"i{index}")
-            if value:
-                obf[f"i{index}"] = value
-        user = _first(conn, "user_configs_table")
-        ipv6 = interface.get("ipv6_cidr")
-        if ipv6:
-            warnings.append(Warning("IPV6_IGNORED", 1))
-        peers = []
-        client_columns = _columns(conn, "clients_table")
-        if not client_columns:
-            raise _failure("BAD_STRUCTURE")
-        conn.row_factory = sqlite3.Row
-        client_rows = [dict(row) for row in conn.execute('SELECT * FROM "clients_table"')]
-        for client in client_rows:
-            if any(client.get(key) is not None for key in ("persistent_keepalive", "dns", "allowed_ips")):
-                warnings.append(Warning("CLIENT_OVERRIDES_IGNORED", 1))
-            peers.append(ParsedPeer(str(client.get("name", "")), client["public_key"],
-                                    client.get("private_key"), client.get("pre_shared_key"),
-                                    str(client.get("ipv4_address", "")).split("/", 1)[0],
-                                    _bool(client.get("enabled")), None, _client_fields(client)))
-        if bot_db is not None:
-            owners: dict[str, str] = {}
-            with sqlite3.connect(f"file:{Path(bot_db).resolve()}?mode=ro", uri=True) as bot:
-                bot.row_factory = sqlite3.Row
-                rows = [dict(row) for row in bot.execute('SELECT * FROM "peers"')]
-            ids = {str(c.get("id")) for c in client_rows}
-            owners = {str(row["client_id"]): str(row["owner"]) for row in rows
-                      if row.get("client_id") is not None and row.get("owner") is not None}
-            linked: set[str] = set()
-            for client, peer in zip(client_rows, peers):
-                ident = str(client.get("id"))
-                if ident in owners:
-                    peer.owner = owners[ident]
-                    linked.add(ident)
-            warnings.extend((Warning("BOT_ORPHANS", sum(str(row.get("client_id")) not in ids for row in rows)),
-                             Warning("BOT_UNMAPPED", len(set(owners) & ids - linked))))
-        _unique_peers(peers)
-        return ParsedInstance("wgeasy", int(interface["port"]), address,
-                              interface["private_key"], interface["public_key"], obf,
-                              mtu=_int_or_none(interface.get("mtu")),
-                              endpoint_host=user.get("host"), client_dns=_split_list(user.get("default_dns")),
-                              client_keepalive=_int_or_none(user.get("default_persistent_keepalive")),
-                              client_allowed_ips=_split_list(user.get("default_allowed_ips")),
-                              peers=peers, warnings=_count_warnings(warnings),
-                              awg_version=_detect_awg_version(obf),
-                              client_defaults=_client_fields(user, "default_"))
+        with import_source(path, live_url=live_url) as conn:
+            return _parse_wgeasy_connection(conn, bot_db, warnings, live_url)
     except ImportFailure:
         raise
     except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, StopIteration, OverflowError):
         raise _failure("BAD_STRUCTURE") from None
-    finally:
-        if "conn" in locals():
-            conn.close()
+
+
+def _parse_wgeasy_connection(conn, bot_db, warnings, live_url):
+    conn.execute("PRAGMA query_only = ON")
+    conn.execute("PRAGMA trusted_schema = OFF")
+    interface = _first(conn, "interfaces_table")
+    if not {"name", "port", "private_key", "public_key", "ipv4_cidr"} <= interface.keys():
+        raise _failure("BAD_STRUCTURE")
+    _verified_private(interface["private_key"], interface["public_key"])
+    network = ipaddress.ip_interface(interface["ipv4_cidr"])
+    address = f"{next(network.network.hosts())}/{network.network.prefixlen}"
+    obf: dict[str, Any] = {}
+    for key in ("j_c", "j_min", "j_max", "s1", "s2", "s3", "s4"):
+        if interface.get(key) is not None:
+            obf["jc" if key == "j_c" else "jmin" if key == "j_min" else
+                "jmax" if key == "j_max" else key] = int(interface[key])
+    for key in ("h1", "h2", "h3", "h4"):
+        if interface.get(key) is not None:
+            obf[key] = str(interface[key])
+    extras = ("header_protection_key", "content_padding_addition", "rekey_after_time",
+              "rekey_timeout", "reject_after_time", "keepalive_timeout",
+              "max_handshake_attempts", "random_trailers")
+    for key in extras:
+        value = interface.get(key)
+        if value is not None:
+            obf[key] = str(value) if key != "random_trailers" else _bool(value)
+    if interface.get("disable_cookies") is not None and _bool(interface["disable_cookies"]):
+        obf["disable_cookies"] = True
+    for index in range(1, 6):
+        value = interface.get(f"i{index}")
+        if value:
+            obf[f"i{index}"] = value
+    user = _first(conn, "user_configs_table")
+    ipv6 = interface.get("ipv6_cidr")
+    if ipv6:
+        warnings.append(Warning("IPV6_IGNORED", 1))
+    peers = []
+    client_columns = _columns(conn, "clients_table")
+    if not client_columns:
+        raise _failure("BAD_STRUCTURE")
+    conn.row_factory = sqlite3.Row
+    client_rows = [dict(row) for row in conn.execute('SELECT * FROM "clients_table"')]
+    for client in client_rows:
+        if any(client.get(key) is not None for key in ("persistent_keepalive", "dns", "allowed_ips")):
+            warnings.append(Warning("CLIENT_OVERRIDES_IGNORED", 1))
+        peers.append(ParsedPeer(str(client.get("name", "")), client["public_key"],
+                                client.get("private_key"), client.get("pre_shared_key"),
+                                str(client.get("ipv4_address", "")).split("/", 1)[0],
+                                _bool(client.get("enabled")), None, _client_fields(client)))
+    if bot_db is not None:
+        owners: dict[str, str] = {}
+        with import_source(bot_db, live_url=live_url) as bot:
+            bot.row_factory = sqlite3.Row
+            rows = [dict(row) for row in bot.execute('SELECT * FROM "peers"')]
+        ids = {str(c.get("id")) for c in client_rows}
+        owners = {str(row["client_id"]): str(row["owner"]) for row in rows
+                  if row.get("client_id") is not None and row.get("owner") is not None}
+        linked: set[str] = set()
+        for client, peer in zip(client_rows, peers):
+            ident = str(client.get("id"))
+            if ident in owners:
+                peer.owner = owners[ident]
+                linked.add(ident)
+        warnings.extend((Warning("BOT_ORPHANS", sum(str(row.get("client_id")) not in ids for row in rows)),
+                         Warning("BOT_UNMAPPED", len(set(owners) & ids - linked))))
+    _unique_peers(peers)
+    return ParsedInstance("wgeasy", int(interface["port"]), address,
+                          interface["private_key"], interface["public_key"], obf,
+                          mtu=_int_or_none(interface.get("mtu")),
+                          endpoint_host=user.get("host"), client_dns=_split_list(user.get("default_dns")),
+                          client_keepalive=_int_or_none(user.get("default_persistent_keepalive")),
+                          client_allowed_ips=_split_list(user.get("default_allowed_ips")),
+                          peers=peers, warnings=_count_warnings(warnings),
+                          awg_version=_detect_awg_version(obf),
+                          client_defaults=_client_fields(user, "default_"))
 
 
 def _validate_client_parameters(parsed: ParsedInstance) -> list[Problem]:
@@ -704,7 +719,7 @@ def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = Fals
     failure = None
     try:
         url = _database_url(db_url)
-        parsed = parse_amnezia(source) if kind == "amnezia" else parse_wgeasy(source, bot_db)
+        parsed = parse_amnezia(source) if kind == "amnezia" else parse_wgeasy(source, bot_db, live_url=url)
         problems = validate_parsed(parsed)
         if problems:
             failure, result = "VALIDATION_FAILED", "FAILED"
@@ -718,29 +733,25 @@ def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = Fals
         if not failure:
             with tempfile.TemporaryDirectory() as temporary:
                 staging_url = f"sqlite:///{Path(temporary) / 'staging.db'}"
-                upgrade_to_head(staging_url)
-                engine = make_engine(staging_url)
-                factory = make_session_factory(engine)
-                stage_crypto = Crypto(Fernet.generate_key())
-                with factory() as session:
-                    instance = apply_parsed(session, parsed, name, stage_crypto)
-                    node = Node(name="staging", ssh_host="192.0.2.1", ssh_user="staging",
-                                mgmt_mode="push", agent_token_enc=stage_crypto.encrypt("staging"))
-                    session.add(node)
-                    session.flush()
-                    session.add(Placement(instance_id=instance.id, node_id=node.id, role="active", weight=1))
-                    session.commit()
-                    state = render_node_state(session, node.id, stage_crypto)
-                    canonical = json.dumps(state, sort_keys=True, separators=(",", ":")).encode()
-                    checksum = hashlib.sha256(canonical).hexdigest()
-                    rendered_peers = sum(len(interface.get("peers", [])) for interface in state["interfaces"])
-                engine.dispose()
+                with cli_engine(staging_url, allow_init=True) as engine:
+                    factory = make_session_factory(engine)
+                    stage_crypto = Crypto(Fernet.generate_key())
+                    with factory() as session:
+                        instance = apply_parsed(session, parsed, name, stage_crypto)
+                        node = Node(name="staging", ssh_host="192.0.2.1", ssh_user="staging",
+                                    mgmt_mode="push", agent_token_enc=stage_crypto.encrypt("staging"))
+                        session.add(node)
+                        session.flush()
+                        session.add(Placement(instance_id=instance.id, node_id=node.id, role="active", weight=1))
+                        session.commit()
+                        state = render_node_state(session, node.id, stage_crypto)
+                        canonical = json.dumps(state, sort_keys=True, separators=(",", ":")).encode()
+                        checksum = hashlib.sha256(canonical).hexdigest()
+                        rendered_peers = sum(len(interface.get("peers", [])) for interface in state["interfaces"])
             if not dry_run:
-                if os.getenv("WGOCTOPUS_AUTO_MIGRATE", "true").lower() == "true":
-                    upgrade_to_head(url)
-                engine = make_engine(url)
-                factory = make_session_factory(engine)
-                try:
+                migrate = os.getenv("WGOCTOPUS_AUTO_MIGRATE", "true").lower() == "true"
+                with cli_engine(url, migrate=migrate) as engine:
+                    factory = make_session_factory(engine)
                     with factory() as session:
                         if engine.dialect.name == "sqlite":
                             # SQLite must start a transaction before service savepoints.
@@ -760,8 +771,6 @@ def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = Fals
                                 except Exception as exc:  # noqa: BLE001 - apply and commit need rollback
                                     session.rollback()
                                     failure, result = f"APPLY_FAILED:{type(exc).__name__}", "FAILED"
-                finally:
-                    engine.dispose()
     except ImportFailure as exc:
         failure, result = exc.code, "FAILED"
     except Exception as exc:  # noqa: BLE001 - external parsers, migrations, and rendering may fail

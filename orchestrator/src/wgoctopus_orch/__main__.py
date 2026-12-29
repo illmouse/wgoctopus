@@ -4,7 +4,6 @@ import sys
 
 import uvicorn
 
-from .api import create_app
 from .config import validate_database_url
 
 
@@ -14,7 +13,7 @@ def _key_command(name, argv):
 
     from . import keystore
     from .config import database_url
-    from .db import make_engine, make_session_factory, upgrade_to_head
+    from .db import cli_engine, make_session_factory
     parser = argparse.ArgumentParser(prog=f"wgoctopus-orch {name}")
     parser.add_argument("--db", default=database_url())
     if name == "rotate-master-key":
@@ -31,25 +30,31 @@ def _key_command(name, argv):
         if name == "export-key":
             if bool(args.out) == args.stdout:
                 raise RuntimeError("pass exactly one of --out FILE or --stdout")
-            key = keystore.export_key(data_dir)
-            if args.stdout:
-                sys.stdout.write(key.decode() + "\n")
-            else:
-                out = Path(args.out)
-                if args.force:
-                    out.unlink(missing_ok=True)
-                try:
-                    keystore.write_key_file(out, key)
-                except FileExistsError:
-                    raise RuntimeError(f"{out} exists; use --force to overwrite") from None
-                print(f"master key written to {out} (mode 0600)")
-            print("keep this key apart from database backups", file=sys.stderr)
-            return 0
-        upgrade_to_head(args.db)
-        engine = make_engine(args.db)
-        result = keystore.rotate_master_key(
-            make_session_factory(engine), data_dir,
-            new_key_file=Path(args.new_key_file) if args.new_key_file else None, generate=args.generate)
+            from . import ownership
+            from .backup import _sidecars
+
+            with ownership.maintenance_lock(args.db):
+                key = keystore.export_key(data_dir)
+                if args.stdout:
+                    sys.stdout.write(key.decode() + "\n")
+                else:
+                    out = Path(args.out)
+                    database = ownership._database_path(args.db, allow_missing=True)
+                    if out.resolve() in (database, *_sidecars(database)):
+                        raise RuntimeError('Cannot export over the database or its sidecars')
+                    if args.force:
+                        out.unlink(missing_ok=True)
+                    try:
+                        keystore.write_key_file(out, key)
+                    except FileExistsError:
+                        raise RuntimeError(f"{out} exists; use --force to overwrite") from None
+                    print(f"master key written to {out} (mode 0600)")
+                print("keep this key apart from database backups", file=sys.stderr)
+                return 0
+        with cli_engine(args.db) as engine:
+            result = keystore.rotate_master_key(
+                make_session_factory(engine), data_dir,
+                new_key_file=Path(args.new_key_file) if args.new_key_file else None, generate=args.generate)
         print(f"master key rotated; new fingerprint {result['fingerprint']}")
         if result["previous_source"] in ("env", "env_file"):
             print("the previous key came from the environment: update WGOCTOPUS_MASTER_KEY(_FILE) "
@@ -96,7 +101,7 @@ def _recovery_command(name, argv):
 
     from . import api_tokens, keystore, setup, webauth
     from .config import database_url
-    from .db import make_engine, make_session_factory, upgrade_to_head
+    from .db import cli_engine, make_session_factory
     from .models import WebAccount, WebSession
     from .settings_live import LiveSettings
     parser = argparse.ArgumentParser(prog=f"wgoctopus-orch {name}")
@@ -123,9 +128,7 @@ def _recovery_command(name, argv):
                 username = webauth._username(args.username)
             except webauth.WebAuthError:
                 raise RuntimeError("invalid username, or the password is too weak (at least 12 characters)") from None
-        upgrade_to_head(args.db)
-        engine = make_engine(args.db)
-        try:
+        with cli_engine(args.db) as engine:
             factory = make_session_factory(engine)
             live = LiveSettings(os.environ)
             crypto = keystore.crypto_for_url(args.db)
@@ -163,8 +166,6 @@ def _recovery_command(name, argv):
                 print("warning: an admin password is configured (WGOCTOPUS_WEB_ADMIN_PASSWORD); the app re-applies it at the next start",
                       file=sys.stderr)
             return 0
-        finally:
-            engine.dispose()
     except (RuntimeError, OSError, api_tokens.TokenError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -174,8 +175,8 @@ def _rotate_ssh_key_command(argv):
     import argparse
     import ipaddress
     import math
-    from urllib.parse import urlsplit
     from pathlib import Path
+    from urllib.parse import urlsplit
 
     import httpx
 
@@ -290,7 +291,7 @@ def _rotate_keys_command(name, argv):
 
     from . import keystore, ownership
     from .config import database_url
-    from .db import make_engine, make_session_factory, upgrade_to_head
+    from .db import cli_engine, make_session_factory
 
     parser = argparse.ArgumentParser(prog=f"wgoctopus-orch {name}")
     parser.add_argument("--db", default=database_url())
@@ -299,19 +300,16 @@ def _rotate_keys_command(name, argv):
     args = parser.parse_args(argv)
     try:
         validate_database_url(args.db)
-        with ownership.acquire(args.db):
-            return _rotate_keys_owned(args, keystore, make_engine, make_session_factory, upgrade_to_head)
+        with ownership.maintenance_lock(args.db), ownership.acquire(args.db):
+            return _rotate_keys_owned(args, keystore, cli_engine, make_session_factory)
     except RuntimeError as exc:
         print(f"error: {exc}; stop the API before rotating keys", file=sys.stderr)
         return 1
 
 
-def _rotate_keys_owned(args, keystore, make_engine, make_session_factory, upgrade_to_head):
+def _rotate_keys_owned(args, keystore, cli_engine, make_session_factory):
     try:
-        if args.confirm:
-            upgrade_to_head(args.db)
-        engine = make_engine(args.db)
-        try:
+        with cli_engine(args.db, migrate=args.confirm) as engine:
             factory = make_session_factory(engine)
             data_dir = keystore.data_dir_for(args.db)
             if not args.confirm:
@@ -340,14 +338,29 @@ def _rotate_keys_owned(args, keystore, make_engine, make_session_factory, upgrad
             print("Still needs manual rotation:")
             _print_rotation_report(keystore.rotation_report(factory))
             return 0
-        finally:
-            engine.dispose()
     except (RuntimeError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "recovery-api":
+        import argparse
+        from pathlib import Path
+
+        from .recovery_api import run
+
+        parser = argparse.ArgumentParser(prog="wgoctopus-orch recovery-api")
+        parser.add_argument("--backup-dir", required=True, type=Path)
+        parser.add_argument("--revision", required=True)
+        parser.add_argument("--port", type=int, default=18080, choices=range(1, 65536), metavar="PORT")
+        parser.add_argument("--ttl", type=int, default=900, choices=range(1, 3601), metavar="SECONDS")
+        args = parser.parse_args(sys.argv[2:])
+        from .config import database_url
+        from .keystore import data_dir_for, find_kek
+        found = find_kek(data_dir_for(database_url()))
+        run(args.backup_dir, found[0] if found else None, args.revision, args.port, args.ttl)
+        return 0
     if len(sys.argv) > 1 and sys.argv[1] == "import":
         from .importer import main as import_main
         return import_main(sys.argv[2:])
@@ -360,7 +373,7 @@ def main():
 
         from .bootstrap import BootstrapError, apply_bootstrap, load_yaml
         from .config import database_url
-        from .db import make_engine, make_session_factory, upgrade_to_head
+        from .db import cli_engine, make_session_factory
         from .keystore import crypto_for_url
         parser = argparse.ArgumentParser(prog="wgoctopus-orch bootstrap")
         parser.add_argument("--file", required=True)
@@ -368,9 +381,9 @@ def main():
         parser.add_argument("--db", default=database_url())
         args = parser.parse_args(sys.argv[2:])
         try:
-            upgrade_to_head(args.db)
-            factory = make_session_factory(make_engine(args.db))
-            report = apply_bootstrap(factory, load_yaml(Path(args.file).read_text()), crypto=crypto_for_url(args.db), dry_run=args.dry_run)
+            with cli_engine(args.db) as engine:
+                factory = make_session_factory(engine)
+                report = apply_bootstrap(factory, load_yaml(Path(args.file).read_text()), crypto=crypto_for_url(args.db), dry_run=args.dry_run)
             for category in ("created", "updated", "unchanged", "pruned"):
                 for kind, names in getattr(report, category).items():
                     print(f"{category}.{kind}: {len(names)} ({', '.join(names)})")
@@ -393,6 +406,10 @@ def main():
         return _rotate_ssh_key_command(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "rotate-keys":
         return _rotate_keys_command(sys.argv[1], sys.argv[2:])
-    uvicorn.run(create_app(), host=os.getenv("WGOCTOPUS_API_HOST", "127.0.0.1"), port=int(os.getenv("WGOCTOPUS_API_PORT", "8080")), workers=1)
+    from .startup_recovery import select_recovery
+    if select_recovery(prepare=True):
+        return 0
+    from .api import create_app
+    uvicorn.run(create_app(migrate=False), host=os.getenv("WGOCTOPUS_API_HOST", "127.0.0.1"), port=int(os.getenv("WGOCTOPUS_API_PORT", "8080")), workers=1)
 
 if __name__ == "__main__": sys.exit(main())

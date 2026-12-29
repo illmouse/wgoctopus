@@ -20,6 +20,7 @@ def test_populated_0033_upgrade_preserves_bind_and_observations(tmp_path):
     config.set_main_option('script_location', str(root / 'migrations'))
     url = f"sqlite:///{tmp_path / 'upgrade.db'}"
     config.set_main_option('sqlalchemy.url', url)
+    config.attributes['wgoctopus_explicit_url'] = True
     command.upgrade(config, '0032_provision_handoff')
     engine = create_engine(url)
     try:
@@ -114,6 +115,7 @@ def test_handoff_upgrade_preserves_existing_records(tmp_path):
     config.set_main_option('script_location', str(root / 'migrations'))
     url = f"sqlite:///{tmp_path / 'handoff-upgrade.db'}"
     config.set_main_option('sqlalchemy.url', url)
+    config.attributes['wgoctopus_explicit_url'] = True
     command.upgrade(config, '0035_verified_bind_ack')
     engine = create_engine(url)
     try:

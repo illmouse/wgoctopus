@@ -1,8 +1,10 @@
 # Backup and Restore
 
-Status: this guide covers the online backup command and manual restore procedure.
-The restore drill is documented below but **has not been executed yet**;
-run it before relying on these backups in production.
+Status: this guide covers online backups, isolated manual restore drills, and experimental recovery.
+The [synthetic restore drill](issue29-synthetic-restore-drill.md) passed using
+an in-process recovery API; it did not test a container or a real service restart.
+The operational production restore drill below remains **pending**; run it before
+relying on these backups in production.
 
 Scope: the single-process orchestrator with a SQLite database
 (`WGOCTOPUS_DATABASE_URL`, default `sqlite:///./wgoctopus.db`). The backup command
@@ -183,9 +185,7 @@ the deliberate cutover.
    ```
 
    On start the orchestrator runs migrations, loads the master key, unwraps the DEK and
-   verifies the canary. A missing key fails with "no master key is available"; a wrong
-   key fails with "master key does not match the database". Both are actionable and
-   must be fixed before proceeding.
+   verifies the canary. A missing or wrong key prevents normal operation and must be fixed before proceeding.
 
 6. **Verify health and decryption.** `GET /healthz` must return
    `{"status":"ok"}`. The successful key load already proves that the stored DEK and
@@ -193,15 +193,15 @@ the deliberate cutover.
    that contains encrypted material (for example a node detail or a stored SSH key) with
    the isolator still in place; do not trigger reconcile, provisioning, or agent updates.
 
-7. **Promote or roll back.** Only after verification, stop the live orchestrator, move
-   the restored database and key into the production paths with the original ownership
-   and modes, and start the matching image. Restoring an older snapshot may lose audit
-   events and desired-state changes made after it; reconcile from the restored state.
+7. **Do not promote this drill automatically.** Manual copies do not establish quarantine,
+   and there is no automatic fleet comparison. Restoring an older
+   snapshot can lose events and desired state; investigate remote state and follow an
+   independently authorized cutover procedure.
 
 The live database is never modified by the backup command, so a copy taken before an
 upgrade plus the matching old image is the rollback unit.
 
-## Restore drill (pending)
+## Operational production restore drill (pending)
 
 Run this before production, on a disposable instance or a copy of real data:
 
@@ -232,3 +232,66 @@ Backup files and key files are `0600`; keep the containing directories `0700` or
 restricted to the service account. Backups inherit the security of their storage:
 encrypt the storage/volume if the snapshot leaves the host, because the database still
 contains encrypted secrets whose key is stored elsewhere.
+
+## Isolated recovery API (experimental)
+
+Run `wgoctopus-orch recovery-api --backup-dir /secure/backups --revision 0038_handoff_management_user` on an isolated host. The separate process listens only on loopback; it does not start normal API workers. Use a private trusted backup directory and secure stdout. The random bearer token is printed once and expires after 900 seconds by default (`--ttl` accepts 1-3600). Stop the process after use; never expose its port on an untrusted network.
+
+Authenticate with `Authorization: Bearer <token>`. `GET /status` reports key and restore availability; without a key validation returns 503 until the key is configured and recovery restarted. `GET /backups` lists at most 256 entries. `POST /validate/local/{name}` validates a local snapshot; `POST /validate/upload` accepts raw snapshot bytes, not multipart. Both cap files at 64 MiB, stage a private copy, and check SQLite integrity, the exact supplied revision, required application model tables and columns, foreign-key data consistency, and the master-key canary. Local snapshots with SQLite sidecars are rejected. Supply the actual migration head of the installed version and use a stable standalone backup. Validation is not a full schema audit and does not establish that remote nodes match the snapshot.
+
+Before restoring, verify `WGOCTOPUS_DATABASE_URL`, stop external SQLite clients and inhibit their automatic restarts. The app cannot detect or fence them. Read `GET /status`, then send `X-Restore-Maintenance: external-clients-stopped` with the bearer token (missing acknowledgement: 428). Use `POST /restore/local/{name}` or `POST /restore/upload` with raw bytes. These routes require the installed migration head and effective configured key. They validate and publish the same private read-only stage under exclusive cooperative locks; an earlier validation request does not authorize a later restore.
+
+Success revokes the token. After sending the response, the server drains and re-executes into isolated recovery with a fresh token and `quarantined: true`. Normal workers and further API restores remain disabled. If interrupted, inspect the journal and quarantine before retrying.
+
+## Experimental restore transaction: post-restore quarantine
+
+Stop all external SQLite clients first. Use a single instance on trusted local storage with working flock, atomic rename and fsync. The locks are cooperative; they cannot detect or stop arbitrary clients. Keep the entire database directory persistent, not only the SQLite file.
+
+A pending `<db>.restore.json` blocks normal startup until offline recovery completes. Before removing WAL/SHM or publishing the snapshot, the transaction persists `<db>.restore.quarantine` with the restore ID and snapshot digest. Replay re-establishes the marker. Successful completion removes only the journal. Normal application startup and guarded CLI access remain blocked, even across restarts. Do not delete the marker or move the database away from it.
+
+A matching key and valid SQLite snapshot do not prove remote state: an old snapshot can omit nodes or differ from their current configuration. The application cannot establish fleet completeness. An authorized operator decides when to accept this risk; no inventory or per-node confirmation is required. In isolated recovery, obtain the current temporary stdout bearer token, inspect `GET /status`, then send authenticated `POST /quarantine/release` with `X-Confirm-Quarantine-Release: accept-stale-snapshot-risk`. The token is revoked after success and the server drains and re-executes. Normal automatic remote operations may resume after restart. A pending restore journal or fresh-init marker prevents release. Protect stdout and access to the recovery interface; token holders can authorize release. Do not manually remove the marker.
+
+Release persists an empty `<db>.restore.release-pending` guard before unlinking the quarantine marker. Either file blocks normal startup. After interruption, keep maintenance in effect, check storage errors and repeat the same authenticated confirmation with the current token. Startup never completes release automatically. Retry syncs the directory even if the marker is already absent. Only then can guard removal commit release. A crash after that point can leave release committed without a response or bring the guard back. A final directory sync error triggers an attempt to restore the guard and returns failure, not a restart. If storage also prevents re-arming, inspect offline before restarting. Never delete either file manually.
+
+
+### Startup selection (experimental)
+
+The service entry point checks SQLite, runs enabled migrations and tests the normal database connection before constructing the normal app. Missing, empty, corrupt or incompatible databases, SQLite open/I/O failures and migration SQL or constraint failures select the recovery server instead. Normal workers do not start. Recovery does not automatically install a backup or generate a key. The startup locks are released before serving so authorized recovery operations can acquire exclusive maintenance. Preserve the database and sidecars and investigate storage and migration compatibility before restoring.
+
+Ownership conflicts, unsafe paths, SQLite busy/locked, permission or disk-full errors, invalid configuration and unrelated application errors are not recovery triggers. Resolve those failures separately. Direct ASGI embedding and CLI maintenance commands do not launch a fallback server.
+
+Recovery uses the effective normal master key configuration; if absent, authenticated `GET /status` reports it and validation returns 503. Configure the existing key and restart recovery to validate. The backup directory defaults to `WGOCTOPUS_RECOVERY_BACKUP_DIR`, then `WGOCTOPUS_BACKUP_DIR`, then `backups` in the data directory. The expected revision is the installed migration head. Optional `WGOCTOPUS_RECOVERY_HOST` (default `127.0.0.1`) and `WGOCTOPUS_RECOVERY_PORT` (default 18080) and `WGOCTOPUS_RECOVERY_TTL` (default 900 seconds) have the same limits as `recovery-api`. Protect stdout, which contains the token. Quarantine release requires explicit authenticated operator confirmation as described above.
+
+### SQLite consumer contract
+
+Restore and recovery require exclusive maintenance. Stop all consumers first,
+including non-cooperating SQLite tools. The shared barrier uses local flock,
+not distributed fencing. Keep sidecars in place in trusted directories.
+External import readers open SQLite read-only without a maintenance sidecar. They reject
+the configured live database and its aliases; use a separate source file.
+
+Use `db.make_engine` and a plain, directly bound `sessionmaker`. Each physical
+connection takes a shared lease before opening SQLite and releases it after
+close. NullPool avoids retaining idle handles; disposal alone does not close
+checked-out connections. Always close sessions and results explicitly.
+
+The API owns a `db.consumer_scope(factory)` for its entire lifespan, even for
+injected factories, but does not migrate or dispose borrowed engines. Independent
+workers must enter that scope before building the reconciler or SSH transport,
+stop and await all work and close SSH pools before leaving it, then dispose any
+owned engine. Use a dedicated factory per scope. Do not rebind, customize session
+routing, fork, or reuse workers outside their scope. Lower-level components are
+not standalone entry points. A scope is a caller contract, not a task supervisor.
+
+### Explicit empty installation
+
+Prefer the explicit action below. For an intentionally empty installation only, `WGOCTOPUS_AUTO_INIT=true` with automatic migration enabled stages the first migration privately and publishes without replacement. Disable it after installation. An existing file, even zero length, is never treated as missing. A failed staged migration does not publish a database and its recovery session does not offer `/fresh-init`. Correct the cause and restart with auto-init unset before requesting an explicit empty installation.
+
+Only startup recovery for a missing database offers `fresh_init_available` in authenticated `/status`. Check mounts and backups first: this creates empty state, not a restore. Stop all external clients and inhibit restarts. Send authenticated `POST /fresh-init` with both `X-Restore-Maintenance: external-clients-stopped` and `X-Confirm-Fresh-Init: create-empty-database`. Standalone `recovery-api` does not offer this action.
+
+The data directory must already exist. The effective master key is reused or a new `master.key` (0600) is installed before publishing the validated database. Neither publication replaces a file. Success revokes the token and requests normal restart without setting `WGOCTOPUS_AUTO_INIT`. Back up the key separately.
+
+An interrupted transaction can leave `<database>.fresh-init`, private staging files (including `.fresh-key-*`), or published files. The marker blocks cooperative startup (even auto-init) and restore. Keep maintenance in effect, preserve all files securely and verify database integrity, revision and matching key offline before resolving the marker. Never blindly delete it or retry.
+
+
+The orchestrator image overrides startup recovery to listen on `0.0.0.0:8080`, matching its normal container port. Restrict published ports and network access to trusted operators; for remote access use TLS terminated by a trusted proxy or an encrypted tunnel. Recovery itself serves plain HTTP. Protect the one-time log token: holders can perform privileged recovery actions until expiry or revocation; keep logs private. Override `WGOCTOPUS_RECOVERY_HOST` and `WGOCTOPUS_RECOVERY_PORT` if needed and align port publication. Standalone `recovery-api` remains loopback-only. `/livez` reports process liveness in normal service and recovery, and is used by the image healthcheck. `/readyz` returns 503 during recovery; use it for normal-service traffic readiness, not restart decisions. `/healthz` remains normal-service-only. A stopped or unresponsive process still fails liveness; configure external supervisors accordingly.
