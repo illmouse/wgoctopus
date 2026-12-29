@@ -12,12 +12,16 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .backup import SIDECAR_SUFFIXES
-from .keystore import _unwrap
+from .keystore import KeyUnwrapError, _unwrap
 from .db import upgrade_to_head
 
 
 class SnapshotValidationError(RuntimeError):
     """A snapshot cannot be verified for recovery."""
+
+
+class SnapshotKeyVerificationError(SnapshotValidationError):
+    """Snapshot key verification failed."""
 
 
 def _table_ddl(sql):
@@ -110,6 +114,8 @@ def validate_snapshot(path: Path, master_key: bytes, *, expected_revision: str) 
             version, wrapped_dek, canary = rows[0]
             _unwrap(SimpleNamespace(version=version, wrapped_dek=wrapped_dek, canary=canary),
                     master_key)
+    except KeyUnwrapError:
+        raise SnapshotKeyVerificationError("snapshot key could not be verified") from None
     except SnapshotValidationError:
         raise
     except (sqlite3.Error, OSError, RuntimeError, TypeError, AttributeError, ValueError):

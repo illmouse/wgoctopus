@@ -162,7 +162,7 @@ class OwnedOperationManager(OperationManager):
         return await _await_cleanup(self._owned_shutdown_task)
 
 
-async def open_manager(session_factory, resource_ids=()):
+async def open_manager(session_factory, resource_ids=(), *, owner=None):
     """Acquire ownership, recover persisted resources, then admit work.
 
     The session factory must be bound to the same local SQLite engine for its
@@ -173,7 +173,13 @@ async def open_manager(session_factory, resource_ids=()):
     if options.get('binds') or engine is None or not hasattr(engine, 'url'):
         raise ownership.OwnershipError('A directly bound SQLite engine is required')
     url = engine.url.render_as_string(hide_password=False)
-    owner = ownership.acquire(url)
+    if owner is None:
+        owner = ownership.acquire(url)
+    else:
+        path = ownership._database_path(url)
+        if (not isinstance(owner, ownership.SQLiteOwnership) or owner._fd is None
+                or owner.sidecar != path.with_name(path.name + '.ownership.lock')):
+            raise ownership.OwnershipError('Ownership lease does not match the database')
     try:
         path = ownership._database_path(url)
         ownership.check_journal(path)

@@ -4,9 +4,11 @@ import asyncio
 import ipaddress
 import logging
 import os
+import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,7 +33,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 from sqlalchemy import String, case, cast, func, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, aliased
 
 from . import (
@@ -53,7 +55,7 @@ from . import service_users as users
 from . import setup as setup_mode
 from .alerts import AlertDispatcher, NotifyError, TelegramNotifier
 from .backend import backend_details, hop_link_details, require_instance_backend, validate_node_backends
-from .config import database_url, validate_database_url
+from .config import DatabaseURLInvalid, database_url, validate_database_url
 from .crypto import Crypto
 from .db import consumer_scope, make_engine, make_session_factory, upgrade_to_head
 from .device_stats import (
@@ -462,6 +464,102 @@ class ProbeIn(Strict):
 def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=None, alerts=None, notifier=None, failover=None, bot=None, pull_server=None, provision=None, oidc_transport=None):
     if session_factory is not None and migrate is True:
         raise ValueError("Migrate injected session factories separately")
+    try:
+        return _create_app(session_factory=session_factory, reconciler=reconciler, crypto=crypto,
+                           migrate=migrate, alerts=alerts, notifier=notifier, failover=failover,
+                           bot=bot, pull_server=pull_server, provision=provision, oidc_transport=oidc_transport)
+    except DatabaseURLInvalid:
+        raise DatabaseURLInvalid("Database configuration error: a file-backed SQLite database is required; see docs/backup-restore.md") from None
+    except (sqlite3.DatabaseError, DBAPIError):
+        raise RuntimeError("Database access error; see docs/backup-restore.md") from None
+    except _FactorySettingsError:
+        raise RuntimeError("Application settings configuration failed; see docs/backup-restore.md") from None
+    except Exception:
+        raise RuntimeError("Application factory construction failed; see docs/backup-restore.md") from None
+
+
+_lifespan_failure = ContextVar('lifespan_failure', default=None)
+
+_RECOVERY_MESSAGES = {
+    'missing': 'Database missing; use recovery before startup',
+    'corrupt': 'Database corrupt; use recovery before startup',
+    'uninitialized': 'Database uninitialized; use recovery before startup',
+    'schema mismatch': 'Database schema mismatch; use recovery before startup',
+    'integrity check inconclusive': 'Database integrity check inconclusive; use recovery before startup',
+    'open failed': 'Database open failed; use recovery before startup',
+    'access error': 'Database access error',
+    'key': 'Master key could not be loaded or verified',
+    'migration': 'Database migration failed',
+    'ownership busy': 'Database ownership is busy',
+    'ownership': 'Database ownership or recovery state error',
+}
+
+
+class _SafeServerApp(FastAPI):
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'lifespan':
+            return await super().__call__(scope, receive, send)
+        started = False
+        shutdown_requested = False
+        terminal = False
+
+        async def safe_receive():
+            nonlocal shutdown_requested
+            message = await receive()
+            if message['type'] == 'lifespan.shutdown':
+                shutdown_requested = True
+            return message
+
+        async def safe_send(message):
+            nonlocal started, terminal
+            if message['type'] == 'lifespan.startup.complete':
+                started = True
+            elif message['type'] in ('lifespan.startup.failed', 'lifespan.shutdown.failed'):
+                terminal = True
+                phase = 'shutdown' if message['type'] == 'lifespan.shutdown.failed' else 'startup'
+                category = (_RECOVERY_MESSAGES.get(_lifespan_failure.get(), 'Application startup failed')
+                            if phase == 'startup' else 'Application shutdown failed')
+                message = {'type': message['type'], 'message': f'{category}; see docs/backup-restore.md'}
+            elif message['type'] == 'lifespan.shutdown.complete':
+                terminal = True
+            await send(message)
+
+        token = _lifespan_failure.set('protocol')
+        try:
+            try:
+                await super().__call__(scope, safe_receive, safe_send)
+            except Exception as exc:
+                phase = 'shutdown' if started else 'startup'
+                if not terminal and (not started or shutdown_requested):
+                    await safe_send({'type': f'lifespan.{phase}.failed'})
+                if isinstance(exc, _LifespanConfigurationError):
+                    raise _LifespanConfigurationError('observation-only configuration failed') from None
+                if isinstance(exc, _LifespanIdentityError):
+                    raise _LifespanIdentityError('conflict', 'reserved system username has a conflicting identity') from None
+                category = (_RECOVERY_MESSAGES.get(_lifespan_failure.get(), 'Application startup failed')
+                            if phase == 'startup' else 'Application shutdown failed')
+                raise _LifespanError(f'{category}; see docs/backup-restore.md') from None
+        finally:
+            _lifespan_failure.reset(token)
+
+
+class _FactorySettingsError(Exception):
+    pass
+
+
+class _LifespanError(RuntimeError):
+    pass
+
+
+class _LifespanConfigurationError(ValueError):
+    pass
+
+
+class _LifespanIdentityError(users.UserError):
+    pass
+
+
+def _create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=None, alerts=None, notifier=None, failover=None, bot=None, pull_server=None, provision=None, oidc_transport=None):
     if session_factory is None:
         from sqlalchemy.engine import make_url
         parsed = make_url(validate_database_url(database_url()))
@@ -477,7 +575,10 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         cipher = crypto or Crypto()
         defer_crypto = False
     enabled = os.getenv("WGOCTOPUS_RECONCILER_ENABLED", "true").lower() == "true"
-    alert_settings = LiveSettings(os.environ)  # env + defaults now; the database is attached in lifespan
+    try:
+        alert_settings = LiveSettings(os.environ)  # database is attached in lifespan
+    except Exception:
+        raise _FactorySettingsError() from None
     failover_keys = {
         "mode": "failover_mode",
         "down_seconds": "failover_down_seconds",
@@ -532,43 +633,115 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
         owned_pull_server = None
         health_task = None
         operation_manager = None
+        startup_owner = None
         # The engine is lazy. Guard migrations and keep restore out past manager shutdown.
         try:
             if engine is not None:
+                from . import ownership
+                try:
+                    path = ownership._database_path(db_url, allow_missing=True)
+                    if ownership._info(path) is None:
+                        from . import restore_transaction as tx
+                        startup_owner = tx._reserve_missing(path)
+                    else:
+                        startup_owner = ownership.acquire(db_url)
+                except ownership.OwnershipError as exc:
+                    reason = 'ownership busy' if isinstance(exc, ownership.OwnershipBusy) else 'ownership'
+                    _lifespan_failure.set(reason)
+                    log.error("%s; see docs/backup-restore.md", _RECOVERY_MESSAGES[reason])
+                    raise _LifespanError(f'{_RECOVERY_MESSAGES[reason]}; see docs/backup-restore.md') from None
                 from .startup_recovery import recovery_reason
-                reason = recovery_reason(db_url)
+                try:
+                    reason = recovery_reason(db_url)
+                except (sqlite3.DatabaseError, DBAPIError):
+                    if _lifespan_failure.get() == 'protocol':
+                        _lifespan_failure.set('access error')
+                    log.error("Database access error; see docs/backup-restore.md")
+                    raise _LifespanError("Database access error; see docs/backup-restore.md") from None
                 auto_init = os.getenv('WGOCTOPUS_AUTO_INIT', '').lower() == 'true'
                 if reason and not (reason == 'missing' and auto_init):
-                    raise RuntimeError(f'Database {reason}; use recovery before startup')
-            if session_factory is None and (migrate if migrate is not None else os.getenv("WGOCTOPUS_AUTO_MIGRATE", "true").lower() == "true"):
+                    if reason in _RECOVERY_MESSAGES and _lifespan_failure.get() == 'protocol':
+                        _lifespan_failure.set(reason)
+                    raise _LifespanError(f'Database {reason}; use recovery before startup; see docs/backup-restore.md')
+            if session_factory is None:
                 try:
-                    upgrade_to_head(db_url)
-                except Exception:
-                    log.exception("Database migration failed")
+                    from . import ownership
+                    from .startup_recovery import KeyVerificationFailure, verify_before_migration
+                    path = ownership._database_path(db_url, allow_missing=True)
+                    migrate_db = migrate if migrate is not None else os.getenv("WGOCTOPUS_AUTO_MIGRATE", "true").lower() == "true"
+                    if reason == 'missing':
+                        from .startup_recovery import initialize_missing
+                        if not auto_init or not migrate_db:
+                            raise RuntimeError("Cannot initialize without auto-init and migrations")
+                        if initialize_missing(path, crypto=crypto):
+                            raise RuntimeError("Database initialization failed")
+                    else:
+                        try:
+                            at_head = (verify_before_migration(db_url, crypto=crypto) if crypto is not None
+                                       else verify_before_migration(db_url))
+                        except (sqlite3.DatabaseError, DBAPIError):
+                            _lifespan_failure.set('access error')
+                            log.error("Database access error; see docs/backup-restore.md")
+                            raise _LifespanError("Database access error; see docs/backup-restore.md") from None
+                        if not at_head:
+                            if not migrate_db:
+                                _lifespan_failure.set('schema mismatch')
+                                raise _LifespanError(_RECOVERY_MESSAGES['schema mismatch'])
+                            upgrade_to_head(db_url)
+                except _LifespanError:
                     raise
-            operation_manager = await open_manager(sessions)
+                except KeyVerificationFailure:
+                    _lifespan_failure.set('key')
+                    log.error("Master key could not be loaded or verified; see docs/backup-restore.md")
+                    raise _LifespanError("Master key could not be loaded or verified; see docs/backup-restore.md") from None
+                except ownership.OwnershipError as exc:
+                    reason = 'ownership busy' if isinstance(exc, ownership.OwnershipBusy) else 'ownership'
+                    _lifespan_failure.set(reason)
+                    log.error("%s; see docs/backup-restore.md", _RECOVERY_MESSAGES[reason])
+                    raise _LifespanError(f'{_RECOVERY_MESSAGES[reason]}; see docs/backup-restore.md') from None
+                except Exception:
+                    _lifespan_failure.set('migration')
+                    log.error("Database migration failed; see docs/backup-restore.md")
+                    raise _LifespanError("Database migration failed; see docs/backup-restore.md") from None
+            if defer_crypto:
+                try:
+                    cipher.bind(load_crypto(sessions, data_dir_for(db_url if db_url is not None else database_url())))
+                except (sqlite3.DatabaseError, DBAPIError):
+                    _lifespan_failure.set('access error')
+                    log.error("Database access error; see docs/backup-restore.md")
+                    raise _LifespanError("Database access error; see docs/backup-restore.md") from None
+                except (RuntimeError, OSError):
+                    _lifespan_failure.set('key')
+                    log.error("Master key could not be loaded or verified; see docs/backup-restore.md")
+                    raise _LifespanError("Master key could not be loaded or verified; see docs/backup-restore.md") from None
+                app.state.key_info = cipher.info
+            if startup_owner is None:
+                operation_manager = await open_manager(sessions)
+            else:
+                operation_manager = await open_manager(sessions, owner=startup_owner)
+                startup_owner = None
             app.state.operation_manager = operation_manager
             from .operation_queue import OperationQueue
             app.state.operation_queue = OperationQueue(operation_manager)
             with sessions.begin() as session:
-                users.ensure_system_user(session)
-            if defer_crypto:
-                cipher.bind(load_crypto(sessions, data_dir_for(db_url if db_url is not None else database_url())))
-                app.state.key_info = cipher.info
+                try:
+                    users.ensure_system_user(session)
+                except users.UserError:
+                    raise _LifespanIdentityError('conflict', 'reserved system username has a conflicting identity') from None
             try:
                 api_tokens.adopt_legacy_hash(sessions, cipher)  # needs the key; must precede the first request
             except Exception:  # an unmigrated or unavailable database is reported by the readiness checks
-                log.exception("could not adopt a legacy API token hash")
+                log.error("could not adopt a legacy API token hash")
             alert_settings.attach_db(sessions, cipher)
             def validate_observation_mode():
                 if not alert_settings.reconcile_observation_only:
                     return
                 if reconciler is not None or pull_server is not None:
-                    raise ValueError("observation-only reconciliation requires the built-in reconciler and no pull server")
+                    raise _LifespanConfigurationError("observation-only reconciliation requires the built-in reconciler and no pull server")
                 if (alert_settings.transport != "ssh" or alert_settings.ssh_tofu or
                         alert_settings.pull_listen or
                         (alert_settings.bootstrap_file and alert_settings.bootstrap_apply)):
-                    raise ValueError("observation-only reconciliation requires pinned SSH, no pull listener, and no bootstrap apply")
+                    raise _LifespanConfigurationError("observation-only reconciliation requires pinned SSH, no pull listener, and no bootstrap apply")
 
             validate_observation_mode()
             service.set_revision_keep_source(lambda: alert_settings.revision_history_keep)
@@ -599,10 +772,9 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                     doc = bootstrap.load_yaml(Path(alert_settings.bootstrap_file).read_text())
                     result = bootstrap.apply_bootstrap(sessions, doc, crypto=cipher, live=alert_settings)
                     app.state.bootstrap_last_apply = {"at": time.time(), "ok": True, "summary": {k: sum(map(len, getattr(result, k).values())) for k in ("created", "updated", "unchanged", "pruned")}}
-                except Exception as exc:
-                    paths = exc.errors if isinstance(exc, bootstrap.BootstrapError) else ["/"]
-                    log.error("Bootstrap failed at paths: %s", ", ".join(paths))
-                    raise
+                except Exception:
+                    log.error("Bootstrap configuration failed")
+                    raise _LifespanError("Bootstrap configuration failed; see docs/backup-restore.md") from None
             # Bootstrap may seed and reload settings. Freeze the effective mode only afterwards.
             validate_observation_mode()
             observation_only = alert_settings.reconcile_observation_only
@@ -732,11 +904,13 @@ def create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=No
                     if operation_manager is not None:
                         await operation_manager.shutdown()
                 finally:
+                    if startup_owner is not None:
+                        startup_owner.release()
                     if engine:
                         engine.dispose()
 
     docs = os.getenv("WGOCTOPUS_API_DOCS", "false").lower() == "true"
-    app = FastAPI(lifespan=lifespan, openapi_url="/openapi.json" if docs else None,
+    app = _SafeServerApp(lifespan=lifespan, openapi_url="/openapi.json" if docs else None,
                   docs_url="/docs" if docs else None)
     app.state.sessions = sessions
     app.state.settings = alert_settings

@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy import event
 
 from wgoctopus_orch import __main__ as cli
-from wgoctopus_orch import api, backup, db, ownership, restore_transaction
+from wgoctopus_orch import api, backup, db, ownership, restore_transaction, startup_recovery
 
 
 @pytest.fixture
@@ -28,13 +28,28 @@ async def test_first_start_through_dispose(url, tmp_path, monkeypatch):
     app = api.create_app(migrate=True)
     stages = []
 
-    def migrate(target):
+    initialize = startup_recovery.initialize_missing
+    upgrade = db.upgrade_to_head
+
+    def staged_upgrade(target):
+        assert target != url
+        assert not (tmp_path / 'live').exists()
+        blocked(url)
+        stages.append('staged upgrade')
+        return upgrade(target)
+
+    monkeypatch.setattr(db, 'upgrade_to_head', staged_upgrade)
+
+    def migrate(target, *, crypto=None):
         blocked(url)
         assert not (tmp_path / 'live').exists()
         stages.append('migration')
-        db.upgrade_to_head(target)
+        result = initialize(target, crypto=crypto)
+        assert (tmp_path / 'live').exists()
+        blocked(url)
+        return result
 
-    monkeypatch.setattr(api, 'upgrade_to_head', migrate)
+    monkeypatch.setattr(startup_recovery, 'initialize_missing', migrate)
 
     @event.listens_for(app.state.sessions.kw['bind'], 'engine_disposed')
     def disposed(_engine):
@@ -44,7 +59,7 @@ async def test_first_start_through_dispose(url, tmp_path, monkeypatch):
     async with app.router.lifespan_context(app):
         blocked(url)
         backup.create_backup(url, tmp_path / 'snapshot')
-    assert stages == ['migration', 'dispose']
+    assert stages == ['migration', 'staged upgrade', 'dispose']
     with ownership.maintenance_lock(url, exclusive=True):
         pass
 

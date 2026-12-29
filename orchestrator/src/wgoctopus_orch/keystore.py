@@ -98,10 +98,10 @@ def read_key_file(path: Path) -> bytes:
     if mode & 0o007:
         raise RuntimeError(f"key file {path} is world-readable (mode {mode:04o}); run: chmod 600 {path}")
     if mode & 0o020:
-        log.warning("key file %s is writable by its group (mode %04o); 0600 is recommended", path, mode)
+        log.warning("key file is writable by its group (mode %04o); 0600 is recommended", mode)
     elif mode & 0o040:
-        log.info("key file %s is readable by its group (mode %04o); expected for mounted secrets "
-                 "(e.g. Kubernetes fsGroup), 0600 otherwise", path, mode)
+        log.info("key file is readable by its group (mode %04o); expected for mounted secrets "
+                 "(e.g. Kubernetes fsGroup), 0600 otherwise", mode)
     return _validate(data, f"key file {path}")
 
 
@@ -144,15 +144,20 @@ def _wrap(kek: bytes, dek: bytes) -> str:
     return Fernet(kek).encrypt(dek).decode()
 
 
+class KeyUnwrapError(RuntimeError):
+    """The wrapped key or canary could not be verified."""
+
+
 def _unwrap(row: CryptoKey, kek: bytes) -> bytes:
     if row.version != WRAP_VERSION:
         raise RuntimeError(f"unsupported wrapped key format version {row.version}")
     try:
         dek = Fernet(kek).decrypt(row.wrapped_dek.encode())
-        if Fernet(dek).decrypt(row.canary.encode()).decode() != CANARY_PLAIN:
+        canary = getattr(row, "canary", None)
+        if not canary or Fernet(dek).decrypt(canary.encode()).decode() != CANARY_PLAIN:
             raise InvalidToken
-    except (InvalidToken, ValueError, TypeError) as exc:
-        raise RuntimeError(_MISMATCH) from exc
+    except (InvalidToken, ValueError, TypeError, AttributeError, UnicodeError):
+        raise KeyUnwrapError(_MISMATCH) from None
     return dek
 
 
@@ -224,6 +229,55 @@ def _finish(dek: bytes, kek: bytes, source: str) -> Crypto:
     if source in ("data_dir_file", "generated_file"):
         log.warning(LOCATIONS_WARNING)
     return crypto
+
+
+def verify_crypto(session_factory, data_dir: Path | None = None, *, crypto: Crypto | None = None) -> None:
+    """Verify existing key material without mutating the database or key files."""
+    with session_factory() as session:
+        row = _active_row(session)
+        if crypto is not None:
+            sample = getattr(row, "canary", None) if row is not None else _sample_encrypted(session)
+            canary = row is not None
+            if canary and not sample:
+                raise RuntimeError("wrapped data key has no canary")
+            if sample is None:
+                found = find_kek(data_dir)
+                if found is not None:
+                    if found[1] == "data_dir_file":
+                        raise RuntimeError("cannot verify injected key against a data directory key")
+                    sample = Fernet(found[0]).encrypt(CANARY_PLAIN.encode()).decode()
+                    canary = True
+            if sample is not None:
+                try:
+                    plaintext = crypto.decrypt(sample)
+                    if canary and plaintext != CANARY_PLAIN:
+                        raise RuntimeError("data key canary mismatch")
+                except (RuntimeError, AttributeError, TypeError):
+                    raise RuntimeError("data key cannot decrypt existing secrets") from None
+            return
+        if row is not None:
+            found = find_kek(data_dir)
+            if found is None:
+                raise RuntimeError("wrapped data key requires the original master key")
+            kek, source = found
+            try:
+                _unwrap(row, kek)
+            except RuntimeError:
+                pending = data_dir / (KEY_FILE_NAME + NEW_SUFFIX) if data_dir else None
+                if source != "data_dir_file" or pending is None or not pending.exists():
+                    raise
+                _unwrap(row, read_key_file(pending))
+        elif _db_has_encrypted_data(session):
+            found = env_kek()
+            if found is None:
+                raise RuntimeError("legacy encrypted data requires the original master key")
+            sample = _sample_encrypted(session)
+            try:
+                Fernet(found[0]).decrypt(sample.encode())
+            except (InvalidToken, ValueError, TypeError, AttributeError):
+                raise RuntimeError("the legacy master key cannot decrypt existing secrets") from None
+        else:
+            find_kek(data_dir)
 
 
 def load_crypto(session_factory, data_dir: Path | None = None) -> Crypto:

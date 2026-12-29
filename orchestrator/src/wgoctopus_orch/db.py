@@ -2,7 +2,7 @@
 
 import os
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from alembic import command
@@ -23,7 +23,7 @@ class _Connection(sqlite3.Connection):
         self.barrier.release()
 
 
-def make_engine(url: str | None = None):
+def make_engine(url: str | None = None, *, readonly=False):
     parsed = make_url(validate_database_url(database_url() if url is None else url))
     path = os.path.abspath(parsed.database)
     url = parsed.set(database=path).render_as_string(hide_password=False)
@@ -31,7 +31,9 @@ def make_engine(url: str | None = None):
     def connect():
         barrier = maintenance_lock(url)
         try:
-            connection = sqlite3.connect(path, factory=_Connection, check_same_thread=False, timeout=30)
+            connection = sqlite3.connect(
+                Path(path).as_uri() + '?mode=ro' if readonly else path,
+                uri=readonly, factory=_Connection, check_same_thread=False, timeout=30)
         except BaseException:
             barrier.release()
             raise
@@ -39,8 +41,9 @@ def make_engine(url: str | None = None):
         try:
             with closing(connection.cursor()) as cursor:
                 cursor.execute('PRAGMA foreign_keys=ON')
-                cursor.execute('PRAGMA journal_mode=WAL')
-                cursor.execute('PRAGMA synchronous=NORMAL')
+                if not readonly:
+                    cursor.execute('PRAGMA journal_mode=WAL')
+                    cursor.execute('PRAGMA synchronous=NORMAL')
                 cursor.execute('PRAGMA busy_timeout=30000')
             return connection
         except BaseException:
@@ -110,17 +113,37 @@ def upgrade_to_head(url: str | None = None) -> None:
 
 
 @contextmanager
-def cli_engine(url, *, migrate=True, allow_init=False):
-    with maintenance_lock(url):
-        from .startup_recovery import recovery_reason
+def cli_engine(url, *, migrate=True, allow_init=False, owned=False, readonly=False, crypto=None, acquire_ownership=False):
+    if readonly and migrate:
+        raise ValueError('A read-only engine cannot migrate')
+    with maintenance_lock(url), ExitStack() as stack:
+        from . import ownership
+        from .startup_recovery import initialize_missing, recovery_reason, verify_before_migration
 
+        path = ownership._database_path(url, allow_missing=True)
+        if (migrate or acquire_ownership) and not owned:
+            if ownership._info(path) is None:
+                from .restore_transaction import _reserve_missing
+                stack.enter_context(_reserve_missing(path))
+            else:
+                stack.enter_context(ownership.acquire(url))
         reason = recovery_reason(url)
         auto_init = os.getenv('WGOCTOPUS_AUTO_INIT', '').lower() == 'true'
         if reason and not (reason == 'missing' and (allow_init or auto_init)):
             raise OwnershipError(f'Database {reason}; use recovery before running this command')
-        if migrate:
-            upgrade_to_head(url)
-        engine = make_engine(url)
+        if reason == 'missing':
+            if not migrate or owned:
+                raise OwnershipError('Cannot initialize a missing database without migration and a reservation')
+            failure = initialize_missing(path, crypto=crypto)
+            if failure:
+                raise OwnershipError(f'Database initialization failed: {failure}')
+        else:
+            at_head = verify_before_migration(url, crypto=crypto)
+            if not at_head:
+                if not migrate:
+                    raise OwnershipError('Database schema mismatch; migration required')
+                upgrade_to_head(url)
+        engine = make_engine(url, readonly=True) if readonly else make_engine(url)
         try:
             yield engine
         finally:

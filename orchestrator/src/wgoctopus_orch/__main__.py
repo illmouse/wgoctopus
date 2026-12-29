@@ -4,7 +4,7 @@ import sys
 
 import uvicorn
 
-from .config import validate_database_url
+from .config import DatabaseURLInvalid, validate_database_url
 
 
 def _key_command(name, argv):
@@ -309,12 +309,12 @@ def _rotate_keys_command(name, argv):
 
 def _rotate_keys_owned(args, keystore, cli_engine, make_session_factory):
     try:
-        with cli_engine(args.db, migrate=args.confirm) as engine:
+        with cli_engine(args.db, migrate=args.confirm, owned=True, readonly=not args.confirm) as engine:
             factory = make_session_factory(engine)
             data_dir = keystore.data_dir_for(args.db)
             if not args.confirm:
                 _print_rotation_report(keystore.rotation_report(factory))
-                print("DRY RUN — no changes made. Stop the API and re-run with --confirm; restart the API, then run rotate-ssh-key --all.")
+                print("DRY RUN — no database or key changes. Cooperative lock files and SQLite sidecars may be created. Stop the API and re-run with --confirm; restart the API, then run rotate-ssh-key --all.")
                 return 0
             kek = keystore.find_kek(data_dir)
             if kek is not None and kek[1] in ("env", "env_file"):
@@ -406,10 +406,85 @@ def main():
         return _rotate_ssh_key_command(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "rotate-keys":
         return _rotate_keys_command(sys.argv[1], sys.argv[2:])
-    from .startup_recovery import select_recovery
-    if select_recovery(prepare=True):
-        return 0
-    from .api import create_app
-    uvicorn.run(create_app(migrate=False), host=os.getenv("WGOCTOPUS_API_HOST", "127.0.0.1"), port=int(os.getenv("WGOCTOPUS_API_PORT", "8080")), workers=1)
+    from .startup_recovery import KeyVerificationFailure, MigrationFailure, select_recovery
+    try:
+        if select_recovery(prepare=True):
+            return 0
+    except Exception as exc:
+        import sqlite3
+        from sqlalchemy.exc import DBAPIError
+        from .ownership import OwnershipBusy, OwnershipError
+
+        if isinstance(exc, OwnershipBusy):
+            category = 'Database ownership is busy'
+        elif isinstance(exc, OwnershipError):
+            category = 'Database ownership or recovery state error'
+        elif isinstance(exc, KeyVerificationFailure):
+            category = 'Master key could not be loaded or verified'
+        elif isinstance(exc, MigrationFailure):
+            category = 'Database migration failed'
+        elif isinstance(exc, (sqlite3.DatabaseError, DBAPIError)):
+            category = 'Database access error'
+        elif isinstance(exc, OSError):
+            category = 'Database preparation filesystem error'
+        elif isinstance(exc, (DatabaseURLInvalid, ValueError)):
+            category = 'Database or recovery configuration error'
+        else:
+            category = 'Database preparation or recovery failed'
+        print(f'{category}; stop the API and follow the offline procedure in docs/backup-restore.md', file=sys.stderr)
+        return 1
+    try:
+        from .api import _RECOVERY_MESSAGES, create_app
+        app = create_app(migrate=False)
+        port = int(os.getenv("WGOCTOPUS_API_PORT", "8080"))
+    except Exception:
+        print('Application factory or configuration failed; stop the API and follow the offline procedure in docs/backup-restore.md', file=sys.stderr)
+        return 1
+
+    async def safe_app(scope, receive, send):
+        if scope['type'] != 'lifespan':
+            await app(scope, receive, send)
+            return
+
+        started = False
+        shutdown_requested = False
+        terminal = False
+        startup_category = 'Application startup failed'
+
+        async def safe_receive():
+            nonlocal shutdown_requested
+            message = await receive()
+            if message['type'] == 'lifespan.shutdown':
+                shutdown_requested = True
+            return message
+
+        async def safe_send(message):
+            nonlocal started, terminal, startup_category
+            if message['type'] == 'lifespan.startup.complete':
+                started = True
+            if message['type'] == 'lifespan.startup.failed':
+                terminal = True
+                detail = message.get('message')
+                startup_category = next((category for category in _RECOVERY_MESSAGES.values()
+                                         if detail == f'{category}; see docs/backup-restore.md'),
+                                        'Application startup failed')
+                message = {'type': message['type'], 'message': f'{startup_category}; stop the API and follow the offline procedure in docs/backup-restore.md'}
+            elif message['type'] == 'lifespan.shutdown.failed':
+                terminal = True
+                message = {'type': message['type'], 'message': 'Application shutdown failed'}
+            elif message['type'] == 'lifespan.shutdown.complete':
+                terminal = True
+            await send(message)
+
+        try:
+            await app(scope, safe_receive, safe_send)
+        except Exception:
+            phase = 'shutdown' if started else 'startup'
+            if not terminal and (not started or shutdown_requested):
+                await safe_send({'type': f'lifespan.{phase}.failed'})
+            category = startup_category if phase == 'startup' else 'Application shutdown failed'
+            raise RuntimeError(f'{category}; see docs/backup-restore.md') from None
+
+    uvicorn.run(safe_app, host=os.getenv("WGOCTOPUS_API_HOST", "127.0.0.1"), port=port, workers=1)
 
 if __name__ == "__main__": sys.exit(main())

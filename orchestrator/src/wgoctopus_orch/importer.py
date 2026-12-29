@@ -28,7 +28,7 @@ from .config import database_url, validate_database_url
 from .crypto import Crypto
 from .db import cli_engine, make_session_factory
 from .keys import derive_public, generate_keypair
-from .keystore import crypto_for_url
+from .keystore import data_dir_for, load_crypto
 from .models import Instance, Node, Placement
 from .ownership import _database_path
 from .renderer import render_node_state
@@ -750,34 +750,46 @@ def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = Fals
                         rendered_peers = sum(len(interface.get("peers", [])) for interface in state["interfaces"])
             if not dry_run:
                 migrate = os.getenv("WGOCTOPUS_AUTO_MIGRATE", "true").lower() == "true"
-                with cli_engine(url, migrate=migrate) as engine:
+                with cli_engine(url, migrate=migrate, crypto=crypto, acquire_ownership=True) as engine:
                     factory = make_session_factory(engine)
+                    # Release the read transaction before crypto initialization can write.
                     with factory() as session:
-                        if engine.dialect.name == "sqlite":
-                            # SQLite must start a transaction before service savepoints.
-                            session.connection().exec_driver_sql("BEGIN")
-                        if session.scalar(select(Instance.id).where(
-                                (Instance.name == name) | (Instance.listen_port == parsed.listen_port))):
-                            failure, result = "DUPLICATE_INSTANCE", "FAILED"
-                        else:
-                            try:
-                                real_crypto = crypto or crypto_for_url(url)
-                            except RuntimeError:
-                                failure, result = "MASTER_KEY_MISSING", "FAILED"
-                            if not failure:
+                        duplicate = session.scalar(select(Instance.id).where(
+                            (Instance.name == name) | (Instance.listen_port == parsed.listen_port)))
+                    if duplicate:
+                        failure, result = "DUPLICATE_INSTANCE", "FAILED"
+                    if not failure:
+                        try:
+                            real_crypto = crypto or load_crypto(factory, data_dir_for(url))
+                        except RuntimeError:
+                            failure, result = "MASTER_KEY_MISSING", "FAILED"
+                    if not failure:
+                        with factory() as session:
+                            if engine.dialect.name == "sqlite":
+                                # SQLite must start a transaction before service savepoints.
+                                session.connection().exec_driver_sql("BEGIN")
+                            if session.scalar(select(Instance.id).where(
+                                    (Instance.name == name) | (Instance.listen_port == parsed.listen_port))):
+                                failure, result = "DUPLICATE_INSTANCE", "FAILED"
+                            else:
                                 try:
                                     apply_parsed(session, parsed, name, real_crypto)
-                                    session.commit()
-                                except Exception as exc:  # noqa: BLE001 - apply and commit need rollback
+                                except Exception as exc:  # noqa: BLE001 - abort incomplete apply
                                     session.rollback()
                                     failure, result = f"APPLY_FAILED:{type(exc).__name__}", "FAILED"
+                                else:
+                                    try:
+                                        session.commit()
+                                    except Exception:  # noqa: BLE001 - acknowledgement may be lost
+                                        failure, result = "COMMIT_OUTCOME_UNKNOWN", "UNKNOWN"
     except ImportFailure as exc:
-        failure, result = exc.code, "FAILED"
+        if result != "UNKNOWN":
+            failure, result = exc.code, "FAILED"
     except Exception as exc:  # noqa: BLE001 - external parsers, migrations, and rendering may fail
-        failure, result = (exc.code if isinstance(exc, ImportFailure) else
-                           f"IMPORT_FAILED:{type(exc).__name__}"), "FAILED"
+        if result != "UNKNOWN":
+            failure, result = f"IMPORT_FAILED:{type(exc).__name__}", "FAILED"
     if failure:
-        status = "FAILED"
+        status = "UNKNOWN" if result == "UNKNOWN" else "FAILED"
     warnings = _count_warnings(parsed.warnings if parsed else [])
     if parsed:
         fields = awg_features(parsed)
@@ -798,13 +810,15 @@ def run_import(kind: str, source: str | Path, name: str, *, dry_run: bool = Fals
             ("problems", ",".join(f"{p.code}:{p.field}" for p in problems) or "-"),
             ("wg0_verify", verify), ("rendered_state_sha256", checksum),
             ("rendered_peers_in_state", rendered_peers),
-            ("result", result if not failure else f"FAILED:{failure}"),
+            ("result", result if not failure else f"{result}:{failure}"),
         ]
     else:
         values = [("mode", "FAILED"), ("kind", kind), ("name", "[redacted]"),
                   ("wg0_verify", verify), ("rendered_state_sha256", checksum),
                   ("rendered_peers_in_state", 0), ("result", f"FAILED:{failure or 'IMPORT_FAILED'}")]
     print("\n".join(f"{key}: {value}" for key, value in values), file=out)
+    if result == "UNKNOWN":
+        print("action: Do not retry; inspect the destination offline before retrying", file=out)
     return 2 if failure == "DUPLICATE_INSTANCE" else 1 if failure else 0
 
 

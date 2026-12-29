@@ -1,3 +1,4 @@
+from pathlib import Path
 import time
 
 import pytest
@@ -347,3 +348,35 @@ def test_standalone_recovery_assets_are_public_but_api_is_protected(tmp_path):
             assert "frame-ancestors 'none'" in response.headers['content-security-policy']
         assert c.get('/status').status_code == 401
         assert c.post('/fresh-init').status_code == 401
+
+
+def test_location_status_requires_auth_and_is_not_logged(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    recovery = tmp_path / "secret-recovery"
+    scheduled = tmp_path / "secret-scheduled"
+    app = recovery_api.create_recovery_app(
+        token="secret", expires_at=time.monotonic() + 60,
+        backup_dir=Path("secret-recovery"), scheduled_backup_dir=Path("secret-scheduled"),
+        master_key=None, expected_revision="head")
+    with TestClient(app) as c:
+        assert c.get("/status").status_code == 401
+        response = c.get("/status", headers={"Authorization": "Bearer secret"})
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["recovery_backup_directory"] == str(recovery)
+        assert response.json()["scheduled_backup_directory"] == str(scheduled)
+    output = capsys.readouterr()
+    assert str(recovery) not in output.out + output.err
+    assert str(scheduled) not in output.out + output.err
+
+
+def test_scheduled_backup_location_configured_and_default(tmp_path, monkeypatch):
+    from wgoctopus_orch.scheduled_backup import backup_directory
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("WGOCTOPUS_DATA_DIR", raising=False)
+    monkeypatch.delenv("WGOCTOPUS_BACKUP_DIR", raising=False)
+    url = "sqlite:///" + str(tmp_path / "live.db")
+    assert backup_directory(url) == tmp_path / "backups"
+    monkeypatch.setenv("WGOCTOPUS_DATA_DIR", "relative-data")
+    assert backup_directory(url) == Path("relative-data/backups")
+    monkeypatch.setenv("WGOCTOPUS_BACKUP_DIR", "relative-backups")
+    assert backup_directory(url) == Path("relative-backups")

@@ -42,6 +42,7 @@
       el('operations').hidden = false;
       el('key-status').textContent = status.master_key_available ? 'Server master key is available.' : 'Server master key is unavailable. Configure it on the server and restart recovery.';
       el('server-status').textContent = status.quarantined ? 'The database is quarantined.' : (status.restore_available ? 'Restore is available.' : 'Restore is unavailable.');
+      el('backup-locations').textContent = 'Recovery directory: ' + status.recovery_backup_directory + '. Scheduled backup directory: ' + (status.scheduled_backup_directory || 'unknown') + '. Paths may contain sensitive information.';
       el('maintenance-warning').textContent = status.maintenance_warning;
       el('release-warning').textContent = status.quarantine_release_warning;
       el('quarantine-section').hidden = !status.quarantined;

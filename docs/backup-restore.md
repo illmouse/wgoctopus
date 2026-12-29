@@ -133,6 +133,46 @@ After `rotate-master-key` or `rotate-keys`, take a fresh key export. Older snaps
 still need the key that was active when they were taken, so retain key versions
 together with the snapshots they unlock.
 
+## Startup failure without the service
+
+Stop automatic restarts and all database consumers. Preserve the database and its
+WAL, SHM and journal files together; do not delete, overwrite or initialize them.
+Check the configured SQLite URL, mounts, access permissions and available space.
+A migration or master-key failure does not establish database corruption. A failed
+SQLite quick check is evidence of corruption; an interrupted check is inconclusive.
+Use the original master key, not a newly generated replacement.
+
+Fresh auto-init publishes the migrated database before creating the default key.
+If key creation fails, startup stops with a key error, but a database may already
+exist; depending on where failure occurred, key files or other artifacts may remain.
+Stop restarts and securely preserve and inspect the database, its sidecars, and all
+key files (including `master.key.new`) before changing permissions or retrying. Do
+not print key contents. Confirm the database state and matching key; do not assume
+an existing database is empty or replace a key. Correct access only after inspection,
+then retry with the appropriate original key if needed. Default key creation uses
+exclusive creation and does not automatically overwrite an existing key. This
+sequence is not an atomic database-and-key initialization.
+
+The startup log reports literal IP and localhost recovery destinations, but withholds
+other hostnames and configured paths because they may contain secrets. A wildcard listener is a bind
+address, not a browser destination: connect through an authorized local address or
+secure tunnel. If the listener does not start, inspect the service configuration:
+`WGOCTOPUS_RECOVERY_BACKUP_DIR` takes precedence over `WGOCTOPUS_BACKUP_DIR`; the
+default is `backups` in `WGOCTOPUS_DATA_DIR`, or beside the SQLite database.
+Scheduled backups use `WGOCTOPUS_BACKUP_DIR` or that default. Relative paths are
+relative to the service working directory. Manual backups can be elsewhere.
+Authenticated `GET /status` returns absolute lexical paths in `recovery_backup_directory`
+and `scheduled_backup_directory`. These can differ and do not prove a backup exists.
+Paths may contain secrets; use a protected connection and do not share the response.
+If recovery cannot start, inspect service settings and the working directory offline.
+
+Direct ASGI `create_app` factory startup does not select or launch isolated recovery;
+startup errors abort the application. Automatic recovery selection and listener
+diagnostics are provided by the module entry point. For direct factory deployments,
+use the offline procedure or explicit recovery command.
+Find a matching snapshot and separately stored key, then follow the isolated
+restoration procedure below. Do not copy a snapshot over the live database.
+
 ## Restoring
 
 Restore to an **offline or isolated destination** first. Never copy a snapshot over a
@@ -309,3 +349,20 @@ release quarantine only after accepting the stale-snapshot risk. For a missing
 database, empty initialization is a separate action with its own confirmation.
 If a destructive operation loses its connection or reports uncertain durability,
 keep maintenance in effect and inspect server state offline before retrying.
+
+An offline import can create `master.key` before its database transaction finishes.
+If initialization or commit reports an error, the commit outcome can be ambiguous:
+retain the key and inspect the database and matching backups before retrying or
+performing recovery. Do not delete the key on the assumption that the database
+transaction rolled back; it may already be needed to decrypt committed data.
+
+
+### Uncertain offline import commit
+
+If an import reports `UNKNOWN:COMMIT_OUTCOME_UNKNOWN` (exit code 1), the
+destination commit may have succeeded despite the error. Do not retry immediately
+and do not assume the transaction rolled back. Keep the service stopped and inspect
+the destination database offline, including the imported instance, peers and events,
+before deciding whether a retry is safe. Preserve the database and matching key
+material while investigating. Duplicate name or port rejection is not a substitute
+for checking the complete imported state.

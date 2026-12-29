@@ -1,6 +1,7 @@
 import contextlib
 import json
 import socket
+import sys
 import threading
 import time
 
@@ -34,7 +35,8 @@ def listener(app):
         server.should_exit = True
         thread.join(timeout=10)
         sock.close()
-        assert not thread.is_alive()
+        if sys.exc_info()[0] is None:
+            assert not thread.is_alive()
 
 
 @pytest.fixture
@@ -66,26 +68,38 @@ def test_successful_restore(snapshot, browser, source, width):
     events = []
     with listener(app_for(path.parent, key, target, events)) as url:
         page = browser.new_page(viewport={'width': width, 'height': 800})
-        connect(page, url)
-        if source == 'upload':
-            page.get_by_label('Snapshot source').select_option('upload')
-            page.get_by_label('Snapshot file (maximum 64 MiB)').set_input_files(str(path))
-        else:
-            page.get_by_label('Server backup', exact=True).select_option(path.name)
-        page.get_by_role('button', name='Validate snapshot').click()
-        playwright.expect(page.locator('#message')).to_contain_text('Snapshot validated')
-        page.get_by_role('button', name='Restore snapshot').click()
-        playwright.expect(page.locator('#message')).to_contain_text('confirm maintenance')
-        page.get_by_label('I stopped all external SQLite clients', exact=False).check()
-        page.get_by_role('button', name='Restore snapshot').click()
-        playwright.expect(page.locator('#message')).to_contain_text('Snapshot installed')
-        assert target.read_bytes() == path.read_bytes()
-        assert ownership.quarantine_path(target).exists()
-        assert events == ['restart']
-        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-        assert page.locator('#token').input_value() == ''
-        assert page.evaluate('localStorage.length + sessionStorage.length') == 0
-        page.close()
+        try:
+            connect(page, url)
+            if source == 'upload':
+                page.get_by_label('Snapshot source').select_option('upload')
+                page.get_by_label('Snapshot file (maximum 64 MiB)').set_input_files(str(path))
+            else:
+                page.get_by_label('Server backup', exact=True).select_option(path.name)
+            page.get_by_role('button', name='Validate snapshot').click()
+            playwright.expect(page.locator('#message')).to_contain_text('Snapshot validated')
+            page.get_by_role('button', name='Restore snapshot').click()
+            playwright.expect(page.locator('#message')).to_contain_text('confirm maintenance')
+            maintenance = page.get_by_label('I stopped all external SQLite clients', exact=False)
+            restore = page.get_by_role('button', name='Restore snapshot')
+            playwright.expect(restore).to_be_enabled()
+            playwright.expect(maintenance).to_be_enabled()
+            playwright.expect(maintenance).not_to_be_checked()
+            maintenance.check()
+            playwright.expect(maintenance).to_be_checked()
+            restore.click()
+            playwright.expect(page.locator('#message')).to_contain_text('Snapshot installed')
+            assert target.read_bytes() == path.read_bytes()
+            assert ownership.quarantine_path(target).exists()
+            assert events == ['restart']
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            assert page.locator('#token').input_value() == ''
+            assert page.evaluate('localStorage.length + sessionStorage.length') == 0
+        finally:
+            if sys.exc_info()[0] is None:
+                page.close()
+            else:
+                with contextlib.suppress(Exception):
+                    page.close()
 
 
 def test_fresh_init(browser, tmp_path, monkeypatch):

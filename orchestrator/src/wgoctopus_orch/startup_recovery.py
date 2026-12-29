@@ -46,7 +46,13 @@ def recovery_reason(url: str) -> str | None:
             return 'missing'
         try:
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
-                result = db.execute('PRAGMA quick_check').fetchall()
+                try:
+                    result = db.execute('PRAGMA quick_check').fetchall()
+                except sqlite3.DatabaseError as exc:
+                    code = getattr(exc, 'sqlite_errorcode', 0) & 0xff
+                    if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                        return 'corrupt'
+                    return _database_failure(exc)
                 if result != [('ok',)]:
                     return 'corrupt'
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -74,18 +80,25 @@ def recovery_reason(url: str) -> str | None:
 
 
 def select_recovery(*, prepare=False) -> bool:
-    url = database_url()
+    url = validate_database_url(database_url())
     path = ownership._database_path(url, allow_missing=True)
     if (ownership._info(ownership.release_guard(path)) is None
             and ownership._info(path.with_name(path.name + '.restore.json')) is not None):
         from .db import migration_head
         from .keystore import data_dir_for, find_kek
         from .restore_transaction import recover
+        from .recovery_validation import SnapshotKeyVerificationError
 
-        key = find_kek(data_dir_for(url))
+        try:
+            key = find_kek(data_dir_for(url))
+        except (RuntimeError, OSError, ValueError):
+            raise KeyVerificationFailure('Master key could not be loaded or verified') from None
         if key is None:
-            raise ownership.OwnershipError('Pending restore requires the effective master key')
-        recover(path, key[0], expected_revision=migration_head(), maintenance=True)
+            raise KeyVerificationFailure('Master key could not be loaded or verified')
+        try:
+            recover(path, key[0], expected_revision=migration_head(), maintenance=True)
+        except SnapshotKeyVerificationError:
+            raise KeyVerificationFailure("Master key could not be loaded or verified") from None
     if ownership.quarantined(path):
         reason = 'quarantined'
     elif prepare:
@@ -99,8 +112,14 @@ def select_recovery(*, prepare=False) -> bool:
     from .recovery_api import run
 
     data_dir = data_dir_for(url)
-    key = find_kek(data_dir)
-    backup_dir = Path(os.getenv('WGOCTOPUS_RECOVERY_BACKUP_DIR') or os.getenv('WGOCTOPUS_BACKUP_DIR') or str(data_dir / 'backups'))
+    try:
+        key = find_kek(data_dir)
+    except RuntimeError:
+        print('Master key unavailable or invalid; recovery operations requiring it are disabled', flush=True)
+        key = None
+    from .scheduled_backup import backup_directory
+    configured_recovery = os.getenv("WGOCTOPUS_RECOVERY_BACKUP_DIR")
+    backup_dir = Path(configured_recovery) if configured_recovery else backup_directory(url)
     revision = migration_head()
     port = int(os.getenv('WGOCTOPUS_RECOVERY_PORT', '18080'))
     ttl = int(os.getenv('WGOCTOPUS_RECOVERY_TTL', '900'))
@@ -110,8 +129,43 @@ def select_recovery(*, prepare=False) -> bool:
     if not 1 <= port <= 65535 or not 1 <= ttl <= 3600:
         raise ValueError('Invalid recovery port or TTL')
     print(f'Database {reason}; starting isolated recovery API', flush=True)
+    diagnostic_locations(url, host, port, backup_dir)
     run(backup_dir, key[0] if key else None, revision, port, ttl, reason == 'missing', host)
     return True
+
+
+def diagnostic_locations(url, host, port, backup_dir):
+    # Arbitrary hostnames and IPv6 zone identifiers may contain secrets.
+    import ipaddress
+
+    try:
+        address = ipaddress.ip_address(host) if '%' not in host else None
+    except ValueError:
+        address = None
+    if address is not None:
+        if address.is_unspecified:
+            destination = '[::1]' if address.version == 6 else '127.0.0.1'
+            print('Recovery listener binds all interfaces; local destination:',
+                  f'http://{destination}:{port}/', flush=True)
+        else:
+            destination = f'[{address}]' if address.version == 6 else str(address)
+            print(f'Recovery listener: http://{destination}:{port}/', flush=True)
+    elif host.lower() == 'localhost':
+        print(f'Recovery listener: http://localhost:{port}/', flush=True)
+    else:
+        print(f'Recovery listener host withheld; port {port}; inspect WGOCTOPUS_RECOVERY_HOST', flush=True)
+    # Configured locations can contain secrets.
+    print('Recovery settings: WGOCTOPUS_RECOVERY_HOST, WGOCTOPUS_RECOVERY_PORT, '
+          'WGOCTOPUS_RECOVERY_BACKUP_DIR, WGOCTOPUS_BACKUP_DIR, WGOCTOPUS_DATA_DIR; '
+          'offline procedure: docs/backup-restore.md', flush=True)
+
+
+class KeyVerificationFailure(RuntimeError):
+    """Key loading or verification failed before database preparation."""
+
+
+class MigrationFailure(RuntimeError):
+    """Migration failed without a recoverable SQLite classification."""
 
 
 def _database_failure(exc, *, migrating=False):
@@ -120,7 +174,7 @@ def _database_failure(exc, *, migrating=False):
         raise exc
     code = getattr(error, 'sqlite_errorcode', 0) & 0xff
     if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
-        return 'corrupt'
+        return 'integrity check inconclusive'
     if code in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR):
         return 'open failed'
     if migrating and code in (sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CONSTRAINT,
@@ -138,29 +192,111 @@ def _prepare(url, path):
         with tx._reserve_missing(path) if missing else ownership.acquire(url):
             reason = recovery_reason(url)
             if reason == 'missing' and migrate and os.getenv('WGOCTOPUS_AUTO_INIT', '').lower() == 'true':
-                # Never leave a partial database at the live name on failed first migration.
-                tx._no_sidecars(path)
-                with tempfile.TemporaryDirectory(dir=path.parent) as folder:
-                    stage = Path(folder) / 'database'
-                    stage.touch(mode=0o600)
-                    failure = _upgrade_and_open(f'sqlite:///{stage}', migrate=True)
-                    if failure:
-                        return failure
-                    tx._single(stage)
-                    ownership.check_journal(path)
-                    tx._no_sidecars(path)
-                    tx._publish_missing(stage, path)
-                return None
+                return initialize_missing(path)
             return reason or _upgrade_and_open(url, migrate=migrate)
 
 
-def _upgrade_and_open(url, *, migrate):
-    from . import db
-    if migrate:
+def initialize_missing(path, *, crypto=None):
+    """Publish a migrated database while holding its reservation."""
+    from . import restore_transaction as tx
+
+    # Never leave a partial database at the live name on failed first migration.
+    tx._no_sidecars(path)
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        stage = Path(folder) / 'database'
+        stage.touch(mode=0o600)
+        failure = _upgrade_and_open(f'sqlite:///{stage}', migrate=True, verify=False)
+        if failure:
+            return failure
+        from . import db, keystore
+        engine = db.make_engine(f"sqlite:///{stage}")
         try:
-            db.upgrade_to_head(url)
+            try:
+                keystore.verify_crypto(db.make_session_factory(engine), keystore.data_dir_for(f"sqlite:///{path}"), crypto=crypto)
+            except RuntimeError:
+                raise KeyVerificationFailure("Master key could not be loaded or verified") from None
+        finally:
+            engine.dispose()
+        tx._single(stage)
+        ownership.check_journal(path)
+        tx._no_sidecars(path)
+        tx._publish_missing(stage, path)
+    return None
+
+
+def verify_before_migration(url, *, crypto=None):
+    """Verify keys while database ownership is held, migrating a snapshot if needed."""
+    from . import db, keystore
+
+    path = ownership._database_path(url)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as source:
+        revision = source.execute('SELECT version_num FROM alembic_version').fetchone()[0]
+    if revision == db.migration_head():
+        from sqlalchemy import create_engine
+
+        engine = create_engine('sqlite://', creator=lambda: sqlite3.connect(
+            path.as_uri() + '?mode=ro', uri=True))
+        try:
+            try:
+                keystore.verify_crypto(db.make_session_factory(engine), keystore.data_dir_for(url), crypto=crypto)
+            except RuntimeError:
+                raise KeyVerificationFailure('Master key could not be loaded or verified') from None
+        finally:
+            engine.dispose()
+        return True
+    with tempfile.TemporaryDirectory() as folder:
+        snapshot = Path(folder) / 'snapshot.db'
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as source:
+            with closing(sqlite3.connect(snapshot)) as target:
+                source.backup(target)
+        snapshot_url = f'sqlite:///{snapshot}'
+        try:
+            db.upgrade_to_head(snapshot_url)
+        except Exception as exc:
+            raise MigrationFailure('Database migration failed') from exc
+        engine = db.make_engine(snapshot_url)
+        try:
+            try:
+                keystore.verify_crypto(db.make_session_factory(engine), keystore.data_dir_for(url), crypto=crypto)
+            except RuntimeError:
+                raise KeyVerificationFailure('Master key could not be loaded or verified') from None
+        finally:
+            engine.dispose()
+
+
+def _upgrade_and_open(url, *, migrate, verify=True):
+    from . import db
+    if not migrate and verify:
+        path = ownership._database_path(url)
+        try:
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+                revision = conn.execute('SELECT version_num FROM alembic_version').fetchone()[0]
+            if revision != db.migration_head():
+                return 'schema mismatch'
+            verify_before_migration(url)
         except (sqlite3.DatabaseError, DBAPIError) as exc:
-            return _database_failure(exc, migrating=True)
+            return _database_failure(exc)
+    if migrate:
+        snapshot_access = verify
+        try:
+            at_head = verify_before_migration(url) if verify else False
+            snapshot_access = False
+            if not at_head:
+                db.upgrade_to_head(url)
+        except KeyVerificationFailure:
+            raise
+        except MigrationFailure:
+            # Snapshot upgrade errors do not describe the live database.
+            raise MigrationFailure('Database migration failed') from None
+        except (sqlite3.DatabaseError, DBAPIError) as exc:
+            if snapshot_access:
+                return _database_failure(exc)
+            try:
+                return _database_failure(exc, migrating=True)
+            except Exception:
+                raise MigrationFailure('Database migration failed') from None
+        except Exception:
+            raise MigrationFailure('Database migration failed') from None
     engine = db.make_engine(url)
     try:
         with engine.connect() as conn:

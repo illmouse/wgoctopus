@@ -33,7 +33,7 @@ AUTH_WINDOW_SECONDS = 60
 def create_recovery_app(*, token: str, expires_at: float, backup_dir: Path,
                         master_key: bytes | None, expected_revision: str,
                         database: Path | None = None, restart=None, quarantined=False,
-                        current_key=None, missing=False) -> FastAPI:
+                        current_key=None, missing=False, scheduled_backup_dir: Path | None = None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     lock = threading.Lock()
     auth_lock = threading.Lock()
@@ -41,7 +41,9 @@ def create_recovery_app(*, token: str, expires_at: float, backup_dir: Path,
     enabled = database is not None and restart is not None and master_key is not None and not quarantined
     can_init = missing and database is not None and restart is not None and not quarantined
     auth_failures = []
-    backup_dir = Path(backup_dir)
+    backup_dir = Path(backup_dir).absolute()
+    scheduled_backup_dir = (Path(scheduled_backup_dir).absolute()
+                            if scheduled_backup_dir is not None else None)
 
     @app.middleware('http')
     async def authorize(request, call_next):
@@ -105,6 +107,8 @@ def create_recovery_app(*, token: str, expires_at: float, backup_dir: Path,
     @app.get('/status')
     def status():
         return {
+            "recovery_backup_directory": str(backup_dir),
+            "scheduled_backup_directory": str(scheduled_backup_dir) if scheduled_backup_dir is not None else None,
             'master_key_available': master_key is not None,
             'restore_available': enabled,
             'fresh_init_available': can_init,
@@ -292,6 +296,7 @@ def run(backup_dir: Path, master_key: bytes | None, revision: str, port: int, tt
     from .config import database_url
     from .db import migration_head
     from .keystore import data_dir_for, find_kek
+    from .scheduled_backup import backup_directory
 
     url = database_url()
     database = ownership._database_path(url, allow_missing=True)
@@ -310,7 +315,8 @@ def run(backup_dir: Path, master_key: bytes | None, revision: str, port: int, tt
     app = create_recovery_app(token=token, expires_at=time.monotonic() + ttl,
                               backup_dir=backup_dir, master_key=master_key, expected_revision=revision,
                               database=database if revision == migration_head() else None,
-                              quarantined=quarantined, restart=restart, current_key=current_key, missing=missing)
+                              quarantined=quarantined, restart=restart, current_key=current_key, missing=missing,
+                              scheduled_backup_dir=backup_directory(url))
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, workers=1,
                                            access_log=False, timeout_graceful_shutdown=10))
     print(f'Recovery bearer token (expires in {ttl}s): {token}', flush=True)

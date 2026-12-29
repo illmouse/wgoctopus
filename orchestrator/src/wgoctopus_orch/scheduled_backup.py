@@ -57,9 +57,13 @@ def _recover(directory):
             path.unlink()
 
 
-def settings(url):
+def backup_directory(url):
     directory = os.getenv("WGOCTOPUS_BACKUP_DIR")
-    directory = Path(directory).expanduser() if directory else data_dir_for(url) / "backups"
+    return Path(directory).expanduser() if directory else data_dir_for(url) / "backups"
+
+
+def settings(url):
+    directory = backup_directory(url)
     try:
         interval = float(os.getenv("WGOCTOPUS_BACKUP_INTERVAL_SECONDS", "86400"))
         if not math.isfinite(interval) or interval <= 0:

@@ -53,6 +53,12 @@ def upgrade():
         stdout=stream, stderr=subprocess.STDOUT,
     ) as process, httpx.Client(base_url=f'http://127.0.0.1:{port}', trust_env=False, timeout=1) as client:
         try:
+            if case == 'migration':
+                assert process.wait(timeout=30) == 1
+                assert 'Database migration failed;' in log.read_text()
+                assert live.read_bytes() == before
+                assert not (tmp_path / 'master.key').exists()
+                return
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
                 assert process.poll() is None
@@ -93,6 +99,9 @@ def test_startup_owner_and_non_database_errors(tmp_path, monkeypatch):
     monkeypatch.setenv('WGOCTOPUS_AUTO_INIT', 'true')
     monkeypatch.setenv('WGOCTOPUS_AUTO_MIGRATE', 'true')
     assert not startup_recovery.select_recovery(prepare=True)
+    with closing(sqlite3.connect(live)) as conn:
+        conn.execute("UPDATE alembic_version SET version_num = :revision", {"revision": "0037_operations"})
+        conn.commit()
     before = live.read_bytes()
 
     def fail(_url):
@@ -101,8 +110,9 @@ def test_startup_owner_and_non_database_errors(tmp_path, monkeypatch):
     monkeypatch.setattr(db, 'upgrade_to_head', fail)
     with ownership.acquire(url), pytest.raises(ownership.OwnershipBusy):
         startup_recovery.select_recovery(prepare=True)
-    with pytest.raises(ValueError, match='bad migration configuration'):
+    with pytest.raises(RuntimeError, match='Database migration failed') as failure:
         startup_recovery.select_recovery(prepare=True)
+    assert 'bad migration configuration' not in str(failure.value)
     assert live.read_bytes() == before
 
 
@@ -113,3 +123,47 @@ def test_ambiguous_failures_propagate(code):
     exc.sqlite_errorcode = code
     with pytest.raises(sqlite3.OperationalError):
         startup_recovery._database_failure(exc, migrating=True)
+
+
+def test_recovery_diagnostic_locations_and_key_redaction(tmp_path, monkeypatch, capsys):
+    from wgoctopus_orch import recovery_api
+
+    live = tmp_path / 'damaged.db'
+    live.write_bytes(b'not a database')
+    before = live.read_bytes()
+    monkeypatch.setenv('WGOCTOPUS_DATABASE_URL', f'sqlite:///{live}')
+    monkeypatch.setenv('WGOCTOPUS_DATA_DIR', str(tmp_path))
+    monkeypatch.setenv('WGOCTOPUS_MASTER_KEY', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=')
+    monkeypatch.setenv('WGOCTOPUS_BACKUP_DIR', str(tmp_path / 'scheduled'))
+    monkeypatch.setenv('WGOCTOPUS_RECOVERY_BACKUP_DIR', str(tmp_path / 'recovery'))
+    monkeypatch.setenv('WGOCTOPUS_RECOVERY_HOST', '::1')
+    monkeypatch.setenv('WGOCTOPUS_RECOVERY_PORT', '18181')
+    monkeypatch.setattr(recovery_api, 'run', lambda *args: None)
+    assert startup_recovery.select_recovery()
+    output = capsys.readouterr().out
+    assert 'Database corrupt;' in output
+    assert 'WGOCTOPUS_RECOVERY_HOST' in output
+    assert str(tmp_path) not in output
+    assert 'AAAAAAAAAAAAAAAA' not in output
+    assert live.read_bytes() == before
+
+
+def test_corruption_error_outside_check_is_not_confirmed():
+    exc = sqlite3.DatabaseError('secret')
+    exc.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+    assert startup_recovery._database_failure(exc, migrating=True) == 'integrity check inconclusive'
+
+
+@pytest.mark.parametrize(('host', 'expected'), [
+    ('127.0.0.1', 'http://127.0.0.1:18181/'),
+    ('::1', 'http://[::1]:18181/'),
+    ('0.0.0.0', 'http://127.0.0.1:18181/'),
+    ('::', 'http://[::1]:18181/'),
+    ('secret.example', 'host withheld'),
+])
+def test_recovery_listener_diagnostic(host, expected, capsys):
+    startup_recovery.diagnostic_locations('sqlite:///live', host, 18181, Path('backups'))
+    output = capsys.readouterr().out
+    assert expected in output
+    if host == 'secret.example':
+        assert host not in output
