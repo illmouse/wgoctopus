@@ -12,8 +12,8 @@ import httpx
 from .api import ApiError
 from .i18n import lang_from_code, t
 from .screens import (
-    Screen,
     Button,
+    Screen,
     device_card,
     device_delete_confirm,
     devices_screen,
