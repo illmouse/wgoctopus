@@ -32,7 +32,7 @@
   <tr id="request-{{ r.id }}" tabindex="-1">
     <td data-label="#">#{{ r.id }}</td><td data-label="{{ t("requests.type") }}">{{ r.type }}</td>
     <td data-label="{{ t("requests.requester") }}">{{ r.username or "-" }} <span class="text-secondary">(tg {{ r.tg_id }}{% if r.first_name or r.last_name %}, {{ r.first_name or "" }} {{ r.last_name or "" }}{% endif %})</span></td>
-    <td data-label="{{ t("requests.request") }}">{% if r.type == "limit" %}{{ t("requests.limit_change", previous=r.previous_limit, requested=r.requested_limit) }}{% else %}{{ t("requests.access") }}{% endif %}</td>
+    <td data-label="{{ t("requests.request") }}">{% if r.type == "limit" %}{{ r.instance_name or '—' }} · {{ t("requests.limit_change", previous=("∞" if r.previous_limit == -1 else r.previous_limit if r.previous_limit is not none else "—"), requested=("∞" if r.requested_limit == -1 else r.requested_limit if r.requested_limit is not none else "—")) }}{% if r.status == 'pending' and r.instance_id is none %}<div class="text-warning">{{ t('requests.legacy_limit') }}</div>{% endif %}{% else %}{{ t("requests.access") }}{% endif %}</td>
     <td data-label="{{ t("requests.status") }}">{{ badge(r.status, state_class.get(r.status, 'warn') if r.status != 'pending' else 'warn') }}</td>
     <td data-label="{{ t("requests.requested") }}">{{ timestamp(r.requested_at) }}</td><td data-label="{{ t("requests.decided") }}">{{ timestamp(r.decided_at) }}</td>
     <td data-label="{{ t('common.actions') }}">
@@ -46,7 +46,7 @@
         </fieldset>
         {% call form_field(t("requests.device_limit"), "default_limit-" ~ r.id) %}<input class="form-control" id="default_limit-{{ r.id }}" type="number" name="default_limit" value="3" min="-1" title="{{ t("requests.device_limit") }}">{% endcall %}
         {% endif %}
-        {% call form_actions() %}<button type="submit" class="btn btn-primary btn-sm">{{ t("requests.approve") }}</button>
+        {% call form_actions() %}{% if r.type != 'limit' or r.instance_id is not none %}<button type="submit" class="btn btn-primary btn-sm">{{ t("requests.approve") }}</button>{% endif %}
         <button type="button" class="btn btn-outline-danger btn-sm" hx-post="/ui/requests/{{ r.id }}/decline" hx-target="#request-result" hx-confirm="{{ t('requests.decline_confirm', id=r.id) }}">{{ t("requests.decline") }}</button>{% endcall %}
       </form>
       {% endif %}

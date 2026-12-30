@@ -75,7 +75,7 @@ def enqueue_decision(session, request, *, kind, limit=None, language=None):
         username=request.username,
         language=language,
         kind=kind,
-        payload={"limit": limit},
+        payload={"limit": limit, "instance_name": request.instance_name} if request.type == "limit" else {"limit": limit},
         status="pending",
         attempts=0,
         next_attempt_at=now_utc(),

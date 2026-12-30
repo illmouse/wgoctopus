@@ -8,6 +8,7 @@ later recipients.
 
 import asyncio
 import logging
+from html import escape
 
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -67,13 +68,15 @@ async def deliver_once(api, bot, limit: int = 1) -> int:
         if kind == "access_approved":
             screen = registration_done_screen(language, payload.get("limit"))
         elif kind == "limit_approved":
-            screen = Screen(t(language, "limit_approved", limit=payload.get("limit")), [])
+            screen = Screen(t(language, "limit_approved", limit="∞" if payload.get("limit") == -1 else payload.get("limit")), [])
         elif kind == "limit_declined":
             screen = Screen(t(language, "declined"), [])
         else:
             await _ack(api, row["id"], attempts=int(row["attempts"]), ok=False,
                        error="unknown notification kind", permanent=True)
             continue
+        if kind in {"limit_approved", "limit_declined"} and payload.get("instance_name"):
+            screen = Screen(screen.text + "\n" + escape(str(payload["instance_name"]), quote=False), screen.buttons)
         try:
             await bot.send_message(
                 int(row["tg_id"]), screen.text, parse_mode="HTML", reply_markup=_markup(screen),

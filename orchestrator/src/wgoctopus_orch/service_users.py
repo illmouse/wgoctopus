@@ -1,6 +1,7 @@
 import re
 
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 
 from . import bot_notifications, service
 from .models import (
@@ -305,23 +306,42 @@ def check_instance_access(session, user, instance_id, *, check_limit=True):
     return limit
 
 
-def create_request(session, kind, tg_id, username, first_name, last_name, requested_limit=None, notification_refs=None):
+def create_request(session, kind, tg_id, username, first_name, last_name, requested_limit=None, notification_refs=None, instance_id=None):
     username = normalize_username(username) if username else None
     if kind not in {"access", "limit"}: raise UserError("invalid", "invalid request type")
-    with service._transaction(session):
-        if kind == "access":
-            if session.scalar(select(UserRequest.id).where(UserRequest.type == kind, UserRequest.tg_id == tg_id, UserRequest.status == "pending")): raise UserError("conflict", "pending request exists")
-            previous = None
-        else:
-            user = session.scalar(select(BotUser).where(BotUser.tg_id == tg_id))
-            if not user: raise UserError("not_found", "user not found")
-            if requested_limit is None or requested_limit < -1 or requested_limit == user.config_limit: raise UserError("invalid", "invalid requested limit")
-            if session.scalar(select(UserRequest.id).where(UserRequest.type == kind, UserRequest.tg_id == tg_id, UserRequest.status == "pending")): raise UserError("conflict", "pending request exists")
-            previous = user.config_limit
-        row = UserRequest(type=kind, tg_id=tg_id, username=username, first_name=first_name, last_name=last_name, requested_limit=requested_limit, previous_limit=previous, notification_refs=notification_refs or [])
-        session.add(row); session.flush()
-        service._event(session, "request.created", str(row.id))
-        return row
+    # A SQLite SAVEPOINT must not be the outermost transaction.
+    if session.in_transaction() and session.get_bind().dialect.name == "sqlite":
+        connection = session.connection()
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN")
+    try:
+        with service._transaction(session):
+            if kind == "access":
+                if session.scalar(select(UserRequest.id).where(UserRequest.type == kind, UserRequest.tg_id == tg_id, UserRequest.status == "pending")): raise UserError("conflict", "pending request exists")
+                previous = None
+            else:
+                user = session.scalar(select(BotUser).where(BotUser.tg_id == tg_id))
+                if not user: raise UserError("not_found", "user not found")
+                if instance_id is None: raise UserError("invalid", "instance is required")
+                instance = session.get(Instance, instance_id)
+                if not instance: raise UserError("instance_not_found", "instance not found")
+                previous = check_instance_access(session, user, instance_id, check_limit=False)
+                if user.role == "admin": raise UserError("forbidden", "administrators have unlimited access")
+                if requested_limit is None or requested_limit < -1 or previous == -1 or (requested_limit != -1 and requested_limit <= previous): raise UserError("invalid", "requested limit must increase current limit")
+                if session.scalar(select(UserRequest.id).where(UserRequest.type == kind, UserRequest.tg_id == tg_id, UserRequest.instance_id == instance_id, UserRequest.status == "pending")): raise UserError("conflict", "pending request exists")
+            row = UserRequest(type=kind, tg_id=tg_id, username=username, first_name=first_name, last_name=last_name, requested_limit=requested_limit, previous_limit=previous, instance_id=instance_id if kind == "limit" else None, instance_name=instance.name if kind == "limit" else None, notification_refs=notification_refs or [])
+            session.add(row)
+            session.flush()
+            service._event(session, "request.created", str(row.id))
+            return row
+
+    except IntegrityError as exc:
+        if (kind == "limit" and str(exc.orig) == "UNIQUE constraint failed: user_requests.tg_id, user_requests.instance_id" and session.scalar(select(UserRequest.id).where(
+            UserRequest.type == kind, UserRequest.tg_id == tg_id,
+            UserRequest.instance_id == instance_id, UserRequest.status == "pending"
+        ))):
+            raise UserError("conflict", "pending request exists") from None
+        raise
 
 
 def list_requests(session, status=None, type=None, username=None, limit=100, offset=0):
@@ -410,10 +430,20 @@ def _decide(session, id, status, admin_tg_id, admin_username, default_limit=3, i
             else:
                 user = session.scalar(select(BotUser).where(BotUser.tg_id == row.tg_id))
                 if not user: raise UserError("not_found", "user not found")
-                user.config_limit = row.requested_limit
+                if row.instance_id is None:
+                    raise UserError("invalid", "legacy request has no instance; decline and submit a new request")
+                access = session.scalar(select(UserInstanceAccess).where(
+                    UserInstanceAccess.user_id == user.id, UserInstanceAccess.instance_id == row.instance_id
+                ).with_for_update())
+                if access is None or session.get(Instance, row.instance_id) is None:
+                    raise UserError("instance_access_required", "instance access no longer exists")
+                current = access.device_limit if access.device_limit is not None else user.config_limit
+                if current == -1 or (row.requested_limit != -1 and row.requested_limit <= current):
+                    raise UserError("conflict", "requested limit no longer increases current limit")
+                access.device_limit = row.requested_limit
                 if notify_telegram:
                     bot_notifications.enqueue_decision(
-                        session, row, kind="limit_approved", limit=user.config_limit, language=user.language,
+                        session, row, kind="limit_approved", limit=access.device_limit, language=user.language,
                     )
         elif row.type == "limit" and notify_telegram:
             user = session.scalar(select(BotUser).where(BotUser.tg_id == row.tg_id))

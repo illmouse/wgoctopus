@@ -105,7 +105,7 @@ async def test_limit_request_sends_required_nullable_names():
 
     def respond(request):
         if request.method == "GET":
-            return httpx.Response(200, json={"config_limit": 2})
+            return httpx.Response(200, json=[{"id": 1, "name": "test", "effective_device_limit": 2}])
         payload = json.loads(request.content)
         requests.append(payload)
         if not {"first_name", "last_name"} <= payload.keys():
@@ -116,11 +116,11 @@ async def test_limit_request_sends_required_nullable_names():
         base_url="http://orchestrator", transport=httpx.MockTransport(respond)
     ) as client:
         api = OrchApi("http://orchestrator", "token", client)
-        result = await handle_input("limit_req", {}, Actor("alice", 1, "user"), api, "5", CFG)
+        result = await handle_input("limit_req", {"instance_id": 1}, Actor("alice", 1, "user"), api, "5", CFG)
 
     assert isinstance(result, Toast)
     assert result.text == t("en", "request_sent")
     assert requests == [{
         "type": "limit", "tg_id": 1, "username": "alice",
-        "first_name": None, "last_name": None, "requested_limit": 5,
+        "first_name": None, "last_name": None, "requested_limit": 5, "instance_id": 1,
     }]

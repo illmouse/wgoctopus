@@ -31,7 +31,7 @@
         <div class="row align-items-center g-2">
           <div class="col-12 col-sm d-flex flex-wrap align-items-center gap-2">
             {{ badge(t("dashboard.request_badge"), "warn") }}
-            <span class="fw-medium">{% if r.type == 'limit' %}{{ t("dashboard.request_limit_item", username=r.username, requested=r.requested_limit if r.requested_limit is not none else "—", previous=r.previous_limit if r.previous_limit is not none else "—") }}{% else %}{{ t("dashboard.request_access_item", username=r.username) }}{% endif %}</span>
+            <span class="fw-medium">{% if r.type == 'limit' %}{{ r.instance_name or '—' }} · {{ t("dashboard.request_limit_item", username=r.username, requested=("∞" if r.requested_limit == -1 else r.requested_limit if r.requested_limit is not none else "—"), previous=("∞" if r.previous_limit == -1 else r.previous_limit if r.previous_limit is not none else "—")) }}{% else %}{{ t("dashboard.request_access_item", username=r.username) }}{% endif %}</span>
           </div>
           <div class="col-auto"><a class="btn btn-sm" href="/ui/requests?status=pending&amp;request_id={{ r.id }}#request-{{ r.id }}">{{ t("dashboard.review_request") }}</a></div>
         </div>

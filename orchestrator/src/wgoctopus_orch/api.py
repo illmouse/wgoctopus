@@ -149,6 +149,7 @@ class RequestIn(Strict):
     first_name: str | None
     last_name: str | None
     requested_limit: int | None = Field(default=None, ge=-1)
+    instance_id: int | None = Field(default=None, ge=1)
 
 class DecisionIn(Strict):
     admin_tg_id: int
@@ -2698,6 +2699,7 @@ def _create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=N
                 access.device_limit if access and access.device_limit is not None
                 else u.config_limit if access else -1
             )
+            item["devices_used"] = s.scalar(select(func.count()).select_from(Peer).where(Peer.user_id == u.id, Peer.instance_id == instance.id)) or 0
             result.append(item)
         return result
 
@@ -2859,11 +2861,11 @@ def _create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=N
 
     @app.post("/v1/requests", dependencies=[Depends(auth)], status_code=201)
     def create_request(body: RequestIn, s: Session = Depends(db)):
-        r = user_call(users.create_request, s, body.type, body.tg_id, body.username, body.first_name, body.last_name, body.requested_limit)
+        r = user_call(users.create_request, s, body.type, body.tg_id, body.username, body.first_name, body.last_name, body.requested_limit, instance_id=body.instance_id)
         return request_json(r)
 
     def request_json(r):
-        return dict(id=r.id,type=r.type,status=r.status,tg_id=r.tg_id,username=r.username,first_name=r.first_name,last_name=r.last_name,requested_limit=r.requested_limit,previous_limit=r.previous_limit,admin_id=r.admin_id,admin_username=r.admin_username,requested_at=r.requested_at,decided_at=r.decided_at,notification_refs=r.notification_refs)
+        return dict(instance_id=r.instance_id,instance_name=r.instance_name,id=r.id,type=r.type,status=r.status,tg_id=r.tg_id,username=r.username,first_name=r.first_name,last_name=r.last_name,requested_limit=r.requested_limit,previous_limit=r.previous_limit,admin_id=r.admin_id,admin_username=r.admin_username,requested_at=r.requested_at,decided_at=r.decided_at,notification_refs=r.notification_refs)
 
     @app.get("/v1/requests", dependencies=[Depends(auth)])
     def get_requests(status: str | None = None, type: str | None = None, username: str | None = None, limit: int = Query(100,ge=1,le=500), offset: int = Query(0,ge=0), s: Session = Depends(db)):

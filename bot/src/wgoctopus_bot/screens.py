@@ -128,18 +128,16 @@ def powers_screen(lang: str, user: dict[str, Any], devices: list[dict[str, Any]]
             used[instance_id] = used.get(instance_id, 0) + 1
         for instance in instances:
             instance_id = int(instance["id"])
-            limit = instance.get("effective_device_limit", user.get("config_limit"))
+            limit = instance.get("effective_device_limit")
             lines.append(t(lang, "instance_quota", instance=escape(str(instance.get("name", "")), quote=False),
-                           used=used.get(instance_id, 0), limit=_display_limit(limit)))
-    else:
-        lines.append(t(lang, "your_device_limit", used=len(devices), limit=_display_limit(user.get("config_limit"))))
+                           used=instance.get("devices_used", used.get(instance_id, 0)), limit=_display_limit(limit)))
     if requests:
         lines.extend(["", t(lang, "your_requests")])
         for request in requests:
             status = request.get("status", "pending")
             icon = REQUEST_ICONS.get(status, "⏳")
             shown_limit = _display_limit(request.get("requested_limit"))
-            limit_text = f" → {shown_limit}" if request.get("type") == "limit" else ""
+            limit_text = f" · {escape(str(request.get('instance_name') or '—'), quote=False)} → {shown_limit}" if request.get("type") == "limit" else ""
             raw_admin = request.get("admin_username")
             admin = f" · @{escape(str(raw_admin), quote=False)}" if raw_admin else ""
             lines.append(t(
@@ -228,6 +226,8 @@ def requests_screen(lang: str, requests: list[dict[str, Any]], tab: str, page: i
         kind = request.get("type", "access")
         icon = REQUEST_ICONS.get(status, "⏳")
         actor = _request_identity(request)
+        if kind == "limit":
+            actor += " · " + str(request.get("instance_name") or "—")
         username = escape(actor, quote=False)
         shown_limit = _display_limit(request.get("requested_limit"))
         date = format_dt(request.get("requested_at"))
@@ -241,7 +241,14 @@ def requests_screen(lang: str, requests: list[dict[str, Any]], tab: str, page: i
             action_label = f"#{request['id']} {'🔑' if kind == 'access' else '📈'} {actor}"
             if kind == "limit" and request.get("requested_limit") is not None:
                 action_label += f" → {shown_limit}"
-            rows.append([_button(action_label, "noop"), _button(t(lang, "approve"), f"req:a:{request['id']}"), _button(t(lang, "decline_button"), f"req:d:{request['id']}")])
+            legacy = kind == "limit" and request.get("instance_id") is None
+            if legacy:
+                lines.append(t(lang, "legacy_limit_request"))
+            actions = [_button(action_label, "noop")]
+            if not legacy:
+                actions.append(_button(t(lang, "approve"), f"req:a:{request['id']}"))
+            actions.append(_button(t(lang, "decline_button"), f"req:d:{request['id']}"))
+            rows.append(actions)
     pager = _pager(f"reqs:{tab}", page, pages)
     if pager:
         rows.append(pager)
@@ -250,7 +257,8 @@ def requests_screen(lang: str, requests: list[dict[str, Any]], tab: str, page: i
         return Screen(t(lang, "none_requests"), rows)
     title = t(lang, "requests_title_pending" if tab == "pending" else "requests_title_all", pending=pending)
     if tab == "pending":
-        return Screen(title, rows)
+        legacy_hint = any(r.get("type") == "limit" and r.get("status", "pending") == "pending" and r.get("instance_id") is None for r in requests)
+        return Screen(title + ("\n" + t(lang, "legacy_limit_request") if legacy_hint else ""), rows)
     headers = [t(lang, key) for key in ("th_id", "th_user", "th_request", "th_limit", "th_status", "th_by", "th_date")]
     return Screen(title + "\n" + "\n".join(lines), rows, (headers, cells))
 
@@ -263,6 +271,7 @@ def devices_screen(
     used: int,
     limit: int,
     show_owner: bool = False,
+    show_limit: bool = True,
 ) -> Screen:
     """Build a filtered and paginated device list."""
     predicates = {
@@ -288,7 +297,7 @@ def devices_screen(
     rows.append([_button(t(lang, "close"), "close")])
     shown_limit = "∞" if limit == -1 else str(limit)
     text = t(lang, "devices_title", filter=t(lang, flt), count=len(selected), page=page + 1, pages=pages)
-    if not show_owner:
+    if not show_owner and show_limit:
         text += "\n" + t(lang, "your_device_limit", used=used, limit=shown_limit)
     if not selected:
         text += "\n" + t(lang, "no_devices_filter", filter=t(lang, flt))
@@ -358,13 +367,16 @@ def users_screen(lang: str, users: list[dict[str, Any]], flt: str, page: int) ->
     return Screen(text, rows)
 
 
-def user_card(lang: str, user: dict[str, Any]) -> Screen:
+def user_card(lang: str, user: dict[str, Any], instances: list[dict[str, Any]]) -> Screen:
     name = str(user.get("username", ""))
     limit = user.get("config_limit", 3)
     disabled = user.get("status") == "disabled"
     text = t(lang, "user_card", username=escape(name), role=escape(str(user.get("role", "user"))),
-             used=user.get("device_count", 0), limit="∞" if limit == -1 else limit,
+             limit=_display_limit(limit),
              tg_id=user.get("tg_id") or "pending", status=t(lang, "status_off" if disabled else "status_on"))
+    for instance in instances:
+        text += "\n" + t(lang, "instance_quota", instance=escape(str(instance["name"]), quote=False),
+                             used=instance["devices_used"], limit=_display_limit(instance["effective_device_limit"]))
     rows = []
     if len(f"udev:{name}".encode()) <= 64:
         toggle = _button(t(lang, "userena" if disabled else "userdis"), f"{'userena' if disabled else 'userdis'}:{name}")
@@ -389,6 +401,7 @@ def request_admin_screen(lang: str, request: dict[str, Any]) -> Screen:
     ident = request["id"]
     user = escape(_request_identity(request), quote=False)
     if request.get("type") == "limit":
+        user += " · " + escape(str(request.get("instance_name") or "—"), quote=False)
         text = t(
             lang,
             "limit_request_admin",
@@ -408,7 +421,11 @@ def request_admin_screen(lang: str, request: dict[str, Any]) -> Screen:
             user=user,
             name=escape(str(name), quote=False),
         )
-    buttons = [[_button(t(lang, "approve"), f"req:a:{ident}"), _button(t(lang, "decline_button"), f"req:d:{ident}")]]
+    legacy = request.get("type") == "limit" and request.get("status", "pending") == "pending" and request.get("instance_id") is None
+    if legacy:
+        text += "\n" + t(lang, "legacy_limit_request")
+    buttons = [[] if legacy else [_button(t(lang, "approve"), f"req:a:{ident}")]]
+    buttons[0].append(_button(t(lang, "decline_button"), f"req:d:{ident}"))
     return Screen(text, buttons)
 
 

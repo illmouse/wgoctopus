@@ -7,7 +7,17 @@ from sqlalchemy import select
 from wgoctopus_orch import bot_notifications, service_users, webauth
 from wgoctopus_orch.api import create_app
 from wgoctopus_orch.db import make_engine, make_session_factory, upgrade_to_head
-from wgoctopus_orch.models import BotUser, TelegramNotification, UserRequest
+from wgoctopus_orch.models import BotUser, Instance, TelegramNotification, UserInstanceAccess, UserRequest
+
+
+def create_limit_request(session):
+    user = session.scalar(select(BotUser).where(BotUser.tg_id == 101))
+    instance = Instance(name="test", listen_port=12345, address="10.0.0.1/24", private_key_enc="x", public_key="x", obfuscation={})
+    session.add(instance)
+    session.flush()
+    session.add(UserInstanceAccess(user_id=user.id, instance_id=instance.id))
+    session.flush()
+    return service_users.create_request(session, "limit", 101, "alice", None, None, 5, instance_id=instance.id)
 
 
 @pytest.fixture
@@ -45,7 +55,7 @@ def test_authenticated_web_limit_decision_queues_once(web_client, action, status
     with sessions.begin() as session:
         session.add(BotUser(username="alice", tg_id=101, config_limit=2, language="en"))
         session.flush()
-        request = service_users.create_request(session, "limit", 101, "alice", None, None, 5)
+        request = create_limit_request(session)
         request_id = request.id
 
     assert client.post("/auth/login", json={"username": "admin",
@@ -62,7 +72,8 @@ def test_authenticated_web_limit_decision_queues_once(web_client, action, status
         assert (row.status, row.attempts, row.kind, row.tg_id) == ("pending", 0, f"limit_{status}", 101)
         original = (row.id, row.payload, row.next_attempt_at, row.language)
         assert session.get(UserRequest, request_id).status == status
-        assert session.scalar(select(BotUser).where(BotUser.tg_id == 101)).config_limit == (5 if action == "approve" else 2)
+        assert session.scalar(select(BotUser).where(BotUser.tg_id == 101)).config_limit == 2
+        assert session.scalar(select(UserInstanceAccess)).device_limit == (5 if action == "approve" else None)
 
     repeated = client.post(url, data={"default_limit": "3"}, headers=headers)
     assert repeated.status_code != 204
@@ -79,7 +90,7 @@ def test_authenticated_web_limit_decision_queues_once(web_client, action, status
 def test_web_limit_decision_queues_notification(session, decision):
     session.add(BotUser(username="alice", tg_id=101, config_limit=2, language="en"))
     session.commit()
-    request = service_users.create_request(session, "limit", 101, "alice", None, None, 5)
+    request = create_limit_request(session)
     if decision == "approved":
         service_users.approve_request(session, request.id, None, None)
     else:
@@ -98,9 +109,23 @@ def test_web_limit_decision_queues_notification(session, decision):
 def test_bot_inline_limit_decision_does_not_queue(session, decision):
     session.add(BotUser(username="alice", tg_id=101, config_limit=2))
     session.commit()
-    request = service_users.create_request(session, "limit", 101, "alice", None, None, 5)
+    request = create_limit_request(session)
     if decision == "approved":
         service_users.approve_request(session, request.id, 42, "admin", notify_telegram=False)
     else:
         service_users.decline_request(session, request.id, 42, "admin", notify_telegram=False)
     assert bot_notifications.claim(session) == []
+
+
+def test_web_displays_unlimited_limit_requests(web_client):
+    client, sessions = web_client
+    with sessions.begin() as session:
+        session.add(UserRequest(type="limit", status="pending", tg_id=991,
+                                username="unlimited_user", instance_name="quota-server",
+                                previous_limit=3, requested_limit=-1))
+    assert client.post("/auth/login", json={"username": "admin",
+                                             "password": "long-enough-password"}).status_code == 200
+    for path in ("/ui/", "/ui/requests"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert "quota-server" in response.text and "∞" in response.text

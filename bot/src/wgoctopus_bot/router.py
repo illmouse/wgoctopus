@@ -13,6 +13,7 @@ from .api import ApiError
 from .i18n import lang_from_code, t
 from .screens import (
     Screen,
+    Button,
     device_card,
     device_delete_confirm,
     devices_screen,
@@ -212,11 +213,21 @@ async def _all_devices(api: Any) -> list[dict[str, Any]]:
     return items + page
 
 
+async def _user_card(lang: str, api: Any, username: str) -> Screen:
+    return user_card(lang, await api.get_user(username), await api.user_instances(username))
+
+
 async def _devices(actor: Actor, api: Any, flt: str = "all", page: int = 0) -> ShowScreen:
     devices = await _all_devices(api) if actor.role == "admin" else await api.devices(actor.username)
     user = await api.get_user(actor.username)
     limit = int(user.get("config_limit", 3))
-    screen = devices_screen(actor.lang, devices, flt, page, len(devices), limit, actor.role == "admin")
+    screen = devices_screen(actor.lang, devices, flt, page, len(devices), limit, actor.role == "admin", show_limit=False)
+    if actor.role != "admin":
+        from html import escape
+        instances = await api.user_instances(actor.username)
+        quotas = [t(actor.lang, "instance_quota", instance=escape(str(i["name"]), quote=False),
+                    used=i["devices_used"], limit="∞" if i["effective_device_limit"] == -1 else i["effective_device_limit"]) for i in instances]
+        screen = Screen(screen.text + ("\n" + "\n".join(quotas) if quotas else ""), screen.buttons, screen.table)
     return ShowScreen(screen, True)
 
 
@@ -293,10 +304,10 @@ async def handle_callback(
             return await _devices(Actor(data.split(":",1)[1], actor.tg_id, "user", actor.lang), api)
         if data.startswith("user:"):
             if actor.role != "admin": return Toast(t(actor.lang, "forbidden"), alert=True)
-            return ShowScreen(user_card(actor.lang, await api.get_user(data[5:])), True)
+            return ShowScreen(await _user_card(actor.lang, api, data[5:]), True)
         if data.startswith("ulimit:"):
             if actor.role != "admin": return Toast(t(actor.lang, "forbidden"), alert=True)
-            return AskInput("user_limit", {"username": data[7:]}, t(actor.lang, "ask_limit"))
+            return AskInput("user_limit", {"username": data[7:]}, t(actor.lang, "ask_default_limit"))
         if data.startswith(("dev_toggle:", "dev_del:", "dev_delok:")):
             if actor.role != "admin": return Toast(t(actor.lang, "forbidden"), alert=True)
             action, raw_id = data.split(":", 1); ident = int(raw_id)
@@ -348,7 +359,16 @@ async def handle_callback(
         if data == "reqlim":
             if actor.role == "admin":
                 return Toast(t(actor.lang, "admin_use_limit_cmd"))
-            return AskInput("limit_req", {}, t(actor.lang, "ask_limit"))
+            instances = await api.user_instances(actor.username)
+            rows = [[Button(str(i.get("name", i["id"])), f"liminst:{i['id']}")] for i in instances]
+            return ShowScreen(Screen(t(actor.lang, "choose_instance"), rows), True)
+        if data.startswith("liminst:"):
+            raw_id = data.split(":", 1)[1]
+            if not raw_id.isdigit(): return Toast(t(actor.lang, "not_found"))
+            instances = await api.user_instances(actor.username)
+            instance = next((i for i in instances if i["id"] == int(raw_id)), None)
+            if instance is None: return Toast(t(actor.lang, "instance_access_required"), alert=True)
+            return AskInput("limit_req", {"instance_id": instance["id"]}, t(actor.lang, "ask_limit"))
         if data.startswith("reqtoggle:"):
             return await _toggle_request_instance(data, actor, api)
         if data.startswith("reqreview:"):
@@ -553,8 +573,11 @@ async def _decide_request(data: str, actor: Actor, api: Any, config: Any) -> Res
         )
         user = await _approved_user(api, request)
         lang = lang_from_code(user.get("language") or request.get("language"))
-        limit = user.get("config_limit", request.get("requested_limit", _default_limit(config)))
-        requester_text = t(lang, "registered", limit=limit)
+        from html import escape
+        limit = request.get("requested_limit")
+        requester_text = t(lang, "limit_approved", limit="∞" if limit == -1 else limit)
+        if request.get("instance_name"):
+            requester_text += "\n" + escape(str(request["instance_name"]), quote=False)
         return _decision_bundle(actor, request, "approved", requester_text)
     elif action == "d":
         await api.decline_request(
@@ -562,7 +585,11 @@ async def _decide_request(data: str, actor: Actor, api: Any, config: Any) -> Res
             admin_tg_id=actor.tg_id,
             admin_username=actor.username,
         )
-        return _decision_bundle(actor, request, "declined", t(lang_from_code(request.get("language")), "declined"))
+        from html import escape
+        text = t(lang_from_code(request.get("language")), "declined")
+        if request.get("type") == "limit" and request.get("instance_name"):
+            text += "\n" + escape(str(request["instance_name"]), quote=False)
+        return _decision_bundle(actor, request, "declined", text)
     return Toast("")
 
 
@@ -604,7 +631,7 @@ async def handle_input(
             except ValueError: return Toast(t(actor.lang, "limit_invalid"))
             if value < -1: return Toast(t(actor.lang, "limit_invalid"))
             username = payload["username"]; await api.patch_user(username, config_limit=value)
-            return ShowScreen(user_card(actor.lang, await api.get_user(username)), False)
+            return ShowScreen(await _user_card(actor.lang, api, username), False)
         if kind == "limit_req":
             if actor.role == "admin":
                 return Toast(t(actor.lang, "admin_use_limit_cmd"))
@@ -612,9 +639,11 @@ async def handle_input(
                 requested = int(text)
             except ValueError:
                 return Toast(t(actor.lang, "limit_invalid"))
-            user = await api.get_user(actor.username)
-            current = int(user.get("config_limit", 3))
-            if requested < -1 or requested == current:
+            instances = await api.user_instances(actor.username)
+            instance = next((i for i in instances if i["id"] == payload.get("instance_id")), None)
+            if instance is None: return Toast(t(actor.lang, "instance_access_required"), alert=True)
+            current = int(instance["effective_device_limit"])
+            if requested < -1 or current == -1 or (requested != -1 and requested <= current):
                 return Toast(t(actor.lang, "limit_invalid"))
             request = await api.create_request(
                 type="limit",
@@ -623,6 +652,7 @@ async def handle_input(
                 first_name=None,
                 last_name=None,
                 requested_limit=requested,
+                instance_id=instance["id"],
             )
             if send is not None:
                 try:
@@ -639,10 +669,10 @@ async def handle_input(
             if exc.code == "instance_access_required":
                 return Toast(t(actor.lang, "instance_access_required"), alert=True)
             try:
-                user = await api.get_user(actor.username)
-                count = len(await api.devices(actor.username))
-                return Toast(t(actor.lang, "device_limit_reached", used=count, limit=user.get("config_limit", "?")))
-            except ApiError:
+                instances = await api.user_instances(actor.username)
+                instance = next(i for i in instances if i["id"] == payload.get("instance_id"))
+                return Toast(t(actor.lang, "device_limit_reached", used=instance["devices_used"], limit=instance["effective_device_limit"]))
+            except (ApiError, StopIteration, KeyError):
                 pass
         return _api_error(exc, actor)
     except httpx.HTTPError:
@@ -664,8 +694,8 @@ async def cmd_admin(command: str, args: list[str], actor: Actor, api: Any, confi
             value = int(args[1])
             if value < -1: raise ValueError
             await api.patch_user(args[0], config_limit=value)
-            return ShowScreen(user_card(actor.lang, await api.get_user(args[0])))
-        if command == "deluser" and len(args) == 1: return ShowScreen(user_card(actor.lang, await api.get_user(args[0])))
+            return ShowScreen(await _user_card(actor.lang, api, args[0]))
+        if command == "deluser" and len(args) == 1: return ShowScreen(await _user_card(actor.lang, api, args[0]))
         if command in {"disable", "enable"} and len(args) == 1:
             if command == "disable": await api.disable_user(args[0], by=actor.username)
             else: await api.enable_user(args[0])

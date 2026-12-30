@@ -914,6 +914,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                 "username": r.username or f"tg {r.tg_id}",
                 "requested_limit": r.requested_limit,
                 "previous_limit": r.previous_limit,
+                "instance_name": r.instance_name,
             } for r in preview]
             queue["requests_more"] = queue["requests_total"] > len(preview)
         return queue

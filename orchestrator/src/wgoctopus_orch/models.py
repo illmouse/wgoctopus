@@ -423,7 +423,10 @@ WebAccount = User
 
 class UserRequest(Base):
     __tablename__ = "user_requests"
-    __table_args__ = (CheckConstraint("type IN ('access','limit')"), CheckConstraint("status IN ('pending','approved','declined')"))
+    __table_args__ = (CheckConstraint("type IN ('access','limit')"), CheckConstraint("status IN ('pending','approved','declined')"),
+                      Index("uq_pending_limit_request", "tg_id", "instance_id", unique=True,
+                            sqlite_where=text("type = 'limit' AND status = 'pending' AND instance_id IS NOT NULL"),
+                            postgresql_where=text("type = 'limit' AND status = 'pending' AND instance_id IS NOT NULL")))
     id: Mapped[int] = mapped_column(primary_key=True)
     type: Mapped[str] = mapped_column(String, nullable=False)
     status: Mapped[str] = mapped_column(String, default="pending", nullable=False)
@@ -431,6 +434,8 @@ class UserRequest(Base):
     username: Mapped[str | None] = mapped_column(String(64))
     first_name: Mapped[str | None] = mapped_column(String)
     last_name: Mapped[str | None] = mapped_column(String)
+    instance_id: Mapped[int | None] = mapped_column(ForeignKey("instances.id", ondelete="SET NULL"))
+    instance_name: Mapped[str | None] = mapped_column(String)
     requested_limit: Mapped[int | None] = mapped_column(Integer)
     previous_limit: Mapped[int | None] = mapped_column(Integer)
     admin_id: Mapped[int | None] = mapped_column(Integer)

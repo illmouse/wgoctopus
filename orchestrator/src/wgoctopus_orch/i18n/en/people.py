@@ -115,6 +115,7 @@ S = {
     'requests.requested': 'Requested',
     'requests.decided': 'Decided',
     'requests.limit_change': 'device limit {previous} → {requested}',
+    'requests.legacy_limit': 'Instance unavailable. Decline this request and ask the user to submit a new one.',
     'requests.access': 'access',
     'requests.instances': 'Instances for this registration',
     'requests.no_instances': 'No instances are available to assign.',
