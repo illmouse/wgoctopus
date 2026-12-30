@@ -164,7 +164,7 @@ def _authorize(actor: Actor, device: dict[str, Any]) -> None:
         raise PermissionError
 
 
-def _api_error(exc: ApiError, actor: Actor, used: int = 0, limit: int = 0) -> Toast:
+def _api_error(exc: ApiError, actor: Actor, used: Any = "—", limit: Any = "—") -> Toast:
     if exc.status == 403:
         message = t(actor.lang, "device_limit_reached", used=used, limit=limit)
     elif exc.status == 404:
@@ -226,7 +226,7 @@ async def _devices(actor: Actor, api: Any, flt: str = "all", page: int = 0) -> S
         from html import escape
         instances = await api.user_instances(actor.username)
         quotas = [t(actor.lang, "instance_quota", instance=escape(str(i["name"]), quote=False),
-                    used=i["devices_used"], limit="∞" if i["effective_device_limit"] == -1 else i["effective_device_limit"]) for i in instances]
+                    used=i.get("devices_used") if i.get("devices_used") is not None else "—", limit="∞" if i.get("effective_device_limit") == -1 else i.get("effective_device_limit") if i.get("effective_device_limit") is not None else "—") for i in instances]
         screen = Screen(screen.text + ("\n" + "\n".join(quotas) if quotas else ""), screen.buttons, screen.table)
     return ShowScreen(screen, True)
 
@@ -360,6 +360,8 @@ async def handle_callback(
             if actor.role == "admin":
                 return Toast(t(actor.lang, "admin_use_limit_cmd"))
             instances = await api.user_instances(actor.username)
+            if any(i.get("effective_device_limit") is None for i in instances):
+                return Toast(t(actor.lang, "limit_api_incompatible"), alert=True)
             rows = [[Button(str(i.get("name", i["id"])), f"liminst:{i['id']}")] for i in instances]
             return ShowScreen(Screen(t(actor.lang, "choose_instance"), rows), True)
         if data.startswith("liminst:"):
@@ -368,6 +370,8 @@ async def handle_callback(
             instances = await api.user_instances(actor.username)
             instance = next((i for i in instances if i["id"] == int(raw_id)), None)
             if instance is None: return Toast(t(actor.lang, "instance_access_required"), alert=True)
+            if instance.get("effective_device_limit") is None:
+                return Toast(t(actor.lang, "limit_api_incompatible"), alert=True)
             return AskInput("limit_req", {"instance_id": instance["id"]}, t(actor.lang, "ask_limit"))
         if data.startswith("reqtoggle:"):
             return await _toggle_request_instance(data, actor, api)
@@ -389,8 +393,6 @@ async def handle_callback(
         return _api_error(exc, actor)
     except httpx.HTTPError:
         return Toast(t(actor.lang, "api_error"))
-    except (ValueError, KeyError):
-        return Toast("")
     return Toast("")
 
 
@@ -642,6 +644,8 @@ async def handle_input(
             instances = await api.user_instances(actor.username)
             instance = next((i for i in instances if i["id"] == payload.get("instance_id")), None)
             if instance is None: return Toast(t(actor.lang, "instance_access_required"), alert=True)
+            if instance.get("effective_device_limit") is None:
+                return Toast(t(actor.lang, "limit_api_incompatible"), alert=True)
             current = int(instance["effective_device_limit"])
             if requested < -1 or current == -1 or (requested != -1 and requested <= current):
                 return Toast(t(actor.lang, "limit_invalid"))
@@ -663,6 +667,8 @@ async def handle_input(
     except PermissionError:
         return Toast(t(actor.lang, "forbidden"), alert=True)
     except ApiError as exc:
+        if kind == "limit_req" and exc.status == 422 and exc.code == "unsupported_instance_id":
+            return Toast(t(actor.lang, "limit_api_incompatible"), alert=True)
         if exc.status == 409:
             return Toast(t(actor.lang, "name_taken" if kind in {"create", "create_name", "rename"} else "request_pending"))
         if kind in {"create", "create_name"} and exc.status == 403:
@@ -671,7 +677,7 @@ async def handle_input(
             try:
                 instances = await api.user_instances(actor.username)
                 instance = next(i for i in instances if i["id"] == payload.get("instance_id"))
-                return Toast(t(actor.lang, "device_limit_reached", used=instance["devices_used"], limit=instance["effective_device_limit"]))
+                return Toast(t(actor.lang, "device_limit_reached", used=instance.get("devices_used") if instance.get("devices_used") is not None else "—", limit=instance["effective_device_limit"]))
             except (ApiError, StopIteration, KeyError):
                 pass
         return _api_error(exc, actor)

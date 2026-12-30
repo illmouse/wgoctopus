@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+from functools import wraps
 from html import unescape
 from io import BytesIO
 from typing import Any
@@ -262,6 +263,24 @@ async def powers(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 _REQUEST_ACTIONS = ("req:", "reqs:", "menu:requests", "reqtoggle:", "reqreview:", "reqselect:", "reqapprove:")
 
 
+def _safe_interaction(handler):
+    @wraps(handler)
+    async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        try:
+            await handler(update, context)
+        except Exception as exc:  # noqa: BLE001 - never log exception contents
+            logger.error("Unexpected bot interaction failure in %s: %s", handler.__name__, type(exc).__name__)
+            try:
+                if update.callback_query:
+                    await update.callback_query.answer(t(_language(update), "unexpected_error"), show_alert=True)
+                elif update.effective_message:
+                    await update.effective_message.reply_text(t(_language(update), "unexpected_error"))
+            except TelegramError as exc:
+                logger.warning("Could not report bot interaction failure in %s: %s", handler.__name__, type(exc).__name__)
+    return wrapped
+
+
+@_safe_interaction
 async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if query is None:
@@ -291,6 +310,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer()
 
 
+@_safe_interaction
 async def text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if message is None or not message.text:

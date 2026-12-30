@@ -26,7 +26,14 @@ class OrchApi:
             try:
                 body = response.json()
                 err = body.get("detail", body)
-                if isinstance(err, str):
+                if isinstance(err, list):
+                    incompatible = bool(err) and all(
+                        isinstance(item, dict) and item.get("type") == "extra_forbidden"
+                        and item.get("loc") == ["body", "instance_id"]
+                        for item in err
+                    )
+                    code, detail = ("unsupported_instance_id" if incompatible else "request_failed"), ""
+                elif isinstance(err, str):
                     code, detail = body.get("error", "request_failed"), err
                 else:
                     code, detail = err.get("error", "request_failed"), err.get("detail", "")

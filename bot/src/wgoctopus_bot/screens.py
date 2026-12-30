@@ -122,15 +122,10 @@ def powers_screen(lang: str, user: dict[str, Any], devices: list[dict[str, Any]]
     else:
         lines.append(t(lang, "no_devices"))
     if instances:
-        used = {}
-        for device in devices:
-            instance_id = device.get("instance_id")
-            used[instance_id] = used.get(instance_id, 0) + 1
         for instance in instances:
-            instance_id = int(instance["id"])
             limit = instance.get("effective_device_limit")
             lines.append(t(lang, "instance_quota", instance=escape(str(instance.get("name", "")), quote=False),
-                           used=instance.get("devices_used", used.get(instance_id, 0)), limit=_display_limit(limit)))
+                           used=_display_limit(instance.get("devices_used")), limit=_display_limit(limit)))
     if requests:
         lines.extend(["", t(lang, "your_requests")])
         for request in requests:
@@ -376,7 +371,7 @@ def user_card(lang: str, user: dict[str, Any], instances: list[dict[str, Any]]) 
              tg_id=user.get("tg_id") or "pending", status=t(lang, "status_off" if disabled else "status_on"))
     for instance in instances:
         text += "\n" + t(lang, "instance_quota", instance=escape(str(instance["name"]), quote=False),
-                             used=instance["devices_used"], limit=_display_limit(instance["effective_device_limit"]))
+                             used=_display_limit(instance.get("devices_used")), limit=_display_limit(instance.get("effective_device_limit")))
     rows = []
     if len(f"udev:{name}".encode()) <= 64:
         toggle = _button(t(lang, "userena" if disabled else "userdis"), f"{'userena' if disabled else 'userdis'}:{name}")
