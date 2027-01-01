@@ -11,27 +11,29 @@ import (
 	"github.com/illmouse/wgoctopus/internal/store"
 )
 
-func TestFrozenMarkerRestartGuard(t *testing.T) {
+func TestFrozenMarkerRestartRecovery(t *testing.T) {
 	dir := t.TempDir()
+	saved := store.Store{Dir: dir}
+	desired := state.State{Revision: 7}
+	if err := saved.Save(desired); err != nil {
+		t.Fatal(err)
+	}
 	if err := createFrozenMarker(dir); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, frozenMarkerName))
-	if err != nil || string(data) != "uncertain\n" {
-		t.Fatalf("marker: %q, %v", data, err)
-	}
-	m := &Manager{Store: FileStore{Store: store.Store{Dir: dir}}}
-	if err := m.Boot(context.Background(), time.Second); err == nil {
-		t.Fatal("boot accepted uncertain execution")
-	}
-	if err := m.Apply(state.State{}, true); err == nil {
-		t.Fatal("apply accepted uncertain execution")
-	}
-	if _, err := m.CompileBoundPlan(state.State{}); err == nil {
-		t.Fatal("plan accepted uncertain execution")
-	}
-	if _, err := os.Stat(filepath.Join(dir, frozenMarkerName)); err != nil {
+	m := &Manager{Store: FileStore{Store: saved}, frozenPartial: true}
+	if err := m.Boot(context.Background(), time.Second); err != nil {
 		t.Fatal(err)
+	}
+	_, revision, _ := m.StateSnapshot()
+	if revision != int64(desired.Revision) {
+		t.Fatalf("revision = %d", revision)
+	}
+	if _, err := os.Stat(filepath.Join(dir, frozenMarkerName)); !os.IsNotExist(err) {
+		t.Fatalf("marker: %v", err)
+	}
+	if m.frozenPartial {
+		t.Fatal("partial state remains")
 	}
 }
 
@@ -44,8 +46,8 @@ func TestFrozenMarkerRefusesUnexpectedCheckError(t *testing.T) {
 	if err := m.Boot(context.Background(), time.Second); err == nil {
 		t.Fatal("boot accepted failed marker check")
 	}
-	if !m.frozenPartial {
-		t.Fatal("failed check not latched")
+	if err := m.retireFrozenMarker(); err == nil {
+		t.Fatal("failed check accepted")
 	}
 }
 

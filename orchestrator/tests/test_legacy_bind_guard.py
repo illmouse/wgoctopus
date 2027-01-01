@@ -41,12 +41,15 @@ async def test_legacy_put_blocks_bind_transitions(session, crypto, mode, old_bin
 @pytest.mark.asyncio
 @pytest.mark.parametrize('bad_state', [{}, {'revision': 0}, {'revision': 0, 'interfaces': [{}]},
                                        {'revision': 0, 'interfaces': [{'name': 'wg0', 'bind_ip': 3}]}])
-async def test_unknown_remote_bindings_block_put(session, crypto, bad_state):
+async def test_unknown_remote_bindings_defer_to_agent(session, crypto, bad_state):
     node = service.create_node(session, 'node', '192.0.2.10', 'root', crypto=crypto)
     instance = service.create_instance(session, 'wg0', 12000, '10.0.0.1/24', crypto=crypto)
     service.place(session, instance.id, node.id, crypto=crypto)
-    result = await push_node(session, node.id, transport=Transport([(200, {'revision': 0, 'state': bad_state})]), crypto=crypto)
+    transport = Transport([(200, {'revision': 0, 'state': bad_state}), (409, {'error': 'dangerous', 'reasons': ['bind_ip']})])
+    result = await push_node(session, node.id, transport=transport, crypto=crypto)
     assert result.status == PushStatus.BLOCKED_DANGEROUS
+    assert [call[0] for call in transport.calls] == ['GET', 'PUT']
+    assert transport.calls[1][2]['params'] is None
 
 
 @pytest.mark.asyncio

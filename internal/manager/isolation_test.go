@@ -88,19 +88,22 @@ func (l isolationLinks) Delete(string) error {
 	}
 	return nil
 }
-func (isolationLinks) Exists(string) (bool, error)            { return true, nil }
+func (l isolationLinks) Exists(string) (bool, error) {
+	*l.events = append(*l.events, "observe")
+	return l.fail, nil
+}
 func (isolationLinks) DefaultRouteInterface() (string, error) { return "eth0", nil }
 
-func TestStaleOwnershipRemovedBeforePrune(t *testing.T) {
-	for _, fail := range []bool{false, true} {
+func TestStaleFirewallOwnershipDoesNotAuthorizeLinkDeletion(t *testing.T) {
+	for _, occupied := range []bool{false, true} {
 		var events []string
-		m := Manager{Firewall: ownedIsolationFirewall{isolationFirewall{events: &events}}, Daemons: isolationDaemons{&events}, Links: isolationLinks{&events, fail}}
+		m := Manager{Firewall: ownedIsolationFirewall{isolationFirewall{events: &events}}, Daemons: isolationDaemons{&events}, Links: isolationLinks{&events, occupied}}
 		err := m.Apply(state.State{}, false)
-		if (err != nil) != fail {
+		if (err != nil) != occupied {
 			t.Fatal(err)
 		}
-		want := []string{"prepare", "delete", "finish"}
-		if fail {
+		want := []string{"prepare", "observe", "finish"}
+		if occupied {
 			want = want[:2]
 		}
 		if !reflect.DeepEqual(events, want) {

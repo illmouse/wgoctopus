@@ -40,7 +40,10 @@ type retainedPlan struct {
 func (m *Manager) CompileBoundPlan(v state.State) (BoundPlan, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.checkFrozenMarker(); err != nil {
+	if m.stopped {
+		return BoundPlan{}, ErrBoundPlanRefused
+	}
+	if err := m.retireFrozenMarker(); err != nil {
 		return BoundPlan{}, err
 	}
 	e, err := m.collectPlanLocked(v)
@@ -80,7 +83,7 @@ func (m *Manager) ExecuteBoundPlan(id string) error {
 	defer m.mu.Unlock()
 	p, ok := m.boundPlans[id]
 	delete(m.boundPlans, id)
-	if !ok || !p.expires.After(time.Now()) || m.checkFrozenMarker() != nil || m.planVersion() != p.version {
+	if m.stopped || !ok || !p.expires.After(time.Now()) || m.checkFrozenMarker() != nil || m.planVersion() != p.version {
 		return ErrBoundPlanRefused
 	}
 	fresh, err := m.collectPlanLocked(p.envelope.desired)

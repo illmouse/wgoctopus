@@ -53,6 +53,10 @@ func TestFrozenBindRealPacketIsolated(t *testing.T) {
 			t.Fatalf("mount: %s: %v", output, err)
 		}
 	}
+	firewall := netsetup.IPTables{}
+	if _, err := firewall.FirewallSnapshot(); err != nil {
+		t.Fatalf("isolated firewall prerequisites (iptables and ip6tables must be on PATH): %v", err)
+	}
 	if err := os.Mkdir("/run/amneziawg", 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +93,7 @@ func TestFrozenBindRealPacketIsolated(t *testing.T) {
 			if err := saved.Save(before); err != nil {
 				t.Fatal(err)
 			}
-			m := &Manager{Daemons: supervisor, Links: netsetup.Netlink{}, Firewall: netsetup.IPTables{}, Router: netsetup.Router{Ops: netsetup.NetlinkRoutes{}}, Store: FileStore{Store: saved}, SocketDir: "/run/amneziawg", desired: before, appliedRevision: 1, checksum: before.Checksum(), applyVerified: true, runtimeVerified: true}
+			m := &Manager{Daemons: supervisor, Links: netsetup.Netlink{}, Firewall: firewall, Router: netsetup.Router{Ops: netsetup.NetlinkRoutes{}}, Store: FileStore{Store: saved}, SocketDir: "/run/amneziawg", desired: before, appliedRevision: 1, checksum: before.Checksum(), applyVerified: true, runtimeVerified: true}
 			desired := state.State{Revision: 2, Interfaces: []state.Interface{{Name: "wgotest0", Address: "192.0.2.1/24", EgressInterface: "uplink0", SNATIP: "198.51.100.2", EgressGateway: "198.51.100.254", MTU: 1400, ListenPort: 12345, PrivateKey: base64.StdEncoding.EncodeToString([]byte(strings.Repeat("1", 32))), Obfuscation: state.Obfuscation{H1: "1", H2: "2", H3: "3", H4: "4"}, BindIP: "192.0.2.10", Peers: []state.Peer{{PublicKey: base64.StdEncoding.EncodeToString([]byte(strings.Repeat("9", 32))), AllowedIPs: []string{"10.10.0.2/32"}, Endpoint: receiver.LocalAddr().String(), PersistentKeepalive: 1}}}}}
 			for i, bind := range []string{"192.0.2.10", "192.0.2.20", ""} {
 				desired.Revision = uint64(i + 2)
@@ -160,6 +164,46 @@ func TestFrozenBindRealPacketIsolated(t *testing.T) {
 					t.Fatalf("marker after commit: %v", err)
 				}
 			}
+			racePUTAgainstReviewedBind(t, m, saved, desired)
 		})
 	}
+}
+
+func racePUTAgainstReviewedBind(t *testing.T, m *Manager, saved store.Store, current state.State) {
+	t.Helper()
+	put := current
+	put.Revision++
+	reviewed := cloneOperationState(put)
+	reviewed.Interfaces[0].BindIP = "192.0.2.10"
+	plan, err := m.CompileBoundPlan(reviewed)
+	if err != nil {
+		t.Fatalf("compile competing review: %v", err)
+	}
+	start := make(chan struct{})
+	putResult, reviewResult := make(chan error, 1), make(chan error, 1)
+	go func() { <-start; putResult <- m.ApplyRevision(put) }()
+	go func() { <-start; reviewResult <- m.ExecuteBoundPlan(plan.ID) }()
+	close(start)
+	putErr, reviewErr := <-putResult, <-reviewResult
+	want := put
+	switch {
+	case putErr == nil && errors.Is(reviewErr, ErrBoundPlanRefused):
+	case reviewErr == nil && errors.Is(putErr, ErrStaleRevision):
+		want = reviewed
+	default:
+		t.Fatalf("expected one winning writer: PUT=%v reviewed=%v", putErr, reviewErr)
+	}
+	got, err := saved.Load()
+	_, rev, verified := m.StateSnapshot()
+	if err != nil || got.Checksum() != want.Checksum() || m.Applied().Checksum() != want.Checksum() || rev != int64(want.Revision) || !verified {
+		t.Fatalf("winning state not saved and verified: revision=%d verified=%v load=%v", rev, verified, err)
+	}
+	live, err := (uapi.Client{Socket: "/run/amneziawg/wgotest0.sock"}).Get()
+	if err != nil || normalizeBind(live.Fields["bind_ip"]) != want.Interfaces[0].BindIP {
+		t.Fatalf("winning bind not present in live UAPI: %v", err)
+	}
+	if err := m.ExecuteBoundPlan(plan.ID); !errors.Is(err, ErrBoundPlanRefused) {
+		t.Fatalf("competing review was replayable: %v", err)
+	}
+	t.Logf("competing revision %d: PUT=%v reviewed=%v", want.Revision, putErr, reviewErr)
 }

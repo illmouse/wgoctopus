@@ -25,7 +25,6 @@ import (
 	"github.com/illmouse/wgoctopus/internal/netsetup"
 	"github.com/illmouse/wgoctopus/internal/pull"
 	"github.com/illmouse/wgoctopus/internal/store"
-	"github.com/illmouse/wgoctopus/internal/uapi"
 )
 
 var version = "dev"
@@ -157,7 +156,7 @@ func run(ctx context.Context, cfg config) error {
 	fw := netsetup.NewNetlinkIPTables(cfg.IPTablesBin)
 	mgr := &manager.Manager{Daemons: sup, Links: link, Firewall: fw, Router: netsetup.Router{Ops: netsetup.NetlinkRoutes{}, DefaultEgress: link.DefaultRouteInterface}, Store: manager.FileStore{Store: store.Store{Dir: cfg.StateDir}}, SocketDir: cfg.SockDir}
 	if cfg.HopEnabled {
-		mgr.Hop = hop.New(hop.Deps{Path: cfg.IPTablesBin, Conntrack: hop.NetlinkConntrack{}})
+		mgr.Hop = hop.New(hop.Deps{Path: cfg.IPTablesBin, Conntrack: hop.NetlinkConntrack{}, StateDir: cfg.StateDir})
 	}
 	mgr.RegisterRestartHandler()
 	collector := mgr.Collector()
@@ -165,10 +164,7 @@ func run(ctx context.Context, cfg config) error {
 	collector.KeeperKicks = keeperKicks.Load
 	if !cfg.KeeperDisable {
 		k := &keeper.Keeper{Source: mgr, Device: func(name string) keeper.Device {
-			if mgr.Device != nil {
-				return mgr.Device(name)
-			}
-			return uapi.Client{Socket: cfg.SockDir + "/" + name + ".sock"}
+			return mgr.ManagedDevice(name)
 		}, Interval: cfg.KeeperInterval, OnKick: func(string) { keeperKicks.Add(1) }}
 		go k.Run(ctx)
 	}
@@ -188,8 +184,14 @@ func run(ctx context.Context, cfg config) error {
 	defer cancelBoot()
 	bootErr := make(chan error, 1)
 	go func() {
-		if err := mgr.Boot(bootCtx, 30*time.Second); err != nil && !errors.Is(err, context.Canceled) {
+		if err := mgr.Boot(bootCtx, 30*time.Second); errors.Is(err, manager.ErrBootSuperseded) {
+			slog.Error("boot stopped after concurrent failed apply", "error", err)
+			mgr.ReconcilePeriodically(bootCtx, 30*time.Second)
+		} else if err != nil && !errors.Is(err, context.Canceled) {
 			bootErr <- err
+			return
+		} else if err == nil {
+			mgr.ReconcilePeriodically(bootCtx, 30*time.Second)
 		}
 	}()
 	serveErr := make(chan error, 1)

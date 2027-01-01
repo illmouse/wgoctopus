@@ -17,6 +17,22 @@ def setup_route(session, crypto, *, bind_ip=None):
     return hop, node, instance
 
 
+async def reconcile_verified(session, crypto, node_id, state):
+    from sqlalchemy.orm import sessionmaker
+    from test_verified_bind_ack import Transport, response
+    from wgoctopus_orch.config import Settings
+    from wgoctopus_orch.push import PushStatus
+    from wgoctopus_orch.reconciler import Reconciler
+
+    session.commit()
+    factory = sessionmaker(bind=session.get_bind())
+    reconciler = Reconciler(factory, lambda _: Transport([response(state)]),
+                            Settings(scrape_enabled=False), crypto=crypto)
+    outcomes = await reconciler.reconcile_once([node_id])
+    assert outcomes[node_id].status in {PushStatus.OK, PushStatus.UP_TO_DATE}
+    session.expire_all()
+
+
 def test_bind_clear_survives_history_pruning(session, crypto):
     hop, node, instance = setup_route(session, crypto)
     old_hop = session.get(NodeRevision, hop.id).desired_revision
@@ -86,7 +102,7 @@ def test_unrelated_hop_errors_propagate(session, crypto, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_verified_bind_clear_and_same_revision_drift(session, crypto):
+async def test_bind_clear_and_same_revision_drift_is_ignored(session, crypto):
     import copy
     from test_verified_bind_ack import Transport, response
     from wgoctopus_orch.models import NodeObserved
@@ -95,7 +111,12 @@ async def test_verified_bind_clear_and_same_revision_drift(session, crypto):
 
     hop, node, instance = setup_route(session, crypto, bind_ip='192.0.2.11')
     state = current_state(session, node.id, crypto)
-    await push_node(session, node.id, transport=Transport([response(state)]), crypto=crypto)
+    result = await push_node(session, node.id, transport=Transport([response(state)]), crypto=crypto)
+    assert result.status == 'ok'
+    assert session.get(NodeObserved, node.id).bind_ack_revision == state['revision']
+    with pytest.raises(HopBindUnconfirmed):
+        render_node_state(session, hop.id, crypto)
+    await reconcile_verified(session, crypto, node.id, state)
     assert render_node_state(session, hop.id, crypto)['hop']['routes'][0]['backend_ip'] == '192.0.2.11'
     old_hop = session.get(NodeRevision, hop.id).desired_revision
     assert service.set_placement_bind(session, instance.id, node.id, None, crypto)
@@ -104,14 +125,17 @@ async def test_verified_bind_clear_and_same_revision_drift(session, crypto):
         render_node_state(session, hop.id, crypto)
     state = current_state(session, node.id, crypto)
     await push_node(session, node.id, transport=Transport([response(state)]), crypto=crypto)
+    await reconcile_verified(session, crypto, node.id, state)
     assert render_node_state(session, hop.id, crypto)['hop']['routes'][0]['backend_ip'] == '192.0.2.10'
     assert session.scalar(select(Placement).where(Placement.instance_id == instance.id)).bind_ack_required
+    session.commit()
     drift = copy.deepcopy(state)
     drift['interfaces'][0]['bind_ip'] = '192.0.2.11'
-    await push_node(session, node.id, transport=Transport([response(drift)]), crypto=crypto)
-    assert session.get(NodeObserved, node.id).bind_ack_revision is None
-    with pytest.raises(HopBindUnconfirmed):
-        render_node_state(session, hop.id, crypto)
+    result = await push_node(session, node.id, transport=Transport([response(drift)]), crypto=crypto)
+    assert result.status == 'up_to_date'
+    assert session.get(NodeObserved, node.id).bind_ack_revision == state['revision']
+    assert render_node_state(session, hop.id, crypto)['hop']['routes'][0]['backend_ip'] == '192.0.2.10'
+
 
 
 @pytest.mark.asyncio
@@ -125,6 +149,8 @@ async def test_verified_ack_requires_intact_current_provenance(session, crypto, 
     hop, node, instance = setup_route(session, crypto, bind_ip='192.0.2.11')
     state = current_state(session, node.id, crypto)
     await push_node(session, node.id, transport=Transport([response(state)]), crypto=crypto)
+    await reconcile_verified(session, crypto, node.id, state)
+    assert render_node_state(session, hop.id, crypto)['hop']['routes'][0]['backend_ip'] == '192.0.2.11'
     observed = session.get(NodeObserved, node.id)
     history = session.get(NodeRevisionHistory, observed.bind_ack_history_id)
     if damage == 'history':
@@ -145,7 +171,7 @@ async def test_verified_ack_requires_intact_current_provenance(session, crypto, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('observation', ['ahead', 'behind_rejected', 'behind_get_failed', 'post_put_ahead'])
-async def test_new_observation_revokes_prior_ack_and_verified_get_regrants(session, crypto, observation):
+async def test_observation_ack_and_quarantine(session, crypto, observation):
     import copy
     import httpx
     from test_verified_bind_ack import Transport, response
@@ -156,7 +182,7 @@ async def test_new_observation_revokes_prior_ack_and_verified_get_regrants(sessi
     hop, node, instance = setup_route(session, crypto, bind_ip='192.0.2.11')
     desired = current_state(session, node.id, crypto)
     await push_node(session, node.id, transport=Transport([response(desired)]), crypto=crypto)
-    session.commit()
+    await reconcile_verified(session, crypto, node.id, desired)
     assert render_node_state(session, hop.id, crypto)['hop']['routes'][0]['backend_ip'] == '192.0.2.11'
 
     remote = copy.deepcopy(desired)
@@ -179,6 +205,12 @@ async def test_new_observation_revokes_prior_ack_and_verified_get_regrants(sessi
     session.commit()
     session.expire_all()
     observed = session.get(NodeObserved, node.id)
+    if observation in {'behind_get_failed', 'post_put_ahead'}:
+        assert observed.bind_ack_revision == desired['revision']
+        assert observed.quarantine_node_revision is None
+        await reconcile_verified(session, crypto, node.id, desired)
+        assert render_node_state(session, hop.id, crypto)['hop']['routes'][0]['backend_ip'] == '192.0.2.11'
+        return
     assert observed.bind_ack_revision is None
     assert observed.bind_ack_history_id is None
     assert observed.bind_ack_history_checksum is None
@@ -187,8 +219,16 @@ async def test_new_observation_revokes_prior_ack_and_verified_get_regrants(sessi
     with pytest.raises(HopBindUnconfirmed):
         render_node_state(session, hop.id, crypto)
 
+    if observation == 'ahead':
+        assert observed.quarantine_node_revision == desired['revision'] + 1
+        blocked = await push_node(session, node.id, transport=Transport([]), crypto=crypto)
+        assert blocked.status == PushStatus.REVISION_AHEAD
+        # Simulate an explicit operator decision, not a successful GET clearing quarantine.
+        observed.quarantine_node_revision = None
+        session.commit()
     await push_node(session, node.id, transport=Transport([response(desired)]), crypto=crypto)
     session.commit()
     session.expire_all()
     assert session.get(NodeObserved, node.id).bind_ack_revision == desired['revision']
+    await reconcile_verified(session, crypto, node.id, desired)
     assert render_node_state(session, hop.id, crypto)['hop']['routes'][0]['backend_ip'] == '192.0.2.11'

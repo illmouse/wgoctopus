@@ -126,8 +126,8 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		}
 		s.applyMu.Lock()
 		defer s.applyMu.Unlock()
-		applied := s.currentState()
-		if v.Revision <= applied.Revision {
+		versioned, managerChecksRevision := s.Applier.(interface{ ApplyRevision(state.State) error })
+		if !managerChecksRevision && v.Revision <= s.currentState().Revision {
 			http.Error(w, "stale revision", 409)
 			return
 		}
@@ -135,7 +135,9 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		if apply != nil || s.Apply != nil {
 			var e error
 			done := make(chan error, 1)
-			if apply != nil {
+			if managerChecksRevision {
+				go func() { done <- versioned.ApplyRevision(v) }()
+			} else if apply != nil {
 				go func() { done <- apply.Apply(v, false) }()
 			} else {
 				go func() { done <- s.Apply(v, false) }()

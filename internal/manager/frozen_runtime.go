@@ -59,6 +59,9 @@ func (r *checkedFrozenRunner) verifyRuntime(receipts map[string]daemon.LaunchRec
 		if (requireBind && bind == "") || normalizeBind(bind) != normalizeBind(in.BindIP) {
 			return fmt.Errorf("%s: bind_ip readback does not match", in.Name)
 		}
+		if err := verifyListenPort(live, in.ListenPort); err != nil {
+			return fmt.Errorf("%s: %w", in.Name, err)
+		}
 		evidence[in.Name] = after
 	}
 	r.evidence = evidence

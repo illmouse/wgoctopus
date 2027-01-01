@@ -48,14 +48,10 @@ class FakeAgent:
             elif headers.get("authorization") != f"Bearer {self.token}":
                 status, payload, content_type = 401, b'{"error":"unauthorized"}', "application/json"
             elif parsed.path == "/v1/state" and method == "GET":
-                clean = json.loads(json.dumps(self.state))
-                for interface in clean.get("interfaces", []):
-                    interface.pop("private_key", None)
-                    for peer in interface.get("peers", []):
-                        peer.pop("preshared_key", None)
+                # Match the authenticated Go agent: GET returns the saved state.
                 checksum_state = json.loads(json.dumps(self.state))
                 checksum_state.pop("revision", None)
-                data = {"revision": self.state["revision"], "checksum": hashlib.sha256(json.dumps(checksum_state, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), "state": clean}
+                data = {"revision": self.state["revision"], "checksum": hashlib.sha256(json.dumps(checksum_state, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), "state": self.state}
                 data["runtime_verified"] = self.runtime_verified
                 payload, content_type = json.dumps(data).encode(), "application/json"
             elif parsed.path == "/v1/state" and method == "PUT":

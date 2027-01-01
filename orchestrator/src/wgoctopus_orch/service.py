@@ -376,6 +376,12 @@ def bump_revision(session: Session, node_id: int, crypto=None, *, actor="system"
         row.desired_revision += 1
         row.desired_checksum = checksum
         row.updated_at = now_utc()
+        # Acquire the revision writer lock before invalidating the observed state.
+        session.flush()
+        observed = session.get(NodeObserved, node_id)
+        if observed is not None and observed.state == "IN_SYNC":
+            observed.state = "DRIFT"
+            observed.state_changed_at = now_utc()
         record_revision(
             session, node_id, row.desired_revision, checksum,
             render_node_state(session, node_id, crypto), crypto,

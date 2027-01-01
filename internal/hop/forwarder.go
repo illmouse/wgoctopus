@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +27,7 @@ type Deps struct {
 	IPForwardReader func() (bool, error)
 	AddrChecker     func(iface, ip string) (bool, error)
 	Conntrack       Conntrack
+	StateDir        string
 }
 
 type Forwarder struct {
@@ -96,6 +96,14 @@ func (f *Forwarder) run(args ...string) (string, int, error) {
 	return f.deps.Runner.Run(append([]string{"-w"}, args...))
 }
 
+func (f *Forwarder) checked(args ...string) (string, error) {
+	out, code, err := f.run(args...)
+	if err == nil && code != 0 {
+		err = fmt.Errorf("iptables %s exited %d: %s", strings.Join(args, " "), code, strings.TrimSpace(out))
+	}
+	return out, err
+}
+
 type rule struct {
 	table, chain string
 	spec         []string
@@ -155,243 +163,46 @@ func (f *Forwarder) Apply(ctx context.Context, h *state.Hop) (result Result, ret
 			return Result{}, fmt.Errorf("hop ip %s is not assigned to interface %s", h.HopIP, h.WANInterface)
 		}
 	}
-	chains := []struct{ table, name string }{{"nat", dnatChain}, {"nat", snatChain}, {"filter", fwdChain}}
-	have := map[string][]string{}
-	exists := map[string]bool{}
-	for _, c := range chains {
-		a := []string{}
-		if c.table != "" {
-			a = append(a, "-t", c.table)
-		}
-		out, code, err := f.run(append(a, "-S", c.name)...)
-		if err != nil {
-			return Result{}, err
-		}
-		if h == nil && code != 0 {
-			continue
-		}
-		exists[c.name] = true
-		have[c.name] = nil
-		for _, line := range strings.Split(out, "\n") {
-			fields := strings.Fields(line)
-			if len(fields) > 1 && fields[0] == "-A" && fields[1] == c.name {
-				have[c.name] = append(have[c.name], line)
-			}
-		}
-	}
-	result, err := f.applyRules(h, chains, have, exists)
+	fw := netsetup.IPTables{Exec: f.deps.Runner}
+	nat, err := fw.ReadFirewallTable("nat")
 	if err != nil {
 		return result, err
 	}
+	filter, err := fw.ReadFirewallTable("filter")
+	if err != nil {
+		return result, err
+	}
+	snapshot := Snapshot{IPv4NAT: nat, IPv4Filter: filter}
 	if h != nil {
-		f.lastHopIP = h.HopIP
+		snapshot.IPv4Forward, snapshot.Interface, snapshot.InterfaceIndex = "1", h.WANInterface, 1
+		snapshot.Addresses = []string{h.HopIP + "/32"}
 	}
-	ports := map[int]bool{}
-	for _, p := range append(append(result.AddedRoutes, result.ChangedRoutes...), result.RemovedRoutes...) {
-		ports[p] = true
+	plan, err := planSnapshot(snapshot, h, &result)
+	if err != nil {
+		return result, err
 	}
-	flushPorts := make([]int, 0, len(ports))
-	for p := range ports {
-		flushPorts = append(flushPorts, p)
-	}
-	sort.Ints(flushPorts)
-	for _, p := range flushPorts {
-		if f.deps.Conntrack == nil {
-			continue
+	// Legacy destination-only cleanup is never replayed by ordinary apply.
+	for _, argv := range plan.IPTables {
+		if err := ctx.Err(); err != nil {
+			return result, err
 		}
-		ip := f.lastHopIP
-		if ip == "" {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("cannot flush conntrack for port %d: hop IP unknown", p))
-			continue
+		if _, err := f.checked(argv[1:]...); err != nil {
+			return result, err
 		}
-		deleted, flushErr := f.deps.Conntrack.FlushUDPOrigDst(net.ParseIP(ip), p)
-		if flushErr != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("flush conntrack for %s:%d: %v", ip, p, flushErr))
-			f.flushErrorsTotal.Add(1)
-			continue
-		}
-		result.Flushed += deleted
-		f.flushedTotal.Add(int64(deleted))
+		result.Changed = true
 	}
-	if h == nil {
-		f.lastHopIP = ""
-	}
-	routes := int64(0)
+	// Live rules identify the route, not who created a conntrack entry.
+	f.lastHopIP = ""
+	var routes int
 	if h != nil {
-		routes = int64(len(h.Routes))
+		f.lastHopIP, routes = h.HopIP, len(h.Routes)
 	}
-	f.routes.Store(routes)
+	f.routes.Store(int64(routes))
 	return result, nil
 }
 
 func (f *Forwarder) Stats() Stats {
 	return Stats{f.flushedTotal.Load(), f.flushErrorsTotal.Load(), f.applyErrorsTotal.Load(), f.routes.Load()}
-}
-
-func (f *Forwarder) applyRules(h *state.Hop, chains []struct{ table, name string }, have map[string][]string, exists map[string]bool) (Result, error) {
-	result := Result{}
-	if h == nil {
-		for _, p := range []struct{ table, chain, target string }{{"nat", "PREROUTING", dnatChain}, {"nat", "POSTROUTING", snatChain}, {"filter", "FORWARD", fwdChain}} {
-			a := []string{}
-			if p.table != "" {
-				a = append(a, "-t", p.table)
-			}
-			out, _, err := f.run(append(a, "-S", p.chain)...)
-			if err != nil {
-				return result, err
-			}
-			for _, line := range strings.Split(out, "\n") {
-				fields, e := netsetup.SplitRule(line)
-				if e != nil {
-					return result, e
-				}
-				if len(fields) > 2 && fields[0] == "-A" && fields[1] == p.chain && fields[len(fields)-1] == p.target {
-					del := append(append([]string{}, a...), "-D", p.chain)
-					if _, _, e = f.run(append(del, fields[2:]...)...); e != nil {
-						return result, e
-					}
-					result.Changed = true
-				}
-			}
-		}
-		for _, c := range chains {
-			if !exists[c.name] {
-				continue
-			}
-			for _, line := range have[c.name] {
-				fields, err := netsetup.SplitRule(line)
-				if err != nil {
-					return result, err
-				}
-				if len(fields) > 0 && strings.Contains(line, "wgoct:hop:") {
-					if n, err := strconv.Atoi(strings.TrimPrefix(comment(fields), "wgoct:hop:")); err == nil {
-						result.RemovedRoutes = appendUnique(result.RemovedRoutes, n)
-					}
-				}
-			}
-			a := []string{}
-			if c.table != "" {
-				a = append(a, "-t", c.table)
-			}
-			if _, code, err := f.run(append(a, "-F", c.name)...); err != nil {
-				return result, err
-			} else if code == 0 {
-				result.Changed = true
-			}
-			if _, code, err := f.run(append(a, "-X", c.name)...); err != nil {
-				return result, err
-			} else if code == 0 {
-				result.Changed = true
-			}
-		}
-		return result, nil
-	}
-	for _, c := range chains {
-		a := []string{}
-		if c.table != "" {
-			a = append(a, "-t", c.table)
-		}
-		if _, code, err := f.run(append(a, "-N", c.name)...); err != nil {
-			return result, err
-		} else if code == 0 {
-			result.Changed = true
-		}
-	}
-	// Ensure one exact owned jump, removing obsolete WAN/HopIP variants.
-	for _, c := range []struct{ table, chain, target string }{{"nat", "PREROUTING", dnatChain}, {"nat", "POSTROUTING", snatChain}, {"filter", "FORWARD", fwdChain}} {
-		args := []string{}
-		if c.table != "" {
-			args = append(args, "-t", c.table)
-		}
-		out, _, err := f.run(append(args, "-S", c.chain)...)
-		if err != nil {
-			return result, err
-		}
-		seen := false
-		for _, line := range strings.Split(out, "\n") {
-			fields, e := netsetup.SplitRule(line)
-			if e != nil {
-				return result, e
-			}
-			if len(fields) > 2 && fields[0] == "-A" && fields[1] == c.chain && fields[len(fields)-1] == c.target {
-				keep := false
-				for _, j := range jumpRules(h) {
-					if j.table == c.table && j.chain == c.chain && strings.Join(j.spec, " ") == strings.Join(fields[2:], " ") {
-						keep = true
-					}
-				}
-				if keep && seen {
-					keep = false
-				}
-				if !keep {
-					del := append(append([]string{}, args...), "-D", c.chain)
-					del = append(del, fields[2:]...)
-					if _, _, e = f.run(del...); e != nil {
-						return result, e
-					}
-					result.Changed = true
-				} else {
-					seen = true
-				}
-			}
-		}
-	}
-	want := []rule{}
-	for _, r := range h.Routes {
-		want = append(want, routeRules(h, r)...)
-	}
-	// Replace only route tags whose live rule sequence differs.
-	wantedByPort := map[int][]rule{}
-	for _, r := range h.Routes {
-		wantedByPort[r.ListenPort] = routeRules(h, r)
-	}
-	ports := map[int]bool{}
-	for _, line := range append(append(append([]string{}, have[dnatChain]...), have[snatChain]...), have[fwdChain]...) {
-		fields, _ := netsetup.SplitRule(line)
-		if n, err := strconv.Atoi(strings.TrimPrefix(comment(fields), "wgoct:hop:")); err == nil {
-			ports[n] = true
-		}
-	}
-	for p := range wantedByPort {
-		ports[p] = true
-	}
-	for p := range ports {
-		old := taggedRules(have, p)
-		nw := wantedByPort[p]
-		if equalRules(old, nw) {
-			continue
-		}
-		if len(nw) > 0 {
-			if len(old) == 0 {
-				result.AddedRoutes = append(result.AddedRoutes, p)
-			}
-			for _, r := range nw {
-				if _, _, err := f.run(r.add()...); err != nil {
-					return result, err
-				}
-			}
-			if len(old) > 0 {
-				result.ChangedRoutes = append(result.ChangedRoutes, p)
-			}
-		} else {
-			result.RemovedRoutes = append(result.RemovedRoutes, p)
-		}
-		for _, r := range old {
-			if _, _, err := f.run(r.del()...); err != nil {
-				return result, err
-			}
-		}
-		result.Changed = true
-	}
-	sort.Ints(result.AddedRoutes)
-	sort.Ints(result.ChangedRoutes)
-	sort.Ints(result.RemovedRoutes)
-	for _, j := range jumpRules(h) {
-		if err := f.ensureJump(j); err != nil {
-			return result, err
-		}
-	}
-	return result, nil
 }
 
 func comment(fields []string) string {
@@ -402,77 +213,9 @@ func comment(fields []string) string {
 	}
 	return ""
 }
-func appendUnique(a []int, n int) []int {
-	for _, v := range a {
-		if v == n {
-			return a
-		}
-	}
-	return append(a, n)
-}
-func taggedRules(have map[string][]string, p int) []rule {
-	out := []rule{}
-	tag := fmt.Sprintf("wgoct:hop:%d", p)
-	for _, c := range []struct{ table, name string }{{"nat", dnatChain}, {"nat", snatChain}, {"filter", fwdChain}} {
-		for _, line := range have[c.name] {
-			f, _ := netsetup.SplitRule(line)
-			if comment(f) == tag {
-				out = append(out, rule{c.table, c.name, f[2:]})
-			}
-		}
-	}
-	return out
-}
-func equalRules(a, b []rule) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	key := func(r rule) string { return r.table + ":" + r.chain + ":" + strings.Join(r.spec, " ") }
-	left, right := make([]string, len(a)), make([]string, len(b))
-	for i := range a {
-		left[i] = key(a[i])
-		right[i] = key(b[i])
-	}
-	sort.Strings(left)
-	sort.Strings(right)
-	return strings.Join(left, "\n") == strings.Join(right, "\n")
-}
 func jumpRules(h *state.Hop) []rule {
 	if h == nil {
 		return nil
 	}
 	return []rule{{"nat", "PREROUTING", []string{"-i", h.WANInterface, "-d", h.HopIP, "-p", "udp", "-j", dnatChain}}, {"nat", "POSTROUTING", []string{"-o", h.WANInterface, "-p", "udp", "-j", snatChain}}, {"filter", "FORWARD", []string{"-i", h.WANInterface, "-o", h.WANInterface, "-p", "udp", "-j", fwdChain}}}
-}
-func (f *Forwarder) ensureJump(w rule) error {
-	a := []string{}
-	if w.table != "" {
-		a = append(a, "-t", w.table)
-	}
-	check := append(append([]string{}, a...), "-C", w.chain)
-	check = append(check, w.spec...)
-	if _, code, err := f.run(check...); err != nil {
-		return err
-	} else if code == 0 {
-		return nil
-	}
-	ins := append(append([]string{}, a...), "-I", w.chain, "1")
-	_, _, err := f.run(append(ins, w.spec...)...)
-	return err
-}
-func (f *Forwarder) deleteAll(w rule) error {
-	a := []string{}
-	if w.table != "" {
-		a = append(a, "-t", w.table)
-	}
-	del := append(append([]string{}, a...), "-D", w.chain)
-	del = append(del, w.spec...)
-	for {
-		_, code, err := f.run(del...)
-		if err != nil {
-			return err
-		}
-		if code != 0 {
-			return nil
-		}
-	}
 }

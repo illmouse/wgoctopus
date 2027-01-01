@@ -17,7 +17,7 @@ async def test_reviewed_http_execution_and_replay(monkeypatch, status, code):
     transport = Transport(session.node)
     transport.status = status
     app = FastAPI()
-    app.state.reconciler = SimpleNamespace(transport_factory=lambda node: transport)
+    app.state.reconciler = SimpleNamespace(transport_factory=lambda node: transport, session_factory=session)
     reviewed_routes.register_reviewed_routes(app, lambda: 'alice', lambda: session, None)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
         preview = await client.post('/v1/nodes/1/dangerous-preview')

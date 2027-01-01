@@ -20,6 +20,7 @@ from .diagnostic_secrets import redact
 from .models import (
     Event,
     Node,
+    NodeObserved,
     ProvisionCandidate,
     ProvisionHandoff,
     ProvisionJob,
@@ -368,13 +369,17 @@ class ProvisionRunner:
                 public_key = pending.public_key
             return private_key, public_key
 
-    def create_job(self, node_id, options=None, confirm_protected=False):
+    def create_job(self, node_id, options=None, confirm_protected=False, *, automatic=False):
         with self.session_factory.begin() as s:
             if s.bind.dialect.name == "sqlite":
                 s.connection().exec_driver_sql("BEGIN IMMEDIATE")
             node = s.scalar(select(Node).where(Node.id == node_id).with_for_update())
             if node is None:
                 raise ProvisionError("node not found")
+            if automatic:
+                observed = s.get(NodeObserved, node_id)
+                if observed is not None and observed.quarantine_node_revision is not None:
+                    raise ProvisionError('node revision quarantine requires operator action')
             if self.is_protected(node) and not confirm_protected:
                 raise ProvisionError("confirmation required")
             active = s.scalar(select(ProvisionJob).where(ProvisionJob.node_id == node_id,
@@ -744,12 +749,28 @@ class ProvisionRunner:
         with self.session_factory.begin() as s:
             s.add(Event(kind=kind, subject=subject, data=data))
 
-    async def _run_queued(self, job_id, node_id):
+    async def _run_auto_job(self, job_id, node_id, execute):
+        from .node_writer import node_writer
+
+        async with node_writer(self.session_factory, node_id):
+            with self.session_factory.begin() as s:
+                observed = s.get(NodeObserved, node_id)
+                blocked = observed is not None and observed.quarantine_node_revision is not None
+                if blocked:
+                    s.execute(update(ProvisionJob).where(ProvisionJob.id == job_id, ProvisionJob.state == 'queued')
+                              .values(state='failed', error='node revision quarantine requires operator action',
+                                      finished_at=now_utc()))
+            if blocked:
+                raise ProvisionError('node revision quarantine requires operator action')
+            return await execute(job_id)
+
+    async def _run_queued(self, job_id, node_id, *, automatic=False):
         uncertain = None
 
         async def execute(ctx):
             nonlocal uncertain
-            work = asyncio.create_task(self.run_job_checked(job_id))
+            work = asyncio.create_task(self._run_auto_job(job_id, node_id, self.run_job_checked)
+                                       if automatic else self.run_job_checked(job_id))
             signal = asyncio.create_task(ctx.wait_cancel())
             try:
                 await asyncio.wait((work, signal), return_when=asyncio.FIRST_COMPLETED)
@@ -777,17 +798,18 @@ class ProvisionRunner:
             raise ProvisionError('queued provisioning failed')
         return result
 
-    def run_in_background(self, job_id):
+    def run_in_background(self, job_id, *, automatic_node_id=None):
         if job_id in self._tasks:
             return self._tasks[job_id]
         if self.operation_queue is None:
-            task = asyncio.create_task(self.run_job(job_id))
+            task = asyncio.create_task(self._run_auto_job(job_id, automatic_node_id, self.run_job)
+                                       if automatic_node_id is not None else self.run_job(job_id))
         else:
             with self.session_factory() as s:
                 node_id = s.scalar(select(ProvisionJob.node_id).where(ProvisionJob.id == job_id))
             if node_id is None:
                 raise ProvisionError('provisioning job not found')
-            task = asyncio.create_task(self._run_queued(job_id, node_id))
+            task = asyncio.create_task(self._run_queued(job_id, node_id, automatic=automatic_node_id is not None))
         self._tasks[job_id] = task
 
         def completed(done):
@@ -834,10 +856,11 @@ class ProvisionRunner:
             if node_id in attempted:
                 continue
             try:
-                job_id = self.create_job(node_id, {k: v for k, v in options.items() if k not in ("auto", "approved_host_fingerprint")})
+                job_id = self.create_job(node_id, {k: v for k, v in options.items()
+                                                  if k not in ('auto', 'approved_host_fingerprint')}, automatic=True)
             except ProvisionError:
                 continue
-            self.run_in_background(job_id)
+            self.run_in_background(job_id, automatic_node_id=node_id)
             started.append(job_id)
         return started
 

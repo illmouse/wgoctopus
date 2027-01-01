@@ -67,7 +67,8 @@ class TelegramNotifier:
                 failures.append(NotifyError("Telegram returned an invalid response"))
             except NotifyError as exc:
                 failures.append(exc)
-        if len(failures) == len(self.chat_ids):
+        if failures:
+            # Retry partial delivery too; recipients that already succeeded may see duplicates.
             raise failures[0]
 
 
@@ -149,7 +150,11 @@ class AlertDispatcher:
         if event.kind == "reconcile.error":
             # Exception messages can contain credentials, URLs, or rendered configs.
             reason = data.get("error_kind")
-            if isinstance(reason, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,99}", reason):
+            if reason == "revision_ahead":
+                remote, desired = data.get("node_revision"), data.get("desired_revision")
+                if type(remote) is int and type(desired) is int:
+                    detail = f"; node revision {remote} is higher than desired revision {desired}; automatic delivery quarantined"
+            elif isinstance(reason, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,99}", reason):
                 detail = f"; reason: {reason}"
         elif event.kind == "node.blocked" and isinstance(data.get("kind"), str):
             detail = f" ({data['kind']})"
@@ -181,6 +186,12 @@ class AlertDispatcher:
             state = session.get(AlertState, "last_event_id")
             if state is None:
                 last = session.scalar(select(func.max(Event.id))) or 0
+                first_quarantine = session.scalar(select(func.min(Event.id)).where(
+                    Event.id <= last, Event.kind == "reconcile.error",
+                    Event.data["error_kind"].as_string() == "revision_ahead",
+                ))
+                if first_quarantine is not None:
+                    last = first_quarantine - 1
                 session.add(AlertState(key="last_event_id", value=str(last)))
                 session.commit()
                 return
@@ -191,13 +202,17 @@ class AlertDispatcher:
             while self._sent_times and now - self._sent_times[0] >= 60:
                 self._sent_times.popleft()
             active = RULES.keys() if self.kinds is None else self.kinds
-            recovered_ids = set()
             for index, event in enumerate(events):
-                if event.id in recovered_ids:
+                suppression = session.get(AlertState, f"suppressed_recovery:{event.id}")
+                if suppression is not None:
+                    session.delete(suppression)
+                    state.value = str(event.id)
+                    session.commit()
                     continue
                 if now < self._retry_at:
                     break
-                if event.kind not in active:
+                quarantine = event.kind == "reconcile.error" and (event.data or {}).get("error_kind") == "revision_ahead"
+                if event.kind not in active and not quarantine:
                     state.value = str(event.id)
                     self._pending -= 1
                     session.commit()
@@ -205,14 +220,15 @@ class AlertDispatcher:
                 if event.kind in DOWN:
                     recovery = next((e for e in events[index + 1:] if e.kind == DOWN[event.kind]
                                      and e.subject == event.subject
+                                     and session.get(AlertState, f"suppressed_recovery:{e.id}") is None
                                      and (e.ts - event.ts).total_seconds() <= self.delay_seconds), None)
                     if recovery:
-                        for dropped in (event, recovery):
-                            state.value = str(dropped.id)
-                            self._counts["dropped"] += 1
-                            self._pending -= 1
-                            session.commit()
-                        recovered_ids.add(recovery.id)
+                        # Do not jump the durable cursor over intervening alerts.
+                        state.value = str(event.id)
+                        self._counts["dropped"] += 2
+                        self._pending -= 2
+                        session.add(AlertState(key=f"suppressed_recovery:{recovery.id}", value="1"))
+                        session.commit()
                         continue
                     key = (event.kind, event.subject)
                     started = self._down_since.setdefault(key, now)
@@ -223,6 +239,9 @@ class AlertDispatcher:
                         break
                     self._down_since.pop(key, None)
                 if len(self._sent_times) >= self.max_per_minute:
+                    if event.kind == 'reconcile.error' and (event.data or {}).get('error_kind') == 'revision_ahead':
+                        # Keep the durable cursor behind this event until delivered.
+                        break
                     if not self._overflow:
                         self._overflow_since = now
                     self._overflow.append(event.kind)
@@ -241,7 +260,8 @@ class AlertDispatcher:
                 state.value = str(event.id)
                 self._pending -= 1
                 session.commit()
-            if self._overflow and now - self._overflow_since >= 60:
+            if (self._overflow and now - self._overflow_since >= 60
+                    and now >= self._retry_at and len(self._sent_times) < self.max_per_minute):
                 kinds = ", ".join(sorted(set(self._overflow)))
                 if await self._deliver(f"{len(self._overflow)} more alerts suppressed (kinds: {kinds})"):
                     self._overflow.clear()

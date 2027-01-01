@@ -16,6 +16,7 @@ type bindTestProcess struct {
 	once sync.Once
 }
 
+func (p *bindTestProcess) PID() int               { return os.Getpid() }
 func (p *bindTestProcess) Wait() error            { <-p.done; return nil }
 func (p *bindTestProcess) Signal(os.Signal) error { p.once.Do(func() { close(p.done) }); return nil }
 func (p *bindTestProcess) Kill() error            { return p.Signal(os.Interrupt) }

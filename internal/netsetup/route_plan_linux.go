@@ -91,6 +91,10 @@ func planRouting(s routingSnapshot, spec RouteSpec, ensure bool, inventory *veri
 			}
 		}
 		expected := netlink.Route{LinkIndex: r.LinkIndex, Dst: r.Dst, Gw: r.Gw, Table: s.Table, Family: r.Family, Protocol: unix.RTPROT_BOOT, Type: unix.RTN_UNICAST}
+		// Linux assigns the default IPv6 route metric when none is specified.
+		if r.Family == unix.AF_INET6 && r.Priority == 1024 {
+			expected.Priority = 1024
+		}
 		if r.LinkIndex <= 0 || (r.Family != unix.AF_INET && r.Family != unix.AF_INET6) || gateway.Is4() != (r.Family == unix.AF_INET) || !reflect.DeepEqual(r, expected) || families[r.Family] {
 			return routingPlan{}, fmt.Errorf("unsupported or ambiguous route in table %d", s.Table)
 		}
@@ -178,8 +182,8 @@ func planRouting(s routingSnapshot, spec RouteSpec, ensure bool, inventory *veri
 			plan.Changes = append(plan.Changes, routingChange{Kind: "add_rule", Rule: rule})
 		}
 	}
-	if desired == nil {
-		for _, route := range routes {
+	for _, route := range routes {
+		if desired == nil || route.Family != desired.Family {
 			route.Kind = "delete_route"
 			plan.Changes = append(plan.Changes, route)
 		}

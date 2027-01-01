@@ -72,19 +72,23 @@ class AgentClient:
             return PutResult(True, 204, state.get("revision"))
         reasons = []
         message = "agent request failed"
+        stale = False
         if response.status_code == 409:
             try:
                 payload = response.json()
-                reasons = payload.get("reasons", []) or []
+                if isinstance(payload, dict):
+                    reasons = payload.get("reasons", []) or []
+                    error = payload.get("error")
+                    stale = isinstance(error, str) and "stale revision" in error.lower()
             except ValueError:
-                pass
+                stale = response.text.strip().lower() == "stale revision"
         elif response.status_code == 401:
             message = "unauthorized"
         elif response.status_code == 422:
             message = "invalid state"
         elif response.status_code == 504:
             message = "agent apply timed out"
-        kind = {401: ErrorKind.UNAUTHORIZED, 409: ErrorKind.DANGEROUS if reasons else ErrorKind.STALE_REVISION,
+        kind = {401: ErrorKind.UNAUTHORIZED, 409: ErrorKind.STALE_REVISION if stale and not reasons else ErrorKind.DANGEROUS,
                 422: ErrorKind.INVALID, 504: ErrorKind.TIMEOUT}.get(response.status_code, ErrorKind.OTHER)
         return PutResult(False, response.status_code, error_kind=kind, reasons=reasons, message=message)
 

@@ -1,7 +1,6 @@
 package manager
 
 import (
-	"fmt"
 	"log/slog"
 	"net/netip"
 	"sort"
@@ -114,7 +113,7 @@ func (m *Manager) planRouting(v state.State, processes []daemon.ProcessSnapshot,
 	return result
 }
 
-func (m *Manager) checkedBootRouter() bool {
+func (m *Manager) checkedRouter() bool {
 	router, ok := m.Router.(netsetup.Router)
 	if !ok {
 		return false
@@ -124,13 +123,13 @@ func (m *Manager) checkedBootRouter() bool {
 }
 
 func (m *Manager) removeRouting(name string) error {
-	if m.bootRouting && m.checkedBootRouter() {
-		return m.executeBootRouting(netsetup.RouteSpec{Name: name}, false)
+	if m.checkedRouter() {
+		return m.executeCheckedRouting(netsetup.RouteSpec{Name: name}, false)
 	}
 	return m.Router.Remove(name)
 }
 
-func (m *Manager) applyBootRouting(in state.Interface) error {
+func (m *Manager) applyCheckedRouting(in state.Interface) error {
 	spec := netsetup.RouteSpec{Name: in.Name}
 	ensure := in.Mode != "client"
 	if ensure {
@@ -140,18 +139,15 @@ func (m *Manager) applyBootRouting(in state.Interface) error {
 		}
 		spec.ClientSubnet, spec.EgressIface, spec.SNATIP, spec.Gateway = prefix.Masked().String(), in.EgressInterface, in.SNATIP, in.EgressGateway
 	}
-	return m.executeBootRouting(spec, ensure)
+	return m.executeCheckedRouting(spec, ensure)
 }
 
-func (m *Manager) executeBootRouting(spec netsetup.RouteSpec, ensure bool) error {
-	if ensure && spec.SNATIP != "" && spec.EgressIface == "" {
-		return fmt.Errorf("boot routing requires explicit egress interface")
-	}
+func (m *Manager) executeCheckedRouting(spec netsetup.RouteSpec, ensure bool) error {
 	observation, err := netsetup.ObserveRouting(spec, ensure)
 	if err != nil {
 		return err
 	}
-	plan, err := m.routingReservations.Compile(observation, spec, ensure)
+	plan, err := m.routingReservations.CompileOrdinary(observation, spec, ensure)
 	if err != nil {
 		return err
 	}

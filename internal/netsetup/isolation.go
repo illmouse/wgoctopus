@@ -22,6 +22,32 @@ func (f IPTables) OwnedInterfaces() ([]string, error) {
 	for _, s := range specs {
 		names = append(names, s.Name)
 	}
+	out, code, err := f.run("-t", "filter", "-S")
+	if err != nil {
+		return nil, fmt.Errorf("filter inventory: %w", err)
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("filter inventory failed (%d): %s", code, out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		rule, err := splitRule(line)
+		if err != nil {
+			return nil, fmt.Errorf("filter inventory: %w", err)
+		}
+		if len(rule) < 2 || rule[0] != "-A" || rule[1] != "WGOCT_FWD" {
+			continue
+		}
+		for i := 2; i+1 < len(rule); i++ {
+			if rule[i] != "--comment" || !strings.HasPrefix(rule[i+1], "wgoct:") {
+				continue
+			}
+			name := strings.TrimPrefix(rule[i+1], "wgoct:")
+			if err := validateIface(name); err != nil {
+				return nil, fmt.Errorf("filter inventory: %w", err)
+			}
+			names = append(names, name)
+		}
+	}
 	return names, nil
 }
 
@@ -36,9 +62,21 @@ func (f IPTables) ownedSpecs() ([]FirewallSpec, error) {
 			return nil, err
 		}
 		if code != 0 {
-			// A missing chain is normal only when the table itself remains readable.
-			if err := f.checked(append(table.args, "-S")...); err != nil {
-				return nil, err
+			listing, listCode, listErr := f.run(append(append([]string(nil), table.args...), "-S")...)
+			if listErr != nil {
+				return nil, fmt.Errorf("listing table for %s: %w", table.chain, listErr)
+			}
+			if listCode != 0 {
+				return nil, fmt.Errorf("listing table for %s failed (%d): %s", table.chain, listCode, listing)
+			}
+			for _, line := range strings.Split(listing, "\n") {
+				fields, parseErr := splitRule(line)
+				if parseErr != nil {
+					return nil, parseErr
+				}
+				if len(fields) >= 2 && (fields[0] == "-N" || fields[0] == "-P" || fields[0] == "-A") && fields[1] == table.chain {
+					return nil, fmt.Errorf("listing chain %s failed (%d): %s", table.chain, code, out)
+				}
 			}
 			continue
 		}

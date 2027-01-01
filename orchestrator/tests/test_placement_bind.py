@@ -2,13 +2,15 @@ import pytest
 from sqlalchemy import select
 
 from wgoctopus_orch import service
-from wgoctopus_orch.models import Event, NodeObserved, NodeRevision, Placement
+from wgoctopus_orch.models import Event, NodeRevision, Placement
 from wgoctopus_orch.renderer import HopBindUnconfirmed, render_node_state
-from wgoctopus_orch.push import _record_bind_ack
+from bind_fixture import push_in_sync
 from wgoctopus_orch.revision_history import current_state
+from test_verified_bind_ack import Transport, response
 
 
-def test_bind_changes_hop_and_is_transactional(session, crypto):
+@pytest.mark.asyncio
+async def test_bind_changes_hop_and_is_transactional(session, crypto):
     hop = service.create_node(session, 'hop', '192.0.2.1', 'root', kind='hop',
                               hop_ip='192.0.2.1', wan_interface='eth0', crypto=crypto)
     node = service.create_node(session, 'node', '192.0.2.10', 'root', crypto=crypto,
@@ -23,7 +25,7 @@ def test_bind_changes_hop_and_is_transactional(session, crypto):
     after = [session.get(NodeRevision, n.id).desired_revision for n in (node, hop)]
     assert after == [before[0] + 1, before[1]]
     state = current_state(session, node.id, crypto)
-    _record_bind_ack(session, node, session.get(NodeObserved, node.id), state['revision'], 'agent-checksum', state, crypto, runtime_verified=True)
+    await push_in_sync(session, node.id, transport=Transport([response(state)]), crypto=crypto)
     assert render_node_state(session, hop.id, crypto)['hop']['routes'][0]['backend_ip'] == '192.0.2.11'
     assert not service.set_placement_bind(session, instance.id, node.id, '192.0.2.11', crypto)
     with pytest.raises(ValueError):

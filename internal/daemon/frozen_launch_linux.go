@@ -53,35 +53,36 @@ func (s *Supervisor) LaunchFrozenBound(ctx context.Context, name, bindIP string)
 		return LaunchReceipt{}, errors.New("socket absence unavailable")
 	}
 	delete(s.stoppedNames, name)
-	e := &entry{bindIP: bindIP}
+	e := &entry{bindIP: bindIP, startPending: make(chan struct{})}
 	s.items[name] = e
 	s.mu.Unlock()
-	if _, err := s.launch(name, e); err != nil {
-		s.mu.Lock()
-		if s.items[name] == e {
-			delete(s.items, name)
+	pending := true
+	defer func() {
+		if pending {
+			s.finishStart(name, e)
 		}
-		s.mu.Unlock()
+	}()
+	launch, err := s.launch(name, e)
+	if err != nil {
 		return LaunchReceipt{}, err
 	}
-	s.mu.Lock()
-	launched := e.process
-	s.mu.Unlock()
-	// Stop removes sockets by name and could remove a replacement.
+	s.finishStart(name, e)
+	pending = false
+	return s.finishFrozenLaunch(ctx, name, e, launch)
+}
+
+func (s *Supervisor) finishFrozenLaunch(ctx context.Context, name string, e *entry, launch processLaunch) (LaunchReceipt, error) {
+	// Preserve any launch effects for recovery, without touching a successor.
 	fail := func(err error) (LaunchReceipt, error) {
 		s.mu.Lock()
-		if s.items[name] == e {
-			if e.cancel != nil {
-				e.cancel()
-			}
-			if e.process != nil {
-				_ = e.process.Kill()
-			}
+		if s.ownsLaunchLocked(name, e, launch.generation) && e.stopDone == nil {
+			e.cancel()
+			_ = launch.process.Kill()
 		}
 		s.mu.Unlock()
 		return LaunchReceipt{}, err
 	}
-	if err := s.waitSocket(ctx, name); err != nil {
+	if _, err := s.waitSocket(ctx, name, launch); err != nil {
 		return fail(err)
 	}
 	snapshots, err := s.Snapshot()
@@ -97,8 +98,8 @@ func (s *Supervisor) LaunchFrozenBound(ctx context.Context, name, bindIP string)
 	}
 	s.mu.Lock()
 	var index int
-	if s.items[name] == e && e.process == launched {
-		if p, ok := e.process.(*execProcess); ok {
+	if s.ownsLaunchLocked(name, e, launch.generation) {
+		if p, ok := launch.process.(*execProcess); ok {
 			index = p.ownedIndex
 		}
 	}
@@ -115,10 +116,11 @@ func (s *Supervisor) LaunchFrozenBound(ctx context.Context, name, bindIP string)
 		return fail(err)
 	}
 	s.mu.Lock()
-	if s.items[name] != e || e.process != launched {
+	if !s.ownsLaunchLocked(name, e, launch.generation) || e.stopDone != nil {
 		s.mu.Unlock()
 		return fail(errors.New("launch process changed before readiness"))
 	}
+	e.socket = socket
 	e.ready = true
 	s.mu.Unlock()
 	return receipt, nil

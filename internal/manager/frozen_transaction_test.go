@@ -45,6 +45,7 @@ exit 0
 			}
 			t.Setenv("ACTION", action)
 			m := &Manager{Store: FileStore{Store: store.Store{Dir: dir}}, Firewall: firewall, runtimeVerified: true, applyVerified: true}
+			m.mutationUncertain = true
 			desired := state.State{Revision: 7}
 			persisted, err := m.Store.(FileStore).snapshot()
 			if err != nil {
@@ -65,7 +66,7 @@ exit 0
 				if err != nil || saved.Checksum() != desired.Checksum() {
 					t.Fatalf("saved state: %v", err)
 				}
-				if !m.applyVerified || !m.runtimeVerified {
+				if !m.applyVerified || !m.runtimeVerified || !m.TryKeep(func() {}) {
 					t.Fatal("success did not publish verification")
 				}
 			} else {
@@ -84,10 +85,7 @@ exit 0
 				if !m.frozenPartial {
 					t.Fatal("failure did not latch uncertainty")
 				}
-				if action == "collision" && (!m.applyVerified || !m.runtimeVerified) {
-					t.Fatal("marker failure changed verification")
-				}
-				if action != "collision" && (m.applyVerified || m.runtimeVerified) {
+				if m.applyVerified || m.runtimeVerified {
 					t.Fatal("uncertain failure retained verification")
 				}
 			}

@@ -264,6 +264,7 @@ class NodeObserved(Base):
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     applied_revision: Mapped[int | None] = mapped_column(Integer)
     applied_checksum: Mapped[str | None] = mapped_column(String(64))
+    quarantine_node_revision: Mapped[int | None] = mapped_column(BigInteger)
     bind_ack_revision: Mapped[int | None] = mapped_column(Integer)
     bind_ack_history_id: Mapped[int | None] = mapped_column(ForeignKey("node_revision_history.id", ondelete="SET NULL"))
     bind_ack_history_checksum: Mapped[str | None] = mapped_column(String(64))

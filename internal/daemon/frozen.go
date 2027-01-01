@@ -33,7 +33,7 @@ func (s *Supervisor) ExecuteFrozen(expected ProcessSnapshot, remove bool) error 
 	}
 	s.mu.Lock()
 	e := s.items[expected.Name]
-	if e == nil {
+	if e == nil || e.stopDone != nil || e.waitErr != nil {
 		s.mu.Unlock()
 		return errors.New("stale daemon entry")
 	}
@@ -82,7 +82,7 @@ func (s *Supervisor) ExecuteFrozen(expected ProcessSnapshot, remove bool) error 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.items[expected.Name] != e || e.process != nil {
+	if s.items[expected.Name] != e || e.process != nil || e.stopDone != nil {
 		return errors.New("daemon entry changed while stopping")
 	}
 	if info != nil {

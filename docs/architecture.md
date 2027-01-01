@@ -23,11 +23,11 @@ The agent accepts `--apply-timeout` (default `60s`) to bound how long its manage
 
 On shutdown, the agent stops managed daemons but leaves its owned iptables rules in place. This avoids unnecessary firewall changes during process shutdown; the next boot idempotently reconciles rules to the persisted desired state.
 - **Management:** over SSH, not a management WireGuard. The orchestrator pushes to agents through an SSH tunnel (`push`), or agents dial in and reverse-forward their API (`pull`). Management connectivity establishes node liveness only, not client-path health.
-- **Hop:** UDP DNAT forwarder implemented in the agent (`internal/hop`, `--hop-enabled`). The orchestrator selects a backend; switching requires conntrack cleanup.
+- **Hop:** UDP DNAT forwarder implemented in the agent (`internal/hop`, `--hop-enabled`). The orchestrator selects a backend; genuinely new UDP flows use the applied DNAT rule.
 
 ### Hop mode
 
-**Implemented.** The agent-owned nat chains are `WGOCT_HOP_DNAT` and `WGOCT_HOP_SNAT`; the filter chain is `WGOCT_HOP_FWD`. Rules are tagged `wgoct:hop:<listen_port>`. Backend switch rewrites the DNAT rule and flushes conntrack entries for that listen port. Conntrack entries for added, changed and removed ports are flushed after the rules are applied, because flows created while the route was absent bypass NAT. Hop support is opt-in with `--hop-enabled`. IPv4 forwarding must already be enabled and the hop IP assigned to its WAN interface; the agent does not modify either. Changing `backend_ip` is normal failover and is not dangerous.
+**Implemented.** The agent-owned nat chains are `WGOCT_HOP_DNAT` and `WGOCT_HOP_SNAT`; the filter chain is `WGOCT_HOP_FWD`. Rules are tagged `wgoct:hop:<listen_port>`. A backend switch rewrites DNAT and forwarding rules but does not flush conntrack: matching a tuple cannot prove flow ownership. After applying the rules, genuinely new UDP flows can use the new backend. Existing flows, including flows created while the route was absent, may retain old NAT mappings until conntrack expires; an existing stream may be interrupted, and fast migration of old flows is not guaranteed. Other firewall rules, routing and backend availability also affect delivery. Hop support is opt-in with `--hop-enabled`. IPv4 forwarding must already be enabled and the hop IP assigned to its WAN interface; the agent does not modify either. Changing `backend_ip` is normal failover, but may interrupt existing streams.
 
 Hop nodes use the same orchestrator push/reconcile path and `/v1/state` agent contract as AWG nodes, with empty `interfaces` and a `hop` section. Start their agent with `--hop-enabled`.
 
@@ -111,7 +111,7 @@ If an agent already holds the desired revision but the orchestrator has no match
 | Orchestrator unavailable | Existing data plane continues on last applied state; peer edits and automatic failover stop. | Agent retains persisted state; reconcile when control plane returns. |
 | Agent or AWG daemon exits | That node's interfaces become unavailable. | Agent restarts the daemon; orchestrator detects loss through health checks and failover may switch instances. |
 | Management tunnel unavailable | Node cannot be managed or confirmed live over the management path. | Does not itself prove client traffic is broken; investigate separately. |
-| Hop backend failure | Client traffic through that hop fails. | The probe detects the failure; failover switches the backend and flushes conntrack. |
+| Hop backend failure | Client traffic through that hop fails. | The probe detects the failure; failover may switch the backend. Existing flows may remain mapped to the failed backend and be interrupted. |
 | Orchestrator store lost | Central desired state is lost. | Back up the orchestrator store and its master key separately; see [backup-restore.md](backup-restore.md). |
 | Obfuscation S/H parameters changed | Existing client compatibility is broken. | Treat as a dangerous change and require explicit acknowledgement. |
 

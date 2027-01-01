@@ -37,7 +37,7 @@ func TestRuntimeVerifiedWhileBootLoadBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, revision, verified = m.StateSnapshot()
-	if !verified || revision != 42 || store.saves != 1 {
+	if !verified || revision != 42 || store.saves != 0 {
 		t.Fatalf("completed boot: %d %v saves=%d", revision, verified, store.saves)
 	}
 }

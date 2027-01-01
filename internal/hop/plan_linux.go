@@ -33,6 +33,11 @@ type planChain struct{ table, name, hook string }
 var planChains = []planChain{{"nat", dnatChain, "PREROUTING"}, {"nat", snatChain, "POSTROUTING"}, {"filter", fwdChain, "FORWARD"}}
 
 func PlanSnapshot(s Snapshot, h *state.Hop) (Plan, error) {
+	return planSnapshot(s, h, nil)
+}
+
+func planSnapshot(s Snapshot, h *state.Hop, result *Result) (Plan, error) {
+	ordinary := result != nil
 	var plan Plan
 	tables := map[string]netsetup.FirewallTable{"nat": s.IPv4NAT, "filter": s.IPv4Filter}
 	if h != nil {
@@ -84,7 +89,7 @@ func PlanSnapshot(s Snapshot, h *state.Hop) (Plan, error) {
 				}
 				for i := 2; i < len(fields); i++ {
 					if fields[i] == c.name {
-						if chain != c.hook || i != len(fields)-1 || i < 3 || fields[i-1] != "-j" || !knownPlanJump(c, fields[2:]) {
+						if chain != c.hook || i != len(fields)-1 || i < 3 || fields[i-1] != "-j" || !knownPlanJump(c, observedHopSpec(fields[2:], ordinary)) {
 							return Plan{}, fmt.Errorf("ambiguous reference to %s", c.name)
 						}
 						hooks[c.name] = append(hooks[c.name], append([]string(nil), fields[2:]...))
@@ -94,7 +99,7 @@ func PlanSnapshot(s Snapshot, h *state.Hop) (Plan, error) {
 		}
 		for _, fields := range t.Chains[c.name] {
 			spec := append([]string(nil), fields[2:]...)
-			port, ok := ownedPlanRule(c, spec)
+			port, ok := ownedPlanRule(c, observedHopSpec(spec, ordinary))
 			if !ok {
 				return Plan{}, fmt.Errorf("unsupported rule in %s", c.name)
 			}
@@ -121,7 +126,7 @@ func PlanSnapshot(s Snapshot, h *state.Hop) (Plan, error) {
 		}
 		seen := false
 		for _, spec := range hooks[c.name] {
-			if desired != nil && equalPlanSpec(spec, desired) {
+			if desired != nil && equalPlanSpec(observedHopSpec(spec, ordinary), desired) {
 				if !seen {
 					seen = true
 					continue
@@ -147,10 +152,33 @@ func PlanSnapshot(s Snapshot, h *state.Hop) (Plan, error) {
 	sort.Ints(ordered)
 	for _, p := range ordered {
 		if h == nil {
+			if ordinary {
+				result.RemovedRoutes = append(result.RemovedRoutes, p)
+			}
+			for _, r := range old[p] {
+				emit(r.del()...)
+			}
 			continue
 		}
-		if equalPlanRules(old[p], wanted[p]) {
+		compare := old[p]
+		if ordinary {
+			compare = make([]rule, 0, len(old[p]))
+			for _, r := range old[p] {
+				compare = append(compare, rule{r.table, r.chain, observedHopSpec(r.spec, true)})
+			}
+		}
+		if equalPlanRules(compare, wanted[p]) {
 			continue
+		}
+		if ordinary {
+			switch {
+			case len(old[p]) == 0:
+				result.AddedRoutes = append(result.AddedRoutes, p)
+			case len(wanted[p]) == 0:
+				result.RemovedRoutes = append(result.RemovedRoutes, p)
+			default:
+				result.ChangedRoutes = append(result.ChangedRoutes, p)
+			}
 		}
 		for _, r := range wanted[p] {
 			emit(r.add()...)
@@ -178,7 +206,7 @@ func PlanSnapshot(s Snapshot, h *state.Hop) (Plan, error) {
 	if h == nil {
 		for _, c := range planChains {
 			if _, ok := tables[c.table].Chains[c.name]; ok {
-				emit("-t", c.table, "-F", c.name)
+				// Delete only an empty, unreferenced chain.
 				emit("-t", c.table, "-X", c.name)
 			}
 		}

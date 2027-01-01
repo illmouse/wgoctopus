@@ -4,13 +4,38 @@ import copy
 import hashlib
 import json
 import secrets
+import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from .models import Event, Node
+from .models import Event, Node, NodeObserved
+from .node_writer import node_writer
+from .reconciler import invalidate_bind_acks
 from .revision_history import checksum_state, current_state
+
+
+EXECUTION_DEADLINE_SECONDS = 60
+
+
+@asynccontextmanager
+async def _deadline_transport(manager, deadline):
+    # Cleanup has its own cancellation if the request used the deadline.
+    async with asyncio.timeout_at(deadline):
+        connection = await manager.__aenter__()
+    try:
+        yield connection
+    except BaseException:
+        exc = sys.exc_info()
+        async with asyncio.timeout_at(deadline):
+            suppressed = await manager.__aexit__(*exc)
+        if not suppressed:
+            raise
+    else:
+        async with asyncio.timeout_at(deadline):
+            await manager.__aexit__(None, None, None)
 
 
 class ReviewRefused(ValueError):
@@ -70,6 +95,9 @@ def check_node(session, node_id, expected_address, checksum, revision, crypto):
     node = session.get(Node, node_id)
     if node is None or not node.enabled or node.pinned or address(node) != expected_address:
         raise ReviewRefused('node changed')
+    observed = session.get(NodeObserved, node_id)
+    if observed is not None and observed.quarantine_node_revision is not None:
+        raise ReviewRefused('node revision quarantined')
     desired = current_state(session, node_id, crypto)
     if desired['revision'] != revision or checksum_state(desired) != checksum:
         raise ReviewRefused('desired state changed')
@@ -121,34 +149,37 @@ async def preview(session, node_id, actor, transport, crypto, store):
             return {'review_token': ticket, 'plan_digest': digest, 'plan': plan, 'connection': json.loads(identity), 'expires_in': ttl}
 
 
-async def execute(session, node_id, actor, token, plan_digest, transport_factory, crypto, store):
+async def execute(session, node_id, actor, token, plan_digest, transport_factory, crypto, store, *, session_factory=None):
     # Consume and validate local bindings before opening SSH. All failures burn it.
     record = store.consume(token, str(actor), node_id)
-    async with store.node_lock(node_id):
+    async with node_writer(session_factory or session.get_bind(), node_id):
         if record.expires <= time.monotonic() or not secrets.compare_digest(hashlib.sha256(record.plan_json.encode()).hexdigest(), plan_digest):
             raise ReviewRefused('expired review or changed plan digest')
         node = check_node(session, node_id, record.address, record.desired_checksum, record.desired_revision, crypto)
         plan = json.loads(record.plan_json)
         data = {'actor': str(actor), 'revision': plan['desired_revision'],
                 'plan_digest': hashlib.sha256(record.plan_json.encode()).hexdigest()}
+        invalidate_bind_acks(session, node_id)
         session.add(Event(kind='reconcile.review_execution_started', subject=str(node_id), data=data))
         session.commit()
         request_started = False
+        deadline = asyncio.get_running_loop().time() + EXECUTION_DEADLINE_SECONDS
         try:
-            async with transport_factory(node).open(node) as connection:
-                check_connection(connection, record.receipt, record.identity_json)
-                check_node(session, node_id, record.address, record.desired_checksum, record.desired_revision, crypto)
-                if record.expires <= time.monotonic():
-                    raise ReviewRefused('review expired')
-                request_started = True
-                response = await connection.request('POST', '/v1/reviewed-execute', json={'plan_id': plan['plan_id']}, timeout=60)
-                if response.status_code == 409 and response.text == 'stale or unavailable plan; do not retry\n':
-                    raise ReviewRefused('agent refused stale plan')
-                response.raise_for_status()
-                try:
+            async with _deadline_transport(transport_factory(node).open(node), deadline) as connection:
+                async with asyncio.timeout_at(deadline):
                     check_connection(connection, record.receipt, record.identity_json)
-                except ReviewRefused as exc:
-                    raise RuntimeError('connection changed after execution') from exc
+                    check_node(session, node_id, record.address, record.desired_checksum, record.desired_revision, crypto)
+                    if record.expires <= time.monotonic():
+                        raise ReviewRefused('review expired')
+                    request_started = True
+                    response = await connection.request('POST', '/v1/reviewed-execute', json={'plan_id': plan['plan_id']}, timeout=60)
+                    if response.status_code == 409 and response.text == 'stale or unavailable plan; do not retry\n':
+                        raise ReviewRefused('agent refused stale plan')
+                    response.raise_for_status()
+                    try:
+                        check_connection(connection, record.receipt, record.identity_json)
+                    except ReviewRefused as exc:
+                        raise RuntimeError('connection changed after execution') from exc
         except ReviewRefused:
             raise
         except Exception:

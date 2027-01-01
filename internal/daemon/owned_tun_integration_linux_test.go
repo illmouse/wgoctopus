@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -114,6 +115,10 @@ func fakeOwnedDaemon(path string) {
 	req, err := unix.NewIfreq("")
 	if err != nil || unix.IoctlIfreq(3, unix.TUNGETIFF, req) != nil || req.Name() != "wgotest0" {
 		os.Exit(2)
+	}
+	// AWG initializes the inherited TUN before publishing UAPI.
+	if err := exec.Command("ip", "link", "set", "dev", req.Name(), "mtu", "1420").Run(); err != nil {
+		os.Exit(4)
 	}
 	listener, err := net.Listen("unix", path)
 	if err != nil {

@@ -4,9 +4,10 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, text
-
+from bind_fixture import push_in_sync
 from test_bind_ack_guard import setup_route
 from test_verified_bind_ack import Transport, response
+
 from wgoctopus_orch import service
 from wgoctopus_orch.models import NodeObserved
 from wgoctopus_orch.push import PushStatus, push_node
@@ -67,7 +68,7 @@ def test_populated_0033_upgrade_preserves_bind_and_observations(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_mixed_agent_upgrade_keeps_legacy_route_but_blocks_unverified_bind(session, crypto):
+async def test_mixed_agent_upgrade_keeps_legacy_route_but_blocks_unapproved_bind(session, crypto):
     hop, node, instance = setup_route(session, crypto)
     unbound = current_state(session, node.id, crypto)
     old = response({'revision': 0, 'interfaces': []})
@@ -90,7 +91,7 @@ async def test_mixed_agent_upgrade_keeps_legacy_route_but_blocks_unverified_bind
     with pytest.raises(HopBindUnconfirmed):
         render_node_state(session, hop.id, crypto)
 
-    outcome = await push_node(session, node.id, transport=Transport([response(bound)]), crypto=crypto)
+    outcome = await push_in_sync(session, node.id, transport=Transport([response(bound)]), crypto=crypto)
     assert outcome.status in (PushStatus.OK, PushStatus.UP_TO_DATE)
     assert session.get(NodeObserved, node.id).bind_ack_revision == bound['revision']
     assert render_node_state(session, hop.id, crypto)['hop']['routes'][0]['backend_ip'] == '192.0.2.11'
@@ -98,7 +99,7 @@ async def test_mixed_agent_upgrade_keeps_legacy_route_but_blocks_unverified_bind
 
 @pytest.mark.asyncio
 async def test_old_agent_rejecting_bind_keeps_hop_blocked(session, crypto):
-    hop, node, instance = setup_route(session, crypto, bind_ip='192.0.2.11')
+    hop, node, _ = setup_route(session, crypto, bind_ip='192.0.2.11')
     old = response({'revision': 0, 'interfaces': []})
     del old[1]['runtime_verified']
     result = await push_node(session, node.id, transport=Transport([old]), crypto=crypto)
@@ -128,3 +129,23 @@ def test_handoff_upgrade_preserves_existing_records(tmp_path):
             assert conn.execute(text('PRAGMA foreign_key_check')).all() == []
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_legacy_put_and_same_revision_confirm_without_runtime_evidence(session, crypto):
+    _, node, _ = setup_route(session, crypto)
+    desired = current_state(session, node.id, crypto)
+    old = response({'revision': 0, 'interfaces': []})
+    legacy_applied = response(desired)
+    del old[1]['runtime_verified']
+    del legacy_applied[1]['runtime_verified']
+    transport = Transport([old, (204, None)])
+    assert (await push_node(session, node.id, transport=transport, crypto=crypto)).status == PushStatus.OK
+    observed = session.get(NodeObserved, node.id)
+    assert observed.applied_revision == desired['revision']
+    assert observed.bind_ack_revision == desired['revision']
+    for observation in (legacy_applied, response(desired, runtime_verified=False)):
+        transport = Transport([observation])
+        assert (await push_node(session, node.id, transport=transport, crypto=crypto)).status == PushStatus.UP_TO_DATE
+        assert observed.applied_revision == desired['revision']
+        assert observed.bind_ack_revision == desired['revision']

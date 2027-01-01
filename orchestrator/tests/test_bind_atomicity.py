@@ -2,10 +2,11 @@ import pytest
 from sqlalchemy import select
 
 from wgoctopus_orch import service
-from wgoctopus_orch.models import Event, NodeObserved, NodeRevision, Placement
-from wgoctopus_orch.push import _record_bind_ack
+from wgoctopus_orch.models import Event, NodeRevision, Placement
+from bind_fixture import push_in_sync
 from wgoctopus_orch.renderer import HopBindUnconfirmed, render_node_state
 from wgoctopus_orch.revision_history import current_state
+from test_verified_bind_ack import Transport, response
 
 
 @pytest.mark.parametrize('address', ['127.0.0.1', '192.0.2.99'])
@@ -34,7 +35,8 @@ def test_api_invalid_create_is_atomic(tmp_path, crypto, monkeypatch, address):
     engine.dispose()
 
 
-def test_hop_validation_uses_bind(session, crypto):
+@pytest.mark.asyncio
+async def test_hop_validation_uses_bind(session, crypto):
     hop = service.create_node(session, 'hop', '192.0.2.1', 'root', kind='hop', hop_ip='192.0.2.1', wan_interface='eth0', crypto=crypto)
     node = service.create_node(session, 'node', 'example.invalid', 'root', addresses=['192.0.2.11', '192.0.2.1'], crypto=crypto)
     instance = service.create_instance(session, 'wg0', 12000, '10.0.0.1/24', crypto=crypto)
@@ -43,7 +45,7 @@ def test_hop_validation_uses_bind(session, crypto):
     with pytest.raises(HopBindUnconfirmed):
         render_node_state(session, hop.id, crypto)
     state = current_state(session, node.id, crypto)
-    _record_bind_ack(session, node, session.get(NodeObserved, node.id), state['revision'], 'agent', state, crypto, runtime_verified=True)
+    await push_in_sync(session, node.id, transport=Transport([response(state)]), crypto=crypto)
     assert render_node_state(session, hop.id, crypto)['hop']['routes'][0]['backend_ip'] == '192.0.2.11'
     revisions = [session.get(NodeRevision, n.id).desired_revision for n in (node, hop)]
     events = len(session.scalars(select(Event)).all())

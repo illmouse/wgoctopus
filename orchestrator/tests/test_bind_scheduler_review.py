@@ -7,6 +7,7 @@ import httpx
 import pytest
 from sqlalchemy.orm import sessionmaker
 
+from bind_fixture import push_in_sync
 from test_bind_ack_guard import setup_route
 from test_verified_bind_ack import Transport, response
 from wgoctopus_orch import service
@@ -32,7 +33,7 @@ async def test_run_loop_delivers_hop_after_backend_ack(session, crypto):
     async def push(ident):
         with factory() as db:
             if ident == backend.id:
-                await push_node(db, ident, transport=Transport([response(backend_state)]), crypto=crypto)
+                result = await push_in_sync(db, ident, transport=Transport([response(backend_state)]), crypto=crypto)
             elif ident == hop.id:
                 state = current_state(db, ident, crypto)
                 class HopTransport(Transport):
@@ -41,10 +42,11 @@ async def test_run_loop_delivers_hop_after_backend_ack(session, crypto):
                             deliveries.append(copy.deepcopy(kwargs['json']))
                         return await super().request(method, path, **kwargs)
 
-                await push_node(db, ident, transport=HopTransport([response(old_hop), (204, None), response(state)]), crypto=crypto)
+                result = await push_node(db, ident, transport=HopTransport([response(old_hop), (204, None), response(state)]), crypto=crypto)
                 if state['revision'] > old_hop['revision']:
                     stop.set()
             db.commit()
+            return result
 
     reconciler._one = push
     await asyncio.wait_for(reconciler.run(stop), timeout=3)
@@ -53,7 +55,7 @@ async def test_run_loop_delivers_hop_after_backend_ack(session, crypto):
     assert deliveries[0]['hop']['routes'][0]['backend_ip'] == '192.0.2.11'
     with factory() as db:
         before = current_state(db, hop.id, crypto)
-    reconciler._publish_ready_hops()
+    reconciler._publish_ready_hops({backend.id})
     with factory() as db:
         assert current_state(db, hop.id, crypto) == before
 
@@ -83,7 +85,7 @@ async def test_backend_change_during_ack_does_not_authorize_old_state(session, c
         await push_node(ack_session, backend.id, transport=ChangeDuringGet(), crypto=crypto)
         ack_session.commit()
     reconciler = Reconciler(factory, lambda node: None, SimpleNamespace(), crypto=crypto)
-    reconciler._publish_ready_hops()
+    reconciler._publish_ready_hops({backend.id})
     with factory() as db:
         assert current_state(db, hop.id, crypto) == old_hop
 
@@ -93,7 +95,7 @@ async def test_backend_change_between_gate_and_publish(session, crypto, monkeypa
     hop, backend, instance = setup_route(session, crypto)
     service.set_placement_bind(session, instance.id, backend.id, '192.0.2.11', crypto)
     backend_state = current_state(session, backend.id, crypto)
-    await push_node(session, backend.id, transport=Transport([response(backend_state)]), crypto=crypto)
+    await push_in_sync(session, backend.id, transport=Transport([response(backend_state)]), crypto=crypto)
     session.commit()
     factory = sessionmaker(bind=session.get_bind())
     original = service._checksum
@@ -111,7 +113,7 @@ async def test_backend_change_between_gate_and_publish(session, crypto, monkeypa
 
     monkeypatch.setattr(service, '_checksum', change_after_gate)
     reconciler = Reconciler(factory, lambda node: None, SimpleNamespace(), crypto=crypto)
-    reconciler._retry_ready_hops()
+    reconciler._retry_ready_hops({backend.id})
     assert changed
     with factory() as db:
         published = current_state(db, hop.id, crypto)
@@ -126,7 +128,7 @@ async def test_multiple_hops_failure_rolls_back_without_losing_kick(session, cry
     service.create_hop_link(session, second.id, instance.id, crypto=crypto)
     service.set_placement_bind(session, instance.id, backend.id, '192.0.2.11', crypto)
     state = current_state(session, backend.id, crypto)
-    await push_node(session, backend.id, transport=Transport([response(state)]), crypto=crypto)
+    await push_in_sync(session, backend.id, transport=Transport([response(state)]), crypto=crypto)
     session.commit()
     factory = sessionmaker(bind=session.get_bind())
     with factory() as db:
@@ -142,7 +144,7 @@ async def test_multiple_hops_failure_rolls_back_without_losing_kick(session, cry
 
     monkeypatch.setattr(service, 'bump_revision', fail_second)
     reconciler = Reconciler(factory, lambda node: None, SimpleNamespace(), crypto=crypto)
-    reconciler._retry_ready_hops()
+    reconciler._retry_ready_hops({backend.id})
     assert len(calls) == 2
     with factory() as db:
         assert {ident: current_state(db, ident, crypto) for ident in before} == before
@@ -163,7 +165,7 @@ async def test_multiple_hops_failure_rolls_back_without_losing_kick(session, cry
         original_kick(ident, force=force)
 
     monkeypatch.setattr(reconciler, 'kick', check_committed_kick)
-    reconciler._retry_ready_hops()
+    reconciler._retry_ready_hops({backend.id})
     assert set(kicks) == {(hop.id, True), (second.id, True)}
     assert reconciler._kicks == {hop.id, second.id}
     assert reconciler._forced == {hop.id, second.id}

@@ -10,13 +10,14 @@ from datetime import UTC, datetime
 from enum import StrEnum
 
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from .agent_client import AgentClient
 from .agent_metrics import extract_peer_stats, parse_agent_metrics
 from .device_stats import mark_node_stats_stale, record_peer_scrape
 from .health import record_connectivity_event
 from .models import Event, HopLink, Instance, Node, NodeObserved, NodeRevision, Peer, Placement, Probe, now_utc
+from .node_writer import node_writer
 from .probe_status import ProbeState, ProbeStatusTracker
 from .push import PushOutcome, PushStatus, push_node
 from .renderer import HopBindUnconfirmed, probe_iface_name
@@ -65,6 +66,21 @@ class ProbeStatus:
     age_seconds: float | None
 
 
+def invalidate_bind_acks(session, node_id=None):
+    """Discard persisted bind evidence without changing revision quarantine."""
+    query = update(NodeObserved)
+    if node_id is not None:
+        query = query.where(NodeObserved.node_id == node_id)
+    session.execute(query.values(
+        bind_ack_revision=None, bind_ack_history_id=None,
+        bind_ack_history_checksum=None, bind_ack_agent_checksum=None, bind_ack_map=None,
+    ))
+    query = update(NodeObserved).where(NodeObserved.state == NodeState.IN_SYNC.value)
+    if node_id is not None:
+        query = query.where(NodeObserved.node_id == node_id)
+    session.execute(query.values(state=NodeState.DRIFT.value, state_changed_at=now_utc()))
+
+
 class Reconciler:
     def __init__(self, session_factory, transport_factory, settings, *, clock=time.monotonic,
                  sleep=asyncio.sleep, random_fn=random.random, crypto=None):
@@ -81,9 +97,8 @@ class Reconciler:
                             self._status[ident] = NodeStatus(state=NodeState(state))
         except (TypeError, AttributeError):
             pass
-        self._locks: dict[int, threading.Lock] = {}
-        self._locks_lock = threading.Lock()
         self._forced, self._kicks = set(), set()
+        self._failed_status_writes = set()
         self._outcomes = {}
         self._scrapes = {}
         self._loop = None
@@ -102,7 +117,8 @@ class Reconciler:
             self._forced.add(node_id)
         self._kick.set()
 
-    def _publish_ready_hops(self):
+    def _publish_ready_hops(self, fresh_backends):
+        from .renderer import active_placement
         # The placement marker survives restart, unlike an in-memory callback.
         from .service import bump_revision
 
@@ -115,7 +131,46 @@ class Reconciler:
                 select(HopLink.hop_id).join(Placement, Placement.instance_id == HopLink.instance_id)
                 .where(Placement.role == "active", Placement.bind_ack_required.is_(True)).distinct()
             ).all()
+            plans = {}
             for hop_id in hop_ids:
+                links = session.scalars(select(HopLink).where(HopLink.hop_id == hop_id))
+                active = [active_placement(session, link.instance_id) for link in links]
+                backends = {p.node_id for p in active
+                            if p is not None and (p.bind_ip is not None or p.bind_ack_required)}
+                if not backends.intersection(fresh_backends):
+                    continue
+                plans[hop_id] = backends
+            # Lock all involved revisions in a single global order.
+            lock_ids = set(plans) | set().union(*plans.values())
+            locked_ids = set()
+            for node_id in sorted(lock_ids):
+                locked = session.execute(update(NodeRevision).where(
+                    NodeRevision.node_id == node_id,
+                ).values(desired_revision=NodeRevision.desired_revision))
+                if locked.rowcount == 1:
+                    locked_ids.add(node_id)
+            for hop_id, backends in sorted(plans.items()):
+                links = session.scalars(select(HopLink).where(HopLink.hop_id == hop_id))
+                active = [active_placement(session, link.instance_id) for link in links]
+                current = {p.node_id for p in active
+                           if p is not None and (p.bind_ip is not None or p.bind_ack_required)}
+                if current != backends or hop_id not in locked_ids:
+                    continue
+                ready = True
+                for backend_id in sorted(backends):
+                    backend = session.get(Node, backend_id)
+                    ack = session.get(NodeObserved, backend_id)
+                    if (backend_id not in locked_ids or backend_id in self._failed_status_writes
+                            or backend is None or not backend.enabled
+                            or (backend_id not in fresh_backends
+                                and (ack is None or ack.state != NodeState.IN_SYNC.value))):
+                        ready = False
+                        break
+                if not ready:
+                    continue
+                observed = session.get(NodeObserved, hop_id)
+                if observed is not None and observed.quarantine_node_revision is not None:
+                    continue
                 try:
                     if bump_revision(session, hop_id, self.crypto, reason="placement.bind_acknowledged"):
                         published.append(hop_id)
@@ -125,15 +180,13 @@ class Reconciler:
         for hop_id in published:
             self.kick(hop_id, force=True)
 
-    def _retry_ready_hops(self):
+    def _retry_ready_hops(self, fresh_backends):
         try:
-            self._publish_ready_hops()
+            self._publish_ready_hops(fresh_backends)
         except Exception:  # Retry from durable placement state on the next pass.
             log.exception("Failed to publish ready hops")
 
     async def reconcile_once(self, node_ids=None):
-        if not self.observation_only:
-            self._retry_ready_hops()
         with self.session_factory() as session:
             query = select(Node.id)
             if node_ids is not None:
@@ -160,26 +213,44 @@ class Reconciler:
                 return ident, None
             self._forced.discard(ident)
             async with semaphore:
-                return ident, await self._one(ident)
+                try:
+                    return ident, await self._one(ident)
+                except Exception:  # A status transaction must not abort other nodes.
+                    log.exception("Reconcile transaction failed for node %s", ident)
+                    self._failed_status_writes.add(ident)
+                    previous = self._status.get(ident, NodeStatus())
+                    failures = previous.consecutive_failures + 1
+                    delay = min(5 * 2 ** (failures - 1), self.settings.reconcile_max_backoff)
+                    self._next[ident] = self.clock() + delay
+                    outcome = PushOutcome(PushStatus.FAILED, error="reconciliation failed")
+                    self._status[ident] = NodeStatus(state=NodeState.UNREACHABLE,
+                                                     consecutive_failures=failures,
+                                                     last_outcome=outcome)
+                    self._outcomes[outcome.status.value] = self._outcomes.get(outcome.status.value, 0) + 1
+                    return ident, outcome
 
         pairs = await asyncio.gather(*(run(i) for i in ids))
         if not self.observation_only:
-            self._retry_ready_hops()
+            self._failed_status_writes.difference_update(
+                i for i, outcome in pairs if outcome is not None
+                and outcome.status in {PushStatus.OK, PushStatus.UP_TO_DATE} and outcome.error is None
+            )
+            # A fresh success triggers publication; other ACKs must remain in sync.
+            self._retry_ready_hops({i for i, outcome in pairs if outcome is not None
+                                   and outcome.status in {PushStatus.OK, PushStatus.UP_TO_DATE}
+                                   and outcome.error is None})
         return {i: outcome for i, outcome in pairs if outcome is not None}
 
     async def _one(self, ident, allow_dangerous=False):
-        with self._locks_lock:
-            lock = self._locks.setdefault(ident, threading.Lock())
-        while not lock.acquire(blocking=False):
-            await asyncio.sleep(0.001)
-        try:
+        async with node_writer(self.session_factory, ident):
             return await self._push_one(ident, allow_dangerous)
-        finally:
-            lock.release()
 
     async def _push_one(self, ident, allow_dangerous=False):
         if self.observation_only:
             return await self._observe_one(ident)
+        # Commit invalidation before opening a transport or attempting network I/O.
+        with self.session_factory.begin() as session:
+            invalidate_bind_acks(session, ident)
         previous = self._status.get(ident, NodeStatus())
         started = datetime.now().astimezone()
         push_started = self.clock()
@@ -192,12 +263,52 @@ class Reconciler:
                     self._outcomes[outcome.status.value] = self._outcomes.get(outcome.status.value, 0) + 1
                     return outcome
                 node_name = node.name
-                transport = self.transport_factory(node)
-                outcome = await asyncio.wait_for(
-                    push_node(session, ident, transport=transport, allow_dangerous=allow_dangerous,
-                              crypto=self.crypto),
-                    timeout=self.settings.reconcile_node_timeout)
-                session.commit()
+                observed = session.get(NodeObserved, ident)
+                if observed is not None and observed.quarantine_node_revision is not None:
+                    outcome = PushOutcome(PushStatus.REVISION_AHEAD, error="node revision quarantine requires operator action")
+                else:
+                    outcome = await asyncio.wait_for(
+                        push_node(session, ident, transport=self.transport_factory(node),
+                                  allow_dangerous=allow_dangerous, crypto=self.crypto, flush=False),
+                        timeout=self.settings.reconcile_node_timeout)
+                    if outcome.status in {PushStatus.OK, PushStatus.UP_TO_DATE}:
+                        quarantined = select(NodeObserved.node_id).where(
+                            NodeObserved.node_id == ident,
+                            NodeObserved.quarantine_node_revision.is_not(None),
+                        ).exists()
+                        # Lock desired before flushing positive evidence.
+                        with session.no_autoflush:
+                            result = session.execute(update(NodeRevision).where(
+                                NodeRevision.node_id == ident,
+                                NodeRevision.desired_revision == outcome.revision,
+                                ~quarantined,
+                            ).values(desired_revision=NodeRevision.desired_revision))
+                        if result.rowcount != 1:
+                            session.rollback()
+                            # Do not overwrite a newer reconciliation or quarantine.
+                            session.execute(update(NodeObserved).where(
+                                NodeObserved.node_id == ident,
+                                NodeObserved.state.is_(None),
+                                NodeObserved.quarantine_node_revision.is_(None),
+                            ).values(state=NodeState.DRIFT.value, state_changed_at=now_utc()))
+                            session.commit()
+                            outcome = PushOutcome(PushStatus.RUNTIME_UNVERIFIED, outcome.revision,
+                                                  error="desired revision changed during reconciliation")
+                        else:
+                            observed = next((obj for obj in session.new
+                                             if isinstance(obj, NodeObserved) and obj.node_id == ident), None)
+                            if observed is None:
+                                observed = session.get(NodeObserved, ident)
+                            if observed is None:
+                                observed = NodeObserved(node_id=ident)
+                                session.add(observed)
+                            if observed.state != NodeState.IN_SYNC.value:
+                                observed.state = NodeState.IN_SYNC.value
+                                observed.state_changed_at = now_utc()
+                            observed.last_seen_at = now_utc()
+                            session.commit()
+                    else:
+                        session.commit()
         except SshBackoffError as exc:
             # Shared reconnect backoff: fail fast, same outcome as an unreachable agent, no event spam.
             log.debug("Reconcile skipped for node %s: %s", ident, exc)
@@ -217,6 +328,7 @@ class Reconciler:
             PushStatus.PINNED: NodeState.BLOCKED_PINNED,
             PushStatus.BLOCKED_DANGEROUS: NodeState.BLOCKED_DANGEROUS,
             PushStatus.REVISION_AHEAD: NodeState.BLOCKED_REVISION_AHEAD,
+            PushStatus.RUNTIME_UNVERIFIED: NodeState.DRIFT,
             PushStatus.INVALID: NodeState.BLOCKED_INVALID, PushStatus.UNAUTHORIZED: NodeState.BLOCKED_AUTH,
             PushStatus.FAILED: NodeState.UNREACHABLE,
         }
@@ -232,29 +344,28 @@ class Reconciler:
         elif state.name.startswith("BLOCKED_"):
             failures = 0
             self._next[ident] = self.clock() + self.settings.reconcile_blocked_recheck
-            if state != previous.state:
+            if state != previous.state and state != NodeState.BLOCKED_REVISION_AHEAD:
                 self._event(ident, "node.blocked", {"kind": state.value})
         else:
             self._next.pop(ident, None)
             if previous.state == NodeState.UNREACHABLE:
                 self._event(ident, "node.recovered", {})
-            elif previous.state not in {NodeState.UNKNOWN, NodeState.IN_SYNC}:
+            elif state == NodeState.IN_SYNC and previous.state not in {NodeState.UNKNOWN, NodeState.IN_SYNC}:
                 self._event(ident, "node.in_sync", {})
             failures = 0
         self._status[ident] = NodeStatus(state, started, None, failures, outcome,
                                          outcome.error if outcome.error in {"unauthorized", "agent unreachable", "agent request timed out", "agent request failed"} else None,
                                            duration)
-        with self.session_factory() as session:
-            observed = session.get(NodeObserved, ident)
-            if observed is None:
-                observed = NodeObserved(node_id=ident)
-                session.add(observed)
-            if observed.state != state.value:
-                observed.state = state.value
-                observed.state_changed_at = now_utc()
-            if outcome.status in {PushStatus.OK, PushStatus.UP_TO_DATE, PushStatus.REVISION_AHEAD}:
-                observed.last_seen_at = now_utc()
-            session.commit()
+        if state != NodeState.IN_SYNC and outcome.error != "desired revision changed during reconciliation":
+            with self.session_factory() as session:
+                observed = session.get(NodeObserved, ident)
+                if observed is None:
+                    observed = NodeObserved(node_id=ident)
+                    session.add(observed)
+                if observed.state != state.value:
+                    observed.state = state.value
+                    observed.state_changed_at = now_utc()
+                session.commit()
         if state == NodeState.IN_SYNC:
             await self._scrape(ident)
         self._evaluate_probes(ident)
@@ -271,18 +382,14 @@ class Reconciler:
                 if node is None or not node.enabled:
                     return PushOutcome(PushStatus.SKIPPED_DISABLED)
                 revision = session.get(NodeRevision, ident)
-                observed = session.get(NodeObserved, ident)
                 async with self.transport_factory(node).open(node) as conn:
                     self._require_observation_identity(conn, node)
-                    remote_revision, checksum, _ = await asyncio.wait_for(
+                    remote_revision, _, _ = await asyncio.wait_for(
                         AgentClient(conn).get_state(), timeout=self.settings.reconcile_node_timeout)
                     self._require_observation_identity(conn, node)
                 if type(remote_revision) is not int or remote_revision < 0:
                     raise ValueError("invalid agent revision")
                 drift = revision is not None and revision.desired_revision != remote_revision
-                if (observed and observed.applied_revision == remote_revision and
-                        observed.applied_checksum and checksum != observed.applied_checksum):
-                    drift = True
                 state = NodeState.DRIFT if drift else NodeState.OBSERVED
                 outcome = PushOutcome(PushStatus.UP_TO_DATE, remote_revision,
                                       error="remote state drift" if drift else None)
@@ -367,7 +474,9 @@ class Reconciler:
                 self._probe_statuses.pop(ident, None)
                 self._last_probe_states.pop(ident, None)
             scrape = self._scrapes.get(node_id)
-            in_sync = self._status.get(node_id, NodeStatus()).state == NodeState.IN_SYNC
+            observed = session.get(NodeObserved, node_id)
+            in_sync = (self._status.get(node_id, NodeStatus()).state == NodeState.IN_SYNC
+                       and observed is not None and observed.state == NodeState.IN_SYNC.value)
             for probe in probes:
                 peer = session.get(Peer, probe.peer_id)
                 instance = session.get(Instance, probe.instance_id)
@@ -409,7 +518,15 @@ class Reconciler:
             session.commit()
 
     def status(self):
-        result = dict(self._status)
+        from dataclasses import replace
+
+        result = {ident: replace(status) for ident, status in self._status.items()}
+        with self.session_factory() as session:
+            for ident, status in result.items():
+                if status.state == NodeState.IN_SYNC:
+                    observed = session.get(NodeObserved, ident)
+                    if observed is None or observed.state != NodeState.IN_SYNC.value:
+                        status.state = NodeState.DRIFT
         for ident, status in result.items():
             if ident in self._next:
                 remaining = max(0, self._next[ident] - self.clock())

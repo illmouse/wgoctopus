@@ -188,9 +188,13 @@ func (f IPTables) listTagged(tag string) (filter, nat [][]string, err error) {
 		chain string
 		dst   *[][]string
 	}{{nil, "WGOCT_FWD", &filter}, {[]string{"-t", "nat"}, "WGOCT_NAT", &nat}} {
-		out, _, runErr := f.run(append(append([]string(nil), table.args...), "-S", table.chain)...)
+		args := append(append([]string(nil), table.args...), "-S", table.chain)
+		out, code, runErr := f.run(args...)
 		if runErr != nil {
 			return nil, nil, runErr
+		}
+		if code != 0 {
+			return nil, nil, fmt.Errorf("firewall command %v failed (%d): %s", args, code, out)
 		}
 		for _, line := range strings.Split(out, "\n") {
 			fields, splitErr := splitRule(line)
@@ -232,9 +236,29 @@ func (f IPTables) removeTagged(name string) error {
 		chain string
 	}{{nil, "WGOCT_FWD"}, {[]string{"-t", "nat"}, "WGOCT_NAT"}} {
 		base := append(append([]string(nil), table.args...), "-S", table.chain)
-		out, _, err := f.run(base...)
+		out, code, err := f.run(base...)
 		if err != nil {
 			return err
+		}
+		if code != 0 {
+			// Verify absence using a successful table listing, not error text.
+			listing, listCode, listErr := f.run(append(append([]string(nil), table.args...), "-S")...)
+			if listErr != nil {
+				return fmt.Errorf("firewall command %v failed (%d): %s; table listing: %w", base, code, out, listErr)
+			}
+			if listCode != 0 {
+				return fmt.Errorf("firewall command %v failed (%d): %s; table listing failed (%d): %s", base, code, out, listCode, listing)
+			}
+			for _, line := range strings.Split(listing, "\n") {
+				fields, parseErr := splitRule(line)
+				if parseErr != nil {
+					return parseErr
+				}
+				if len(fields) >= 2 && (fields[0] == "-N" || fields[0] == "-P" || fields[0] == "-A") && fields[1] == table.chain {
+					return fmt.Errorf("firewall command %v failed (%d): %s", base, code, out)
+				}
+			}
+			continue
 		}
 		for _, line := range strings.Split(out, "\n") {
 			fields, err := splitRule(line)

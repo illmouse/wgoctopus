@@ -55,7 +55,7 @@ def register_reviewed_routes(app, admin, db, crypto):
             refused(s, ident, actor, 'invalid_confirmation')
             raise HTTPException(422, 'explicit confirmation and review token required')
         try:
-            return await execute(s, ident, actor, body['review_token'], body['plan_digest'], app.state.reconciler.transport_factory, crypto, app.state.reviewed_plans)
+            return await execute(s, ident, actor, body['review_token'], body['plan_digest'], app.state.reconciler.transport_factory, crypto, app.state.reviewed_plans, session_factory=app.state.reconciler.session_factory)
         except ReviewRefused:
             refused(s, ident, actor, 'review_stale')
             raise HTTPException(409, detail={'code': 'review_stale', 'retry': False}) from None

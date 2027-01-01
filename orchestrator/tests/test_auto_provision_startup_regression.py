@@ -29,7 +29,8 @@ async def test_startup_does_not_retry_interrupted_auto_job(tmp_path, crypto, mon
         job_id = job.id
 
     started = []
-    monkeypatch.setattr(ProvisionRunner, 'run_in_background', lambda self, job_id: started.append(job_id))
+    monkeypatch.setattr(ProvisionRunner, 'run_in_background',
+                        lambda self, job_id, *, automatic_node_id=None: started.append((job_id, automatic_node_id)))
     monkeypatch.setenv('WGOCTOPUS_RECONCILER_ENABLED', 'true')
 
     class Reconciler:
@@ -51,7 +52,7 @@ async def test_startup_does_not_retry_interrupted_auto_job(tmp_path, crypto, mon
                     job_id, interrupted_id, 'failed', 'interrupted by restart')
                 assert jobs[0].finished_at is not None
                 assert (jobs[1].node_id, jobs[1].state) == (new_id, 'queued')
-                assert started == [jobs[1].id]
+                assert started == [(jobs[1].id, new_id)]
             retry = app.state.provision.create_job(interrupted_id, {})
             assert retry != job_id
     finally:

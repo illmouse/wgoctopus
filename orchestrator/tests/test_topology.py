@@ -446,3 +446,21 @@ def test_missing_placement_and_links_have_unknown_association(session, topology)
     assert result['instances'][0]['candidate_node_ids'] == []
     assert not [e for e in data(result, 'endpoint_target') if e['instance_id'] == a.id]
     assert not [e for e in data(result, 'endpoint_candidate') if e['instance_id'] == a.id]
+
+
+@pytest.mark.parametrize('checksum,quarantined,expected', [
+    (None, False, 'in_sync'),
+    ('different-agent-checksum', False, 'in_sync'),
+    (None, True, 'pending'),
+])
+def test_convergence_uses_revision_not_checksum(session, topology, checksum, quarantined, expected):
+    _, _, node, *_ = topology
+    revision = session.get(NodeRevision, node.id)
+    session.merge(NodeObserved(
+        node_id=node.id, last_seen_at=NOW, healthy=True,
+        applied_revision=revision.desired_revision, applied_checksum=checksum,
+        quarantine_node_revision=revision.desired_revision + 1 if quarantined else None,
+    ))
+    session.flush()
+    physical = data(snapshot(session), 'physical')
+    assert next(n for n in physical if n['node_id'] == node.id)['configuration']['state'] == expected

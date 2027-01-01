@@ -246,10 +246,9 @@ def build_topology_snapshot(
         fresh = _fresh(seen_at, now, max_observation_age_seconds)
         # Configuration convergence is independent of synthetic reachability evidence.
         convergence = "unknown"
-        if (fresh and revision and revision.desired_checksum
-                and obs.applied_revision is not None and obs.applied_checksum):
+        if fresh and revision and obs.applied_revision is not None:
             convergence = "in_sync" if (obs.applied_revision == revision.desired_revision
-                                         and obs.applied_checksum == revision.desired_checksum
+                                         and obs.quarantine_node_revision is None
                                          and obs.healthy) else "pending"
         elements.append({"data": {"id": f"node:{node_id}", "kind": "physical",
                                    "node_id": node_id, "label": node.name,

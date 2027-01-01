@@ -43,7 +43,15 @@ func TestProcessEvidenceSnapshot(t *testing.T) {
 			}
 			v := bindState("192.0.2.1")
 			v.Revision = 42
-			if err := m.Apply(v, true); err != nil {
+			err := m.ApplyRevision(v)
+			if scenario == "replacement during readback" || scenario == "exit generation during readback" {
+				_, revision, verified := m.StateSnapshot()
+				if err == nil || revision == 42 || verified {
+					t.Fatalf("err=%v revision=%d verified=%v", err, revision, verified)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			if scenario == "delayed exit" {

@@ -52,14 +52,21 @@ def render_node_state(session: Session, node_id: int, crypto: Crypto | None = No
                 history = (session.get(NodeRevisionHistory, observed.bind_ack_history_id)
                            if observed and observed.bind_ack_history_id is not None else None)
                 try:
-                    if (not observed or not pointer or not history
+                    if (not backend or not backend.enabled or backend.pinned
+                            or not observed or observed.state != "IN_SYNC"
+                            or observed.quarantine_node_revision is not None
+                            or not pointer or not history
+                            or observed.applied_revision != pointer.desired_revision
                             or observed.bind_ack_revision != pointer.desired_revision
                             or history.node_id != active.node_id
-                            or history.revision != pointer.desired_revision
-                            or history.checksum != observed.bind_ack_history_checksum
-                            or not observed.bind_ack_agent_checksum):
+                            or history.revision != pointer.desired_revision):
                         raise ValueError("missing or stale acknowledgement")
                     state = json.loads(str(crypto.decrypt(history.encrypted_state)))
+                    # Check local history provenance, not agent-reported evidence.
+                    from .revision_history import checksum_state
+                    if (observed.bind_ack_history_checksum != history.checksum
+                            or checksum_state(state) != history.checksum):
+                        raise ValueError("snapshot checksum mismatch")
                     if type(state.get("revision")) is not int or state["revision"] != pointer.desired_revision:
                         raise ValueError("snapshot revision mismatch")
                     interfaces = state["interfaces"]

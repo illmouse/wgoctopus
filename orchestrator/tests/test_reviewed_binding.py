@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from wgoctopus_orch import reviewed_apply as reviewed
+from wgoctopus_orch.models import Node, NodeObserved
 
 
 class Session:
@@ -15,9 +16,18 @@ class Session:
                                     mgmt_mode='ssh', agent_token_enc='token', ssh_private_key_enc='key',
                                     ssh_password_enc=None, ssh_key_id=1, enabled=True, pinned=False)
         self.events = []
+        self.observed = SimpleNamespace(quarantine_node_revision=None)
 
     def get(self, model, node_id):
-        return self.node if node_id == 1 else None
+        if node_id != 1:
+            return None
+        return self.node if model is Node else self.observed if model is NodeObserved else None
+
+    def get_bind(self):
+        return self
+
+    def execute(self, query):
+        pass
 
     def expire_all(self):
         pass
@@ -62,7 +72,9 @@ class Transport:
             return httpx.Response(200, json=data, request=httpx.Request(method, 'http://agent' + path))
         if self.after_request:
             self.after_request()
-        return httpx.Response(self.status, text='stale or unavailable plan; do not retry\n' if self.status == 409 else '',
+        body = {409: 'stale or unavailable plan; do not retry\n',
+                503: 'execution uncertain; do not retry\n'}.get(self.status, '')
+        return httpx.Response(self.status, text=body,
                               request=httpx.Request(method, 'http://agent' + path))
 
 
@@ -184,3 +196,34 @@ async def test_review_preserves_bind_input_and_operations(setup):
     assert transport.calls[0][1]["interfaces"][0]["bind_ip"] == "192.0.2.10"
     assert ticket["plan"]["operations"][0]["daemon"]["bind_ip"] == "192.0.2.10"
     assert await apply(setup, ticket) == {"status": "applied", "revision": 4}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('status', 'body'), [
+    (409, 'reviewed execution disabled'),
+    (409, 'unsupported planner'),
+    (409, 'stale or unavailable plan; do not retry' + chr(92) + 'n'),
+    (401, 'unauthorized'),
+    (405, 'method not allowed'),
+    (422, 'invalid plan'),
+    (503, 'execution uncertain; do not retry'),
+    (500, 'internal server error'),
+])
+async def test_other_agent_errors_remain_uncertain(setup, status, body):
+    ticket = await issue(setup)
+    transport = setup[2]
+    original_request = transport.request
+
+    async def request(method, path, *, json, timeout):
+        response = await original_request(method, path, json=json, timeout=timeout)
+        return httpx.Response(status, content=(body + chr(10)).encode(),
+                              headers={'content-type': 'text/plain; charset=utf-8'},
+                              request=response.request)
+
+    transport.request = request
+    with pytest.raises(httpx.HTTPStatusError):
+        await apply(setup, ticket)
+    assert any(e.kind == 'reconcile.review_execution_uncertain' for e in setup[0].events)
+    with pytest.raises(reviewed.ReviewRefused):
+        await apply(setup, ticket)
+    assert len(transport.calls) == 2

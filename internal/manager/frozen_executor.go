@@ -26,10 +26,16 @@ func (m *Manager) executeFrozen(e planEnvelope, expected managerVersion) error {
 // The caller must own m.mu and consume a server-owned, identity-bound approval
 // before calling it. All preflight validation precedes the first mutation.
 func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) (result error) {
+	if m.stopped {
+		return ErrBoundPlanRefused
+	}
 	started := false
 	defer func() {
 		if result != nil && started && !m.frozenPartial {
 			m.recordFrozenFailure("sequence")
+		}
+		if started || m.frozenPartial {
+			m.notifyBoot(result)
 		}
 	}()
 	if err := m.checkFrozenMarker(); err != nil {
@@ -124,6 +130,10 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) (
 	}
 	if err := createFrozenMarker(fileStore.Store.Dir); err != nil {
 		m.frozenPartial = true
+		m.stateMu.Lock()
+		m.runtimeVerified = false
+		m.applyVerified = false
+		m.stateMu.Unlock()
 		return errors.New("cannot persist execution marker")
 	}
 	// External writers can race after preflight; manager locking is process-local.
@@ -143,6 +153,8 @@ func (m *Manager) executeFrozenLocked(e planEnvelope, expected managerVersion) (
 		return errors.New("cannot durably remove execution marker")
 	}
 	m.stateMu.Lock()
+	m.mutationUncertain = false
+	m.failedSaveChecksum = ""
 	m.desired = cloneOperationState(e.desired)
 	m.hopWasApplied = e.desired.Hop != nil
 	m.appliedRevision = int64(e.desired.Revision)
@@ -182,8 +194,8 @@ func validateStoreEffect(e planEnvelope, s FileStore) error {
 // An operation can change state even when it reports failure.
 func (m *Manager) recordFrozenFailure(domain string) {
 	m.stateMu.Lock()
-	m.appliedRevision = -1
-	m.checksum = ""
+	m.runtimeVerified = false
+	m.applyVerified = false
 	m.stateMu.Unlock()
 	m.frozenPartial = true
 	m.warnings = append(m.warnings, "frozen execution failed; live state may be partially changed")
@@ -191,12 +203,13 @@ func (m *Manager) recordFrozenFailure(domain string) {
 }
 
 type checkedFrozenRunner struct {
-	manager       *Manager
-	envelope      planEnvelope
-	devices       map[string]uapi.Device
-	fileStore     FileStore
-	firewallState netsetup.FirewallSnapshot
-	evidence      map[string]daemon.LifecycleSnapshot
+	manager        *Manager
+	envelope       planEnvelope
+	devices        map[string]uapi.Device
+	fileStore      FileStore
+	firewallState  netsetup.FirewallSnapshot
+	evidence       map[string]daemon.LifecycleSnapshot
+	saveSerialized func([]byte) error
 }
 
 func (r *checkedFrozenRunner) launcher() frozenLauncher {
@@ -254,9 +267,22 @@ func (r *checkedFrozenRunner) run(op frozenOperation, receipts map[string]daemon
 		if err := r.verifyRuntime(receipts); err != nil {
 			return err
 		}
-		if err := r.fileStore.Store.SaveSerialized(op.store.content); err != nil {
+		save := r.saveSerialized
+		if save == nil {
+			save = r.fileStore.Store.SaveSerialized
+		}
+		if err := save(op.store.content); err != nil {
+			r.manager.failedSaveChecksum = r.envelope.desired.Checksum()
 			r.manager.recordFrozenFailure("store")
 			return err
+		}
+		if provider, ok := r.manager.Daemons.(snapshotProvider); ok {
+			for name, evidence := range r.evidence {
+				current := provider.LifecycleSnapshot(name)
+				if !liveSnapshot(current) || current.ProcessGeneration != evidence.ProcessGeneration || current.ExitGeneration != evidence.ExitGeneration {
+					return errors.New("daemon changed while saving reviewed runtime state")
+				}
+			}
 		}
 	}
 	return nil

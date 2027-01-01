@@ -112,7 +112,11 @@ class FailoverEngine:
         proposal = self._create_proposal(session, link, active.node_id, candidate, now, "node_down")
         if self.settings.failover_mode == "auto":
             session.commit()
-            self.confirm(proposal.id, by="auto")
+            try:
+                self.confirm(proposal.id, by="auto")
+            except FailoverError as exc:
+                if exc.code != "revision_quarantine":
+                    raise
         return True
 
     def _scan_links(self, session, now, probe_statuses, statuses, scrapes):
@@ -157,7 +161,11 @@ class FailoverEngine:
                 existing_instances.add(link.instance_id)
                 if self.settings.failover_mode == "auto":
                     session.commit()
-                    self.confirm(proposal.id, by="auto")
+                    try:
+                        self.confirm(proposal.id, by="auto")
+                    except FailoverError as exc:
+                        if exc.code != "revision_quarantine":
+                            raise
                 break
 
     def _probe_is_failing(self, probe, probe_statuses, statuses):
@@ -213,6 +221,9 @@ class FailoverEngine:
 
     def confirm(self, proposal_id, *, by, actor=None):
         with self.session_factory() as session:
+            if session.get_bind().dialect.name == "sqlite":
+                # Serialize admission and switch against quarantine commits.
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             proposal = session.get(FailoverProposal, proposal_id)
             if proposal is None:
                 raise FailoverError("not_found")
@@ -224,6 +235,16 @@ class FailoverEngine:
                 session.add(Event(kind="failover.expired", subject=str(proposal.id), data={"proposal_id": proposal.id}))
                 session.commit()
                 raise FailoverError("expired")
+            if by == "auto":
+                affected = (select(Placement.node_id).where(Placement.instance_id == proposal.instance_id)
+                            .union(select(HopLink.hop_id).where(HopLink.instance_id == proposal.instance_id)))
+                quarantined = session.scalar(select(NodeObserved.node_id).where(
+                    (NodeObserved.node_id.in_(affected) |
+                     NodeObserved.node_id.in_((proposal.from_node_id, proposal.to_node_id, proposal.hop_id))),
+                    NodeObserved.quarantine_node_revision.is_not(None),
+                ).limit(1))
+                if quarantined is not None:
+                    raise FailoverError("revision_quarantine")
             active = active_placement(session, proposal.instance_id)
             if active is None or active.node_id != proposal.from_node_id:
                 proposal.state, proposal.decided_at, proposal.decided_by = "failed", _dt(now), by

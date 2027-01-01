@@ -52,7 +52,7 @@ func TestFrozenRecoveryDrillIsolated(t *testing.T) {
 		t.Fatalf("unsafe uid mapping: %q, %v", mapping, err)
 	}
 	dir := os.Getenv("WGOCTOPUS_RECOVERY_DIR")
-	for _, args := range [][]string{{"link", "add", "uplink0", "type", "dummy"}, {"link", "set", "uplink0", "up"}, {"addr", "add", "198.51.100.1/24", "dev", "uplink0"}, {"addr", "add", "192.0.2.10/32", "dev", "lo"}} {
+	for _, args := range [][]string{{"link", "set", "lo", "up"}, {"link", "add", "uplink0", "type", "dummy"}, {"link", "set", "uplink0", "up"}, {"addr", "add", "198.51.100.1/24", "dev", "uplink0"}, {"addr", "add", "192.0.2.10/32", "dev", "lo"}} {
 		if output, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
 			t.Fatalf("ip %v: %s: %v", args, output, err)
 		}
@@ -165,10 +165,16 @@ func TestFrozenRecoveryDrillIsolated(t *testing.T) {
 	if m.Applied().Checksum() != next.Checksum() {
 		t.Fatal("fresh plan did not apply")
 	}
+	assertBindTransactionRouting(t, 0)
 	// A new manager has no receipt, even when the live routes match exactly.
 	unclaimed := &Manager{Daemons: supervisor, Links: netsetup.Netlink{}, Firewall: netsetup.IPTables{}, Router: netsetup.Router{Ops: netsetup.NetlinkRoutes{}}, Store: FileStore{Store: saved}, SocketDir: sockDir}
-	if err := unclaimed.applyBootRouting(known.Interfaces[0]); err == nil {
-		t.Fatal("matching unclaimed routing accepted")
+	spec := netsetup.RouteSpec{Name: "wgotest0", ClientSubnet: "192.0.2.0/24", EgressIface: "uplink0", SNATIP: "198.51.100.2", Gateway: "198.51.100.254"}
+	observation, err := netsetup.ObserveRouting(spec, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unclaimed.routingReservations.Compile(observation, spec, true); err == nil {
+		t.Fatal("matching unclaimed routing accepted for review")
 	}
 	foreign := known.Interfaces[0]
 	foreign.Name = "wgforeign0"
@@ -177,8 +183,13 @@ func TestFrozenRecoveryDrillIsolated(t *testing.T) {
 	if output, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
 		t.Fatalf("foreign route: %s: %v", output, err)
 	}
-	if err := unclaimed.applyBootRouting(foreign); err == nil {
-		t.Fatal("foreign routing accepted")
+	spec.Name = foreign.Name
+	observation, err = netsetup.ObserveRouting(spec, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unclaimed.routingReservations.Compile(observation, spec, true); err == nil {
+		t.Fatal("foreign routing accepted for review")
 	}
 	output, err := exec.Command("ip", "route", "show", "table", table).CombinedOutput()
 	if err != nil || !strings.Contains(string(output), "203.0.113.0/24") {

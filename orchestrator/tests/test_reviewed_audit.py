@@ -16,7 +16,7 @@ async def test_failure_audit_redacts_secrets(monkeypatch):
     session = Session()
     transport = Transport(session.node)
     app = FastAPI()
-    app.state.reconciler = SimpleNamespace(transport_factory=lambda node: transport)
+    app.state.reconciler = SimpleNamespace(transport_factory=lambda node: transport, session_factory=session)
     reviewed_routes.register_reviewed_routes(app, lambda: 'alice', lambda: session, None)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
         transport.current = False
@@ -74,7 +74,7 @@ async def test_preview_exception_and_pre_execution_failure_are_audited(monkeypat
     app = FastAPI()
     def factory(node):
         return transport
-    app.state.reconciler = SimpleNamespace(transport_factory=factory)
+    app.state.reconciler = SimpleNamespace(transport_factory=factory, session_factory=session)
     reviewed_routes.register_reviewed_routes(app, lambda: 'alice', lambda: session, None)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
         app.state.reconciler.transport_factory = lambda node: (_ for _ in ()).throw(RuntimeError('secret'))

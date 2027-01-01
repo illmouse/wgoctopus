@@ -15,7 +15,7 @@ from wgoctopus_orch.models import Node, NodeObserved, NodeRevision
 from wgoctopus_orch.reconciler import NodeState, Reconciler
 
 
-@pytest.mark.parametrize('remote_revision,checksum,expected', [(1, 'old', NodeState.DRIFT), (2, 'changed', NodeState.DRIFT), (2, 'old', NodeState.OBSERVED)])
+@pytest.mark.parametrize('remote_revision,checksum,expected', [(1, 'old', NodeState.DRIFT), (2, 'changed', NodeState.OBSERVED), (2, None, NodeState.OBSERVED), (2, 'old', NodeState.OBSERVED)])
 def test_pinned_observation_and_drift(session, remote_revision, checksum, expected):
     node = Node(id=42, name='observed', ssh_host='host', ssh_user='root', mgmt_mode='push',
                 agent_token_enc='token', pinned=True)

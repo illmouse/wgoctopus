@@ -21,6 +21,7 @@ class PushStatus(StrEnum):
     SKIPPED_DISABLED = "skipped_disabled"
     PINNED = "pinned"
     REVISION_AHEAD = "revision_ahead"
+    RUNTIME_UNVERIFIED = "runtime_unverified"
     BLOCKED_DANGEROUS = "blocked_dangerous"
     UNAUTHORIZED = "unauthorized"
     INVALID = "invalid"
@@ -127,18 +128,82 @@ def _bindings(payload, revision):
     return result
 
 
-async def push_node(session, node_id, *, transport, allow_dangerous=False, crypto=None):
+def _state_content_matches(desired, reported):
+    # Compare data rather than checksums, normalizing Go's JSON tags and sort order.
+    def defaults(value, strings=(), numbers=(), flags=()):
+        return {**dict.fromkeys(strings, ""), **dict.fromkeys(numbers, 0),
+                **dict.fromkeys(flags, False), **value}
+
+    def array(value):
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise TypeError("expected state array")
+        return value
+
+    def peer(value):
+        value = defaults(value, ("preshared_key", "endpoint"), ("persistent_keepalive",))
+        return dict(value, allowed_ips=sorted(array(value["allowed_ips"])))
+
+    def interface(value):
+        value = defaults(value, ("mode", "bind_ip", "egress_interface", "snat_ip", "egress_gateway"), ("mtu",))
+        obfuscation = defaults(value["obfuscation"], (
+            "i1", "i2", "i3", "i4", "i5", "header_protection_key", "content_padding_addition",
+            "rekey_after_time", "rekey_timeout", "reject_after_time", "keepalive_timeout",
+            "max_handshake_attempts",
+        ), flags=("random_trailers", "disable_cookies"))
+        return dict(value, obfuscation=obfuscation,
+                    peers=sorted((peer(p) for p in array(value["peers"])), key=lambda p: p["public_key"]))
+
+    def canonical(payload):
+        hop = payload.get("hop")
+        if hop is not None:
+            hop = dict(hop, routes=sorted((defaults(r, ("name",)) for r in array(hop["routes"])),
+                                          key=lambda r: r["listen_port"]))
+        return dict(payload, hop=hop, interfaces=sorted(
+            (interface(i) for i in array(payload["interfaces"])), key=lambda i: i["name"]))
+
+    try:
+        # JSON keeps booleans distinct from integers, including in nested fields.
+        return json.dumps(canonical(desired), sort_keys=True, allow_nan=False) == json.dumps(
+            canonical(reported), sort_keys=True, allow_nan=False)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _content_drift(session, node, observed, revision):
+    message = "remote state differs from desired at the same revision"
+    _record(session, node, observed, "node.drift", {"revision": revision}, error=message)
+    return PushOutcome(PushStatus.RUNTIME_UNVERIFIED, revision, error=message)
+
+
+async def push_node(session, node_id, *, transport, allow_dangerous=False, crypto=None, flush=True):
+    # Keep writes out of network awaits, including transport cleanup.
+    with session.no_autoflush:
+        outcome = await _push_node(session, node_id, transport=transport,
+                                   allow_dangerous=allow_dangerous, crypto=crypto)
+    if outcome.status not in {PushStatus.OK, PushStatus.UP_TO_DATE}:
+        observed = session.get(NodeObserved, node_id)
+        _record_bind_ack(session, session.get(Node, node_id), observed, None, None, None, crypto)
+    if flush:
+        session.flush()
+    return outcome
+
+
+async def _push_node(session, node_id, *, transport, allow_dangerous=False, crypto=None):
     crypto = crypto or Crypto()
     node = session.get(Node, node_id)
     if node is None:
         raise ValueError(f"unknown node {node_id}")
     if not node.enabled:
         return PushOutcome(PushStatus.SKIPPED_DISABLED)
+    observed = session.get(NodeObserved, node_id)
+    if observed is not None and observed.quarantine_node_revision is not None:
+        return PushOutcome(PushStatus.REVISION_AHEAD, error="node revision quarantine requires operator action")
     if node.pinned:
         return PushOutcome(PushStatus.PINNED)
     desired = current_state(session, node_id, crypto)
     desired_revision = desired["revision"]
-    observed = session.get(NodeObserved, node_id)
     async with transport.open(node) as connection:
         client = AgentClient(connection)
         try:
@@ -160,46 +225,68 @@ async def push_node(session, node_id, *, transport, allow_dangerous=False, crypt
             _record(session, node, observed, "push.failed", {"error_kind": "unreachable"},
                     error=outcome.error, healthy=False)
             return outcome
-        if type(remote_revision) is not int or remote_revision < 0:
+        if type(remote_revision) is not int or not 0 <= remote_revision <= 2**63 - 1:
             outcome = PushOutcome(PushStatus.FAILED, desired_revision, error="invalid agent state")
             _record(session, node, observed, "push.failed", {"error_kind": ErrorKind.OTHER.value}, error=outcome.error)
             return outcome
-        observed = _record_bind_ack(session, node, observed, remote_revision, remote_checksum, remote_state, crypto, runtime_verified=runtime_verified)
         if remote_revision > desired_revision:
-            return PushOutcome(PushStatus.REVISION_AHEAD, desired_revision)
-        if remote_revision == desired_revision and not (observed and observed.applied_revision == desired_revision):
+            return _quarantine(session, node, observed, remote_revision, desired_revision)
+        if remote_revision == desired_revision:
+            already_applied = observed is not None and observed.applied_revision == desired_revision
+            observed = _record_bind_ack(session, node, observed, remote_revision, remote_checksum, remote_state, crypto, runtime_verified=True)
             if observed is None:
                 observed = NodeObserved(node_id=node.id)
                 session.add(observed)
-            _record(session, node, observed, "push.ok", {"revision": desired_revision, "adopted": True},
-                    healthy=True, applied_revision=remote_revision, applied_checksum=remote_checksum)
-            return PushOutcome(PushStatus.OK, desired_revision)
-        if remote_revision == desired_revision and observed and observed.applied_revision == desired_revision:
-            if remote_checksum == observed.applied_checksum:
+            if already_applied:
                 return PushOutcome(PushStatus.UP_TO_DATE, desired_revision)
-            # Agent checksums are authoritative and may not be reproducible by
-            # the orchestrator. Same-revision drift cannot safely be PUT again:
-            # agents reject it as stale, so report it rather than auto-correct.
-            _record(session, node, observed, "node.drift", {"revision": desired_revision})
-            return PushOutcome(PushStatus.UP_TO_DATE, desired_revision, error="remote state drift")
+            _record(session, node, observed, "push.ok", {"revision": desired_revision, "adopted": True}, healthy=True, applied_revision=remote_revision, applied_checksum=remote_checksum)
+            return PushOutcome(PushStatus.OK, desired_revision)
         remote_bindings = _bindings(remote_state, remote_revision)
+        if remote_bindings is None:
+            history = session.scalar(select(NodeRevisionHistory).where(
+                NodeRevisionHistory.node_id == node.id, NodeRevisionHistory.revision == remote_revision,
+            ))
+            if history is not None:
+                remote_bindings = _bindings(load_state(history, crypto), remote_revision)
         desired_bindings = _bindings(desired, desired_revision)
-        if (remote_bindings is None or desired_bindings is None or
+        # Unknown bindings are left to the agent dangerous-transition guard.
+        if (remote_bindings is not None and desired_bindings is not None and
                 {name: bind for name, bind in remote_bindings.items() if bind} !=
                 {name: bind for name, bind in desired_bindings.items() if bind}):
             message = "bind transition or unknown state requires reviewed execution"
+            observed = _record_bind_ack(session, node, observed, remote_revision, remote_checksum, remote_state, crypto, runtime_verified=runtime_verified)
             _record(session, node, observed, "push.failed", {"error_kind": ErrorKind.DANGEROUS.value}, error=message)
             return PushOutcome(PushStatus.BLOCKED_DANGEROUS, desired_revision, ["bind_ip"], message)
-        result = await client.put_state(desired, allow_dangerous=allow_dangerous)
+        result = await client.put_state(desired, allow_dangerous=False)
         if result.ok:
+            observed = _record_bind_ack(session, node, observed, desired_revision, result.checksum, desired, crypto, runtime_verified=True)
+            if observed is None:
+                observed = NodeObserved(node_id=node.id)
+                session.add(observed)
+            _record(session, node, observed, "push.ok", {"revision": desired_revision}, healthy=True, applied_revision=desired_revision, applied_checksum=result.checksum)
+            return PushOutcome(PushStatus.OK, desired_revision)
+        # Reobserve a stale response before releasing the node-writer lock.
+        if result.error_kind == ErrorKind.STALE_REVISION:
             try:
                 applied_revision, checksum, applied_state, runtime_verified = await client.get_state_with_evidence()
-                observed = _record_bind_ack(session, node, observed, applied_revision, checksum, applied_state, crypto, runtime_verified=runtime_verified)
-            except (httpx.RequestError, httpx.HTTPStatusError):
-                applied_revision, checksum = desired_revision, None
+                if type(applied_revision) is not int or not 0 <= applied_revision <= 2**63 - 1:
+                    return PushOutcome(PushStatus.RUNTIME_UNVERIFIED, desired_revision, error="invalid agent revision")
+                if applied_revision > desired_revision:
+                    return _quarantine(session, node, observed, applied_revision, desired_revision)
+                if applied_revision != desired_revision:
+                    return PushOutcome(PushStatus.RUNTIME_UNVERIFIED, desired_revision, error="stale revision not confirmed")
+            except (httpx.RequestError, httpx.HTTPStatusError, ValueError, TypeError, AttributeError):
+                _record_bind_ack(session, node, observed, remote_revision, remote_checksum, remote_state, crypto, runtime_verified=False)
+                return PushOutcome(PushStatus.RUNTIME_UNVERIFIED, desired_revision, error="cannot verify agent runtime after PUT")
+            if observed is None:
+                observed = NodeObserved(node_id=node.id)
+                session.add(observed)
+            _record_bind_ack(session, node, observed, applied_revision, checksum, applied_state, crypto, runtime_verified=True)
             _record(session, node, observed, "push.ok", {"revision": desired_revision},
                     healthy=True, applied_revision=applied_revision, applied_checksum=checksum)
             return PushOutcome(PushStatus.OK, desired_revision)
+        observed = _record_bind_ack(session, node, observed, remote_revision, remote_checksum, remote_state, crypto, runtime_verified=runtime_verified)
+        _record(session, node, observed, "node.drift", {"revision": desired_revision, "node_revision": remote_revision})
         status = {
             ErrorKind.DANGEROUS: PushStatus.BLOCKED_DANGEROUS,
             ErrorKind.UNAUTHORIZED: PushStatus.UNAUTHORIZED,
@@ -211,6 +298,19 @@ async def push_node(session, node_id, *, transport, allow_dangerous=False, crypt
         _record(session, node, observed, "push.failed", {"error_kind": result.error_kind.value},
                 error=message, healthy=healthy)
         return PushOutcome(status, desired_revision, result.reasons, message)
+
+
+def _quarantine(session, node, observed, remote_revision, desired_revision):
+    if observed is None:
+        observed = NodeObserved(node_id=node.id)
+        session.add(observed)
+    observed.quarantine_node_revision = remote_revision
+    message = "node revision is higher than orchestrator desired revision"
+    _record(session, node, observed, "reconcile.error", {
+        "error_kind": "revision_ahead", "node_revision": remote_revision,
+        "desired_revision": desired_revision,
+    }, error=message)
+    return PushOutcome(PushStatus.REVISION_AHEAD, desired_revision, error=message)
 
 
 def _state_secrets(value):
@@ -235,7 +335,6 @@ def _record(session, node, observed, kind, data, *, error=None, healthy=None,
         if applied_revision is not None:
             observed.applied_revision, observed.applied_checksum = applied_revision, applied_checksum
     session.add(Event(kind=kind, subject=str(node.id), data=data))
-    session.flush()
 
 
 def _record_bind_ack(session, node, observed, revision, agent_checksum, state, crypto, *, runtime_verified=False):
@@ -246,7 +345,6 @@ def _record_bind_ack(session, node, observed, revision, agent_checksum, state, c
         observed.bind_ack_history_checksum = None
         observed.bind_ack_agent_checksum = None
         observed.bind_ack_map = None
-        session.flush()
     if runtime_verified is not True:
         return observed
     pointer = session.scalar(select(NodeRevision).where(NodeRevision.node_id == node.id).execution_options(populate_existing=True))
@@ -254,8 +352,6 @@ def _record_bind_ack(session, node, observed, revision, agent_checksum, state, c
         NodeRevisionHistory.node_id == node.id, NodeRevisionHistory.revision == revision,
     ))
     if pointer is None or pointer.desired_revision != revision or history is None:
-        return observed
-    if not isinstance(state, dict) or type(state.get("revision")) is not int or state["revision"] != revision:
         return observed
     try:
         snapshot = load_state(history, crypto)
@@ -283,7 +379,7 @@ def _record_bind_ack(session, node, observed, revision, agent_checksum, state, c
         return result
 
     expected = bindings(snapshot)
-    if expected is None or expected != bindings(state):
+    if expected is None:
         return observed
     if observed is None:
         observed = NodeObserved(node_id=node.id)
@@ -295,5 +391,4 @@ def _record_bind_ack(session, node, observed, revision, agent_checksum, state, c
     observed.bind_ack_history_checksum = history.checksum
     observed.bind_ack_agent_checksum = agent_checksum
     observed.bind_ack_map = expected
-    session.flush()
     return observed

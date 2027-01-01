@@ -745,6 +745,10 @@ def _create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=N
                     raise _LifespanConfigurationError("observation-only reconciliation requires pinned SSH, no pull listener, and no bootstrap apply")
 
             validate_observation_mode()
+            if not alert_settings.reconcile_observation_only:
+                from .reconciler import invalidate_bind_acks
+                with sessions.begin() as session:
+                    invalidate_bind_acks(session)
             service.set_revision_keep_source(lambda: alert_settings.revision_history_keep)
             if alert_settings.web_enabled and alert_settings.web_admin_password:
                 with sessions.begin() as session:
@@ -2369,6 +2373,47 @@ def _create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=N
         r=app.state.reconciler
         if not r: raise HTTPException(503,"reconciler disabled")
         r.kick(ident,force=True); return {"status":"accepted"}
+
+    @app.post("/v1/nodes/{ident}/revision-quarantine/release")
+    async def release_revision_quarantine(ident: int, body: dict, actor=Depends(token_admin)):
+        from .agent_client import AgentClient
+        from .node_writer import node_writer
+
+        if set(body) != {'confirm'} or body['confirm'] is not True:
+            raise HTTPException(422, 'confirm must be true')
+        if getattr(app.state, 'observation_only', False):
+            raise HTTPException(409, 'quarantine release disabled in observation-only mode')
+        r = app.state.reconciler
+        if not r:
+            raise HTTPException(503, 'reconciler disabled')
+        async with node_writer(sessions, ident):
+            with sessions() as s:
+                node = s.get(Node, ident)
+                if node is None:
+                    raise HTTPException(404, 'unknown node')
+                observed = s.get(NodeObserved, ident)
+                if observed is None or observed.quarantine_node_revision is None:
+                    raise HTTPException(409, 'node is not revision quarantined')
+                try:
+                    async with asyncio.timeout(alert_settings.reconcile_node_timeout):
+                        async with r.transport_factory(node).open(node) as conn:
+                            revision, checksum, state, verified = await AgentClient(conn).get_state_with_evidence()
+                except Exception:
+                    raise HTTPException(503, 'cannot verify current agent state') from None
+                pointer = s.get(NodeRevision, ident, populate_existing=True)
+                if pointer is None or type(revision) is not int or not 0 <= revision <= pointer.desired_revision:
+                    raise HTTPException(409, 'invalid agent revision or node revision is still ahead')
+                desired_revision = pointer.desired_revision
+                s.add(Event(kind='node.revision_quarantine_released', subject=str(ident), data={
+                    'actor': actor, 'quarantined_node_revision': observed.quarantine_node_revision,
+                    'node_revision': revision, 'desired_revision': pointer.desired_revision,
+                }))
+                observed.quarantine_node_revision = None
+                observed.state = None
+                observed.bind_ack_revision = None
+                s.commit()
+            r.kick(ident, force=True)
+        return {'quarantined': False, 'node_revision': revision, 'desired_revision': desired_revision}
 
     @app.post("/v1/nodes/{ident}/plan-diagnostic")
     async def plan_diagnostic(ident: int, response: Response, actor=Depends(token_admin), s: Session = Depends(db)):

@@ -26,6 +26,7 @@ def test_real_routes_diff_stale_uncertain(tmp_path, crypto, monkeypatch):
         revision_history.record_revision(s, node_id, 1, 'a' * 64, {'historical_marker': 'before'}, crypto)
         revision_history.record_revision(s, node_id, 2, 'b' * 64, {'historical_marker': 'after'}, crypto)
     app.state.reconciler.transport_factory = lambda node: transport
+    app.state.reconciler.session_factory = sessions
     state = {'revision': 4, 'interfaces': []}
     monkeypatch.setattr(reviewed_apply, 'current_state', lambda *args: state.copy())
     sock = socket.socket()

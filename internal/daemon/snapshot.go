@@ -30,6 +30,9 @@ func (s *Supervisor) Snapshot() ([]ProcessSnapshot, error) {
 	}
 	result := make([]ProcessSnapshot, 0, len(s.items))
 	for name, entry := range s.items {
+		if entry.stopDone != nil || entry.waitErr != nil || entry.launchWaitErr != nil {
+			return nil, errors.New("daemon snapshot unavailable during unconfirmed stop")
+		}
 		item := ProcessSnapshot{Name: name}
 		if entry.process != nil {
 			process, ok := entry.process.(*execProcess)

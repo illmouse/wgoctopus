@@ -37,6 +37,9 @@ func (f *Forwarder) Snapshot(ctx context.Context, h *state.Hop) (Snapshot, error
 	if err := ctx.Err(); err != nil {
 		return Snapshot{}, err
 	}
+	if err := f.checkLegacyCleanup(); err != nil {
+		return Snapshot{}, err
+	}
 	if !f.standardPlanning {
 		return Snapshot{}, fmt.Errorf("unsupported hop backend dependencies")
 	}

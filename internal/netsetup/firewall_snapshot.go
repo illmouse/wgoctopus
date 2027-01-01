@@ -34,13 +34,13 @@ func (f IPTables) FirewallSnapshot() (FirewallSnapshot, error) {
 	}
 	var result FirewallSnapshot
 	var err error
-	if result.IPv4Filter, err = readFirewallTable(f, "filter"); err != nil {
+	if result.IPv4Filter, err = f.ReadFirewallTable("filter"); err != nil {
 		return FirewallSnapshot{}, err
 	}
-	if result.IPv4NAT, err = readFirewallTable(f, "nat"); err != nil {
+	if result.IPv4NAT, err = f.ReadFirewallTable("nat"); err != nil {
 		return FirewallSnapshot{}, err
 	}
-	if result.IPv6Filter, err = readFirewallTable(v6, "filter"); err != nil {
+	if result.IPv6Filter, err = v6.ReadFirewallTable("filter"); err != nil {
 		return FirewallSnapshot{}, err
 	}
 	raw, err := os.ReadFile("/proc/sys/net/ipv4/ip_forward")
@@ -54,7 +54,8 @@ func (f IPTables) FirewallSnapshot() (FirewallSnapshot, error) {
 	return result, nil
 }
 
-func readFirewallTable(f IPTables, table string) (FirewallTable, error) {
+// ReadFirewallTable reads a single table.
+func (f IPTables) ReadFirewallTable(table string) (FirewallTable, error) {
 	out, code, err := f.run("-t", table, "-S")
 	if err != nil || code != 0 {
 		return FirewallTable{}, fmt.Errorf("read %s table (exit %d): %s: %v", table, code, strings.TrimSpace(out), err)

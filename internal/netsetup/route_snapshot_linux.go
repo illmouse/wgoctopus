@@ -64,7 +64,11 @@ func snapshotRouting(spec RouteSpec, ensure bool) (routingSnapshot, error) {
 	}
 	s.Egress = spec.EgressIface
 	if s.Egress == "" {
-		routes, err := netlink.RouteGet(net.ParseIP("1.1.1.1"))
+		probe := net.ParseIP("1.1.1.1")
+		if net.ParseIP(spec.SNATIP).To4() == nil {
+			probe = net.ParseIP("2606:4700:4700::1111")
+		}
+		routes, err := netlink.RouteGet(probe)
 		if err != nil {
 			return routingSnapshot{}, fmt.Errorf("resolve default egress: %w", err)
 		}

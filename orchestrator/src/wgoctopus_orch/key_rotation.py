@@ -18,12 +18,13 @@ from types import SimpleNamespace
 import asyncssh
 from sqlalchemy import or_, select
 
-from .models import Node, now_utc
-from .provision import ProvisionError, open_executor
-from .remote_lock import remote_operation_lock
-from .provision_steps import restricted_authorized_keys, sh
-from .service import _event
 from . import ssh_identity
+from .models import Node, NodeObserved, now_utc
+from .node_writer import node_writer
+from .provision import ProvisionError, open_executor
+from .provision_steps import restricted_authorized_keys, sh
+from .remote_lock import remote_operation_lock
+from .service import _event
 
 log = logging.getLogger("wgoctopus.key_rotation")
 
@@ -122,6 +123,16 @@ async def _snapshot(session_factory, node_id: int) -> SimpleNamespace:
 async def rotate_node_ssh_key(node_id: int, settings, crypto, session_factory, *,
                               actor: str = "auto") -> dict:
     """Rotate one node's management key. Returns the public result; raises ``KeyRotationError``."""
+    async with node_writer(session_factory, node_id):
+        if actor == "auto":
+            with session_factory() as session:
+                observed = session.get(NodeObserved, node_id)
+                if observed is not None and observed.quarantine_node_revision is not None:
+                    raise KeyRotationError("revision_quarantine")
+        return await _rotate_node_ssh_key(node_id, settings, crypto, session_factory, actor=actor)
+
+
+async def _rotate_node_ssh_key(node_id, settings, crypto, session_factory, *, actor):
     snapshot = await _snapshot(session_factory, node_id)
     try:  # the key actually used to connect is the only reliable source of the old public part
         old_key = asyncssh.import_private_key(crypto.decrypt(snapshot.ssh_private_key_enc))

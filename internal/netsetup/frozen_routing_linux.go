@@ -13,8 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// RoutingReservations never adopts populated legacy tables or priorities.
-// Receipts are process-local; a restart requires an explicit migration.
+// RoutingReservations tracks process-local receipts for routing operations.
 type RoutingReservations struct {
 	mu     sync.Mutex
 	owners map[int]routingReservation
@@ -25,6 +24,7 @@ type routingReservation struct {
 	rules     []netlink.Rule
 	routes    []netlink.Route
 	uncertain bool
+	reviewed  bool
 }
 
 // FrozenRouting owns private observed objects and exact scalar operations.
@@ -36,7 +36,17 @@ type FrozenRouting struct {
 func (FrozenRouting) String() string   { return "[redacted]" }
 func (FrozenRouting) GoString() string { return "[redacted]" }
 
+// CompileOrdinary accepts supported legacy and partially applied routing resources.
+// The caller accepts the risk of matching foreign resources.
+func (r *RoutingReservations) CompileOrdinary(observation RoutingObservation, spec RouteSpec, ensure bool) (FrozenRouting, error) {
+	return r.compile(observation, spec, ensure, true)
+}
+
 func (r *RoutingReservations) Compile(observation RoutingObservation, spec RouteSpec, ensure bool) (FrozenRouting, error) {
+	return r.compile(observation, spec, ensure, false)
+}
+
+func (r *RoutingReservations) compile(observation RoutingObservation, spec RouteSpec, ensure, adopt bool) (FrozenRouting, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := observation.snapshot
@@ -45,12 +55,12 @@ func (r *RoutingReservations) Compile(observation RoutingObservation, spec Route
 	}
 	owner, exists := r.owners[s.Table]
 	if !exists {
-		if len(s.Rules) != 0 || len(s.Routes) != 0 {
+		if !adopt && (len(s.Rules) != 0 || len(s.Routes) != 0) {
 			return FrozenRouting{}, errors.New("legacy routing resources require migration")
 		}
-		owner = routingReservation{name: spec.Name, rules: s.Rules, routes: s.Routes}
+		owner = routingReservation{name: spec.Name, rules: s.Rules, routes: s.Routes, reviewed: len(s.Rules) == 0 && len(s.Routes) == 0}
 	}
-	if owner.name != spec.Name || owner.uncertain || !reflect.DeepEqual(owner.rules, s.Rules) || !reflect.DeepEqual(owner.routes, s.Routes) {
+	if owner.name != spec.Name || (!adopt && (!owner.reviewed || owner.uncertain || !reflect.DeepEqual(owner.rules, s.Rules) || !reflect.DeepEqual(owner.routes, s.Routes))) {
 		return FrozenRouting{}, errors.New("routing reservation conflict or external drift")
 	}
 	sup, look := RoutePriorities(s.Table)
@@ -58,6 +68,9 @@ func (r *RoutingReservations) Compile(observation RoutingObservation, spec Route
 	plan, err := planRouting(s, spec, ensure, inventory)
 	if err != nil {
 		return FrozenRouting{}, err
+	}
+	if adopt {
+		owner = routingReservation{name: spec.Name, rules: s.Rules, routes: s.Routes, reviewed: owner.reviewed && !owner.uncertain && reflect.DeepEqual(owner.rules, s.Rules) && reflect.DeepEqual(owner.routes, s.Routes)}
 	}
 	r.owners[s.Table] = owner
 	return FrozenRouting{before: s, plan: plan}, nil
@@ -143,7 +156,7 @@ func (r *RoutingReservations) Execute(p FrozenRouting) error {
 	if len(verify.Changes) != 0 {
 		return errors.New("routing postcondition mismatch")
 	}
-	r.owners[after.Table] = routingReservation{name: after.Name, rules: after.Rules, routes: after.Routes}
+	r.owners[after.Table] = routingReservation{name: after.Name, rules: after.Rules, routes: after.Routes, reviewed: owner.reviewed}
 	return nil
 }
 

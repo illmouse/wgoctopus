@@ -5,6 +5,7 @@ import httpx
 import pytest
 from sqlalchemy.orm import sessionmaker
 
+from bind_fixture import push_in_sync
 from test_bind_ack_guard import setup_route
 from test_verified_bind_ack import Transport, response
 from wgoctopus_orch import service
@@ -25,34 +26,34 @@ async def test_ready_hop_published_once_and_restart_recovers(session, crypto):
     service.set_placement_bind(session, instance.id, backend.id, '192.0.2.11', crypto)
     session.commit()
     reconciler = scheduler(session, crypto)
-    reconciler._publish_ready_hops()
+    reconciler._publish_ready_hops({backend.id})
     session.expire_all()
     assert current_state(session, hop.id, crypto) == old
     desired = current_state(session, backend.id, crypto)
-    await push_node(session, backend.id, transport=Transport([response(desired)]), crypto=crypto)
+    await push_in_sync(session, backend.id, transport=Transport([response(desired)]), crypto=crypto)
     session.commit()
     reconciler = scheduler(session, crypto)
-    reconciler._publish_ready_hops()
+    reconciler._publish_ready_hops({backend.id})
     session.expire_all()
     published = current_state(session, hop.id, crypto)
     assert published['revision'] == old['revision'] + 1
     assert published['hop']['routes'][0]['backend_ip'] == '192.0.2.11'
     assert hop.id in reconciler._kicks and hop.id in reconciler._forced
     reconciler._kicks.clear()
-    reconciler._publish_ready_hops()
+    reconciler._publish_ready_hops({backend.id})
     session.expire_all()
     assert current_state(session, hop.id, crypto) == published
     assert not reconciler._kicks
 
     service.set_placement_bind(session, instance.id, backend.id, None, crypto)
     session.commit()
-    reconciler._publish_ready_hops()
+    reconciler._publish_ready_hops({backend.id})
     session.expire_all()
     assert current_state(session, hop.id, crypto) == published
     desired = current_state(session, backend.id, crypto)
-    await push_node(session, backend.id, transport=Transport([response(desired)]), crypto=crypto)
+    await push_in_sync(session, backend.id, transport=Transport([response(desired)]), crypto=crypto)
     session.commit()
-    reconciler._publish_ready_hops()
+    reconciler._publish_ready_hops({backend.id})
     session.expire_all()
     assert current_state(session, hop.id, crypto)['hop']['routes'][0]['backend_ip'] == '192.0.2.10'
 
@@ -73,7 +74,7 @@ async def test_failed_or_invalid_get_never_publishes(session, crypto, bad):
     await push_node(session, backend.id, transport=Transport([reply]), crypto=crypto)
     session.commit()
     reconciler = scheduler(session, crypto)
-    reconciler._publish_ready_hops()
+    reconciler._publish_ready_hops({backend.id})
     session.expire_all()
     assert current_state(session, hop.id, crypto) == old
     assert not reconciler._kicks
