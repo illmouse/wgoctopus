@@ -16,7 +16,7 @@ from wgoctopus_orch.reconciler import NodeState, Reconciler
 
 
 @pytest.mark.parametrize('remote_revision,checksum,expected', [(1, 'old', NodeState.DRIFT), (2, 'changed', NodeState.OBSERVED), (2, None, NodeState.OBSERVED), (2, 'old', NodeState.OBSERVED)])
-def test_pinned_observation_and_drift(session, remote_revision, checksum, expected):
+def test_pinned_observation_and_drift(session, crypto, monkeypatch, remote_revision, checksum, expected):
     node = Node(id=42, name='observed', ssh_host='host', ssh_user='root', mgmt_mode='push',
                 agent_token_enc='token', pinned=True)
     session.add(node)
@@ -47,6 +47,15 @@ def test_pinned_observation_and_drift(session, remote_revision, checksum, expect
     reconciler = Reconciler(sessionmaker(bind=session.get_bind()), lambda node: Transport(), settings)
     asyncio.run(reconciler.reconcile_once())
     assert reconciler.status()[42].state == expected
+    monkeypatch.setenv('WGOCTOPUS_API_TOKEN', 'test-admin-token')
+    app = create_app(session_factory=sessionmaker(bind=session.get_bind()),
+                     reconciler=reconciler, crypto=crypto, migrate=False)
+    response = TestClient(app).get('/v1/status', headers={'Authorization': 'Bearer test-admin-token'})
+    assert response.status_code == 200
+    counts = response.json()['nodes_by_state']
+    assert counts['OBSERVED'] == (expected == NodeState.OBSERVED)
+    assert counts['UNKNOWN'] == (expected == NodeState.DRIFT)
+    assert sum(counts.values()) == 1
     assert requests == [('GET', '/v1/state'), ('GET', '/metrics')]
     metrics = render_metrics(session, reconciler, settings=settings)
     assert f'state=\"{expected.value}\"' in metrics

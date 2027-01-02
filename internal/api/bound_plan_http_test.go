@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +18,7 @@ type reviewedHTTPPlanner struct {
 }
 
 func (*reviewedHTTPPlanner) Apply(state.State, bool) error { return nil }
-func (*reviewedHTTPPlanner) CompileBoundPlan(state.State) (manager.BoundPlan, error) {
+func (*reviewedHTTPPlanner) CompileBoundPlanContext(context.Context, state.State) (manager.BoundPlan, error) {
 	return manager.BoundPlan{}, nil
 }
 func (p *reviewedHTTPPlanner) ExecuteBoundPlan(string) error { p.calls++; return p.err }

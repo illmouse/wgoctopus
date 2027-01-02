@@ -1111,6 +1111,9 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             if not name or len(name) > 64 or not 1 <= ssh_port <= 65535 or not 1 <= agent_port <= 65535 \
                     or mode not in {"push", "pull", "auto"} or kind not in {"awg", "hop"}:
                 raise ValueError
+            method = val("method", "systemd")
+            if method not in {"systemd", "docker"}:
+                raise ValueError
             wan, hop_ip, backend_ip = val("wan_interface"), val("hop_ip"), val("backend_ip")
             if kind == "hop":
                 backend_ip = None
@@ -1135,7 +1138,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                     ssh_password=val("ssh_password"),
                     agent_port=agent_port, enabled=val("enabled") == "on",
                     kind=kind, crypto=crypto, wan_interface=wan, hop_ip=hop_ip, backend_ip=backend_ip,
-                    provision_options={"harden": form.get("harden") == "on"},
+                    provision_options={"harden": form.get("harden") == "on", "method": method},
                     addresses=[service.parse_address_line(line) for line in str(form.get("addresses", "")).splitlines() if line.strip()],
                 )
                 ident = node.id
@@ -1427,9 +1430,10 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
             return Response(status_code=404, headers=SECURITY_HEADERS)
         options = {k: v for k, v in (node["provision"] or {}).items()
                    if k not in ("auto", "approved_host_fingerprint")}
-        if form.get("delivery_mode"):
+        options["method"] = form.get("method") or options.get("method", "docker")
+        if options["method"] == "docker" and form.get("delivery_mode"):
             options["delivery_mode"] = form["delivery_mode"]
-        if form.get("agent_image_id"):
+        if options["method"] == "docker" and form.get("agent_image_id"):
             options["agent_image_id"] = form["agent_image_id"]
         try:
             options = validate_options(options)
@@ -1468,6 +1472,7 @@ def mount(app, *, sessions, lookup, status, nodes, node_view, provision, instanc
                     return Response(status_code=404, headers=SECURITY_HEADERS)
                 options = {key: value for key, value in (node.provision_options or {}).items()
                            if key not in ("auto", "approved_host_fingerprint")}
+                options.setdefault("method", "docker")
                 if form.get("agent_image_id"):
                     options["agent_image_id"] = form["agent_image_id"]
                     node.provision_options = {**(node.provision_options or {}),

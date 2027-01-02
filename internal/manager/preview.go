@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -37,10 +38,19 @@ type PeerPreview struct {
 
 // PreviewDevices reads live devices without creating or changing them.
 func (m *Manager) PreviewDevices(v state.State) ([]DevicePreview, error) {
-	m.mu.Lock()
+	return m.PreviewDevicesContext(context.Background(), v)
+}
+
+func (m *Manager) PreviewDevicesContext(ctx context.Context, v state.State) ([]DevicePreview, error) {
+	if err := lockContext(ctx, &m.mu); err != nil {
+		return nil, err
+	}
 	defer m.mu.Unlock()
 	envelope, err := m.collectPlanLocked(v)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return envelope.devices, nil

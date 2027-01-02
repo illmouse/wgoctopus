@@ -1833,6 +1833,7 @@ def _create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=N
         if not n: raise HTTPException(404,"unknown node")
         options={**{k: v for k, v in (n.provision_options or {}).items()
                    if k != "approved_host_fingerprint"}, **valid_options(body.options)}
+        options.setdefault("method", "docker")
         if body.harden is not None:
             options["harden"] = body.harden
         if body.ssh_password is not None:
@@ -2121,7 +2122,9 @@ def _create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=N
             elif k == "ssh_password":
                 n.ssh_password_enc = cipher.encrypt(v) if v else None
             elif k == "provision":
-                n.provision_options = valid_options(v) if v is not None else None
+                options = valid_options(v) if v is not None else {}
+                options.setdefault("method", (n.provision_options or {}).get("method", "docker"))
+                n.provision_options = options
             else:
                 setattr(n, k, v)
         if (n.ssh_host, n.ssh_port) != address_before:
@@ -2504,7 +2507,7 @@ def _create_app(*, session_factory=None, reconciler=None, crypto=None, migrate=N
             })
         states = {key: 0 for key in [
             "IN_SYNC", "SYNCING", "UNREACHABLE", "BLOCKED_PINNED", "BLOCKED_DANGEROUS",
-            "BLOCKED_REVISION_AHEAD", "BLOCKED_INVALID", "BLOCKED_AUTH", "DISABLED", "UNKNOWN",
+            "BLOCKED_REVISION_AHEAD", "BLOCKED_INVALID", "BLOCKED_AUTH", "DISABLED", "UNKNOWN", "OBSERVED",
         ]}
         for state in state_by_node.values():
             states[state if state in states else "UNKNOWN"] += 1

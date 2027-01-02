@@ -39,7 +39,7 @@ type config struct {
 	Token                                                     secret
 	StateDir, DaemonBin, SockDir, IPTablesBin, LogLevel       string
 	MetricsPublic, AllowPublicListen, ShowVersion, HopEnabled bool
-	ReviewedExecution, OwnedTUN                               bool
+	ReviewedExecution, OwnedTUN, CheckState                   bool
 	ApplyTimeout                                              time.Duration
 	KeeperInterval                                            time.Duration
 	KeeperDisable                                             bool
@@ -49,6 +49,7 @@ type config struct {
 func parseConfig(args []string, getenv func(string) string) (config, error) {
 	var c config
 	fs := flag.NewFlagSet("wgoctopus-agent", flag.ContinueOnError)
+	managedTrial := fs.Bool("managed-trial", false, "start a supervisor-managed trial (not yet available)")
 	fs.SetOutput(io.Discard)
 	listen := fs.String("listen", getenvDefault(getenv, "WGOCTOPUS_LISTEN", ""), "management listen address (required)")
 	token := fs.String("token", getenv("WGOCTOPUS_TOKEN"), "bearer token")
@@ -70,11 +71,18 @@ func parseConfig(args []string, getenv func(string) string) (config, error) {
 	fs.DurationVar(&c.ApplyTimeout, "apply-timeout", 60*time.Second, "maximum time to wait for a state apply")
 	fs.DurationVar(&c.KeeperInterval, "keeper-interval", 10*time.Second, "client keeper polling interval")
 	fs.BoolVar(&c.KeeperDisable, "keeper-disable", false, "disable client keeper")
+	fs.BoolVar(&c.CheckState, "check-state", false, "check stored state without starting services")
 	fs.BoolVar(&c.ShowVersion, "version", false, "print version")
 	if err := fs.Parse(args); err != nil {
 		return c, err
 	}
+	if *managedTrial {
+		return c, errors.New("managed trial is unavailable: complete supervisor IPC and fencing are required")
+	}
 	c.Listen = *listen
+	if c.CheckState {
+		return c, nil
+	}
 	if c.PullServer != "" && (c.PullUser == "" || c.PullKeyFile == "" || c.PullHostKey == "") {
 		return config{}, fmt.Errorf("pull mode requires pull-user, pull-key-file, and pull-host-key")
 	}
@@ -129,9 +137,41 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
+	if cfg.CheckState {
+		if !checkState(cfg.StateDir, os.Stdout) {
+			os.Exit(1)
+		}
+		return
+	}
 	if cfg.ShowVersion {
 		fmt.Println(version)
 		return
+	}
+	lockDirValue, lockDirPresent := os.LookupEnv(lockDirEnv)
+	_, fdPresent := os.LookupEnv(lockFDEnv)
+	lockFD, err := inheritedLock()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(78)
+	}
+	managed, err := validateManagedLayout(cfg.StateDir, lockDirValue, lockDirPresent, fdPresent, lockFD)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(78)
+	}
+	if managed {
+		if err := validateInheritedLock(lockFD, lockDirValue); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(78)
+		}
+	} else if fdPresent {
+		if err := validateInheritedLock(lockFD, cfg.StateDir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(78)
+		}
+	} else if _, err := acquireRuntimeLock(cfg.StateDir); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(78)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

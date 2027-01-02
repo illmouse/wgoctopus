@@ -332,6 +332,7 @@ def create_node(session: Session, name, ssh_host, ssh_user, *, ssh_port=22, mgmt
             hop_ip = str(ipaddress.IPv4Address(ssh_host))
         except ValueError:
             pass
+    provision_options = {"method": "systemd", **(provision_options or {})}
     node = Node(name=name, ssh_host=ssh_host, ssh_port=ssh_port, ssh_user=ssh_user,
                 mgmt_mode=mgmt_mode, agent_port=agent_port,
                 agent_token_enc=_crypto(crypto).encrypt(agent_token or secrets.token_urlsafe(32)),

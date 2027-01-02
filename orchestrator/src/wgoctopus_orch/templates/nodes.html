@@ -22,6 +22,7 @@
     {% call form_field(t("nodes.ssh_port"), "ssh_port", t("nodes.ssh_port_hint")) %}<input class="form-control" id="ssh_port" name="ssh_port" type="number" min="1" max="65535" value="22">{% endcall %}
     {% call form_field(t("nodes.management"), "mgmt_mode", t("nodes.management_hint")) %}<select class="form-select" id="mgmt_mode" name="mgmt_mode"><option>push</option><option>pull</option><option>auto</option></select>{% endcall %}
     {% call form_field(t("nodes.agent_port"), "agent_port", t("nodes.agent_port_hint")) %}<input class="form-control" id="agent_port" name="agent_port" type="number" min="1" max="65535" value="18080">{% endcall %}
+    {% call form_field(t("node.install_method"), "method") %}<select class="form-select" id="method" name="method"><option value="systemd">systemd</option><option value="docker">Docker</option></select>{% endcall %}
     <label class="form-check mb-3"><input class="form-check-input" id="harden" type="checkbox" name="harden" checked><span class="form-check-label">{{ t("nodes.harden_hint") }}</span></label>
     <div class="form-hint mb-3" id="harden_note">{{ t("nodes.harden_note") }}</div>
     {% call form_field(t("nodes.kind"), "kind", t("nodes.kind_hint")) %}<select class="form-select" id="kind" name="kind"><option>awg</option><option>hop</option></select>{% endcall %}

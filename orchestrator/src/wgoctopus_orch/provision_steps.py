@@ -58,6 +58,8 @@ async def packages(ctx):
 
 
 async def docker(ctx):
+    if ctx.options.get("method") == "systemd":
+        return "skipped"
     ex = ctx.executor
     if (await ex.run("docker version --format '{{.Server.Version}}'", check=False)).rc == 0:
         ctx.log("docker already installed")
@@ -340,6 +342,8 @@ async def pull_key(ctx):
 
 
 async def image(ctx):
+    if ctx.options.get("method") == "systemd":
+        return "skipped"
     ex = ctx.executor
     ref = ctx.options.get("image") or ctx.settings.agent_image
     ctx.extra["image"] = ref
@@ -420,6 +424,9 @@ def agent_command(ctx):
 
 
 async def run_agent(ctx):
+    if ctx.options.get("method") == "systemd":
+        from .provision_systemd import run_systemd_agent
+        return await run_systemd_agent(ctx)
     ex = ctx.executor
     ref = ctx.extra["image"]
     cmd, mounts = agent_command(ctx)

@@ -187,6 +187,7 @@ S = {
     "node.config.reason.unknown": "configuration could not be applied",
     "node.agent_version": "Agent version",
     "node.agent_version_unknown": "Unknown",
+    "node.install_method": "Installation method",
     "node.delivery_mode": "Image delivery mode",
     "node.agent_image": "Agent image",
     "node.agent_image_active": "Use active image",

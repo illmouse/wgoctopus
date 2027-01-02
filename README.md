@@ -69,3 +69,20 @@ MIT; see [LICENSE](LICENSE).
 The AWG parameter generator (algorithms, I1–I5 profiles, parameter descriptions) is adapted from
 [Any-Tech-ARCHITECT](https://github.com/VAIPROG/Any-Tech-ARCHITECT) by VAI_PROG (Vadim), MIT License.
 See [NOTICE](NOTICE) and [docs/third-party-awg-generator.md](docs/third-party-awg-generator.md).
+
+### Agent state check
+
+`wgoctopus-agent --check-state --state-dir DIR` checks `state.json` without
+starting services. The directory and its ancestors must be trusted; the final
+directory and state file must not be symlinks. Only regular files of at most
+16 MiB are read. A missing state file in an accessible directory is `absent`;
+other access and file-type failures are `unreadable`.
+
+The printed SHA-256 digest covers the original state bytes, including secrets.
+Treat it as sensitive: it can reveal equality or support guesses about contents.
+The check is stricter than normal store loading and may reject files the store
+accepts, including files with omitted or explicitly null fields. A valid result
+does not guarantee semantic compatibility with another version, nor prevent
+TOCTOU: the file can change after the check or while it is being read. Coordinate
+updates and consumption separately; the digest alone is not a synchronization
+mechanism.

@@ -925,6 +925,21 @@ addEventListener("resize", () => closeMenus());
   sync();
 })();
 
+// Image delivery settings apply only to Docker provisioning.
+(() => {
+  const method = document.querySelector("#provision-form [name=method]");
+  const options = document.getElementById("docker-options");
+  if (!method || !options) return;
+  const sync = () => {
+    const docker = method.value === "docker";
+    options.hidden = !docker;
+    options.querySelectorAll("select").forEach((input) => { input.disabled = !docker; });
+    document.getElementById("docker-images-link").hidden = !docker;
+  };
+  method.addEventListener("change", sync);
+  sync();
+})();
+
 // Diagnostic data is observational and never authorizes an apply.
 document.addEventListener("click", async (event) => {
   const button = event.target.closest("[data-diagnostic-request]");

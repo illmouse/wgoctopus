@@ -45,7 +45,14 @@ func (m *Manager) ReconcilePeriodically(ctx context.Context, interval time.Durat
 	}
 }
 
-func (m *Manager) reconcilePersistedLocked(ctx context.Context) error {
+func (m *Manager) reconcilePersistedLocked(ctx context.Context) (result error) {
+	m.readinessReconcile = false
+	defer func() {
+		if result == nil && m.Store != nil {
+			m.readinessBoot = true
+			m.readinessReconcile = true
+		}
+	}()
 	if m.Store == nil {
 		return nil
 	}

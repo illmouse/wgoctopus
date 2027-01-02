@@ -23,6 +23,7 @@ type Applier interface{ Apply(state.State, bool) error }
 type MetricsCollector interface{ Render(context.Context) []byte }
 
 type Server struct {
+	TrialGate        *TrialGate
 	Token            string
 	AllowMetrics     bool
 	Metrics          func() string
@@ -32,7 +33,7 @@ type Server struct {
 	DangerousEnabled bool                          // Default-off reviewed execution gate.
 	Apply            func(state.State, bool) error // Deprecated: use Applier.
 	ApplyTimeout     time.Duration
-	applyMu          sync.Mutex
+	applyMu          contextMutex
 	mu               sync.RWMutex
 	applied          state.State
 }
@@ -51,6 +52,7 @@ func (s *Server) currentState() state.State {
 func (s *Server) Handler() http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200); fmt.Fprintln(w, "ok") })
+	m.HandleFunc("/readyz", s.readiness)
 	m.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		if !s.AllowMetrics && !s.auth(r) {
 			http.Error(w, "unauthorized", 401)
@@ -105,6 +107,10 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"revision": revision, "checksum": applied.Checksum(), "state": applied, "runtime_verified": verified})
 	case http.MethodPut:
+		if !s.TrialGate.Allowed() {
+			http.Error(w, "trial not committed", http.StatusServiceUnavailable)
+			return
+		}
 		var v state.State
 		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
 		d.DisallowUnknownFields()
@@ -124,8 +130,29 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "legacy dangerous override is disabled; use reviewed execution", http.StatusConflict)
 			return
 		}
-		s.applyMu.Lock()
-		defer s.applyMu.Unlock()
+		if !s.applyMu.LockContext(r.Context()) {
+			return
+		}
+		unlock := true
+		var release func()
+		defer func() {
+			if unlock {
+				s.applyMu.Unlock()
+			}
+			if release != nil {
+				release()
+			}
+		}()
+		var admitted bool
+		release, admitted = s.TrialGate.acquire()
+		if !admitted {
+			http.Error(w, "trial not committed", http.StatusServiceUnavailable)
+			return
+		}
+		// This check is the cancellation cutoff; later cancellation does not stop effects.
+		if r.Context().Err() != nil {
+			return
+		}
 		versioned, managerChecksRevision := s.Applier.(interface{ ApplyRevision(state.State) error })
 		if !managerChecksRevision && v.Revision <= s.currentState().Revision {
 			http.Error(w, "stale revision", 409)
@@ -135,20 +162,38 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		if apply != nil || s.Apply != nil {
 			var e error
 			done := make(chan error, 1)
-			if managerChecksRevision {
-				go func() { done <- versioned.ApplyRevision(v) }()
-			} else if apply != nil {
-				go func() { done <- apply.Apply(v, false) }()
-			} else {
-				go func() { done <- s.Apply(v, false) }()
-			}
+			operationRelease := release
+			release = nil
+			unlock = false
+			go func() {
+				defer operationRelease()
+				defer s.applyMu.Unlock()
+				var err error
+				if managerChecksRevision {
+					err = versioned.ApplyRevision(v)
+				} else if apply != nil {
+					err = apply.Apply(v, false)
+				} else {
+					err = s.Apply(v, false)
+				}
+				if err == nil {
+					s.mu.Lock()
+					s.applied = v
+					s.mu.Unlock()
+				}
+				done <- err
+			}()
 			timeout := s.ApplyTimeout
 			if timeout <= 0 {
 				timeout = 60 * time.Second
 			}
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
 			select {
+			case <-r.Context().Done():
+				return
 			case e = <-done:
-			case <-time.After(timeout):
+			case <-timer.C:
 				http.Error(w, "apply timed out", http.StatusGatewayTimeout)
 				return
 			}
@@ -169,10 +214,11 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, e.Error(), code)
 				return
 			}
+		} else {
+			s.mu.Lock()
+			s.applied = v
+			s.mu.Unlock()
 		}
-		s.mu.Lock()
-		s.applied = v
-		s.mu.Unlock()
 		w.WriteHeader(204)
 	default:
 		w.Header().Set("Allow", "GET, PUT")
@@ -220,13 +266,33 @@ func (s *Server) planDiagnostic(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "plan diagnostic unavailable", 501)
 		return
 	}
-	s.applyMu.Lock()
+	if !s.applyMu.LockContext(r.Context()) {
+		return
+	}
 	defer s.applyMu.Unlock()
-	if v.Revision <= s.currentState().Revision {
+	if r.Context().Err() != nil {
+		return
+	}
+	applied := s.currentState()
+	if r.Context().Err() != nil {
+		return
+	}
+	if v.Revision <= applied.Revision {
 		http.Error(w, "stale revision", 409)
 		return
 	}
-	plan, err := planner.PreviewPlan(v)
+	var plan manager.PlanDiagnostic
+	var err error
+	if cp, ok := s.Applier.(interface {
+		PreviewPlanContext(context.Context, state.State) (manager.PlanDiagnostic, error)
+	}); ok {
+		plan, err = cp.PreviewPlanContext(r.Context(), v)
+	} else {
+		plan, err = planner.PreviewPlan(v)
+	}
+	if r.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		http.Error(w, "plan diagnostic unavailable", 503)
 		return
@@ -263,14 +329,33 @@ func (s *Server) devicePreview(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "device preview unavailable", 501)
 		return
 	}
-	s.applyMu.Lock()
+	if !s.applyMu.LockContext(r.Context()) {
+		return
+	}
 	defer s.applyMu.Unlock()
+	if r.Context().Err() != nil {
+		return
+	}
 	applied := s.currentState()
+	if r.Context().Err() != nil {
+		return
+	}
 	if v.Revision <= applied.Revision {
 		http.Error(w, "stale revision", 409)
 		return
 	}
-	plan, err := planner.PreviewDevices(v)
+	var plan []manager.DevicePreview
+	var err error
+	if cp, ok := s.Applier.(interface {
+		PreviewDevicesContext(context.Context, state.State) ([]manager.DevicePreview, error)
+	}); ok {
+		plan, err = cp.PreviewDevicesContext(r.Context(), v)
+	} else {
+		plan, err = planner.PreviewDevices(v)
+	}
+	if r.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		http.Error(w, "device preview unavailable", 503)
 		return

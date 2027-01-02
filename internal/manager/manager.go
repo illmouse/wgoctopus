@@ -79,30 +79,33 @@ type Manager struct {
 	Hop       HopApplier
 	Router    PolicyRouter
 
-	mu                  sync.Mutex
-	stateMu             sync.RWMutex
-	desired             state.State
-	appliedRevision     int64
-	runtimeVerified     bool
-	processEvidence     map[string]daemon.LifecycleSnapshot
-	runtimeGeneration   uint64
-	restartEligible     map[string]uint64
-	applyGeneration     uint64
-	committedGeneration uint64 // guarded by mu
-	bootChanged         chan struct{}
-	bootMutationErr     error
-	applyVerified       bool
-	checksum            string
-	hopWasApplied       bool
-	warnings            []string
-	routeWarnings       map[string]string
-	frozenPartial       bool
-	mutationUncertain   bool
-	failedSaveChecksum  string // guarded by mu
-	stopped             bool
-	boundPlans          map[string]retainedPlan
-	routingReservations netsetup.RoutingReservations
-	restartBarrier      func()
+	mu                     sync.Mutex
+	stateMu                sync.RWMutex
+	desired                state.State
+	appliedRevision        int64
+	runtimeVerified        bool
+	processEvidence        map[string]daemon.LifecycleSnapshot
+	runtimeGeneration      uint64
+	restartEligible        map[string]uint64
+	applyGeneration        uint64
+	committedGeneration    uint64 // guarded by mu
+	bootChanged            chan struct{}
+	bootMutationErr        error
+	applyVerified          bool
+	checksum               string
+	hopWasApplied          bool
+	warnings               []string
+	routeWarnings          map[string]string
+	frozenPartial          bool
+	mutationUncertain      bool
+	failedSaveChecksum     string // guarded by mu
+	readinessBoot          bool
+	readinessReconcile     bool
+	stopped                bool
+	boundPlans             map[string]retainedPlan
+	routingReservations    netsetup.RoutingReservations
+	restartBarrier         func()
+	beforeBoundPlanVersion func() // test synchronization; called with mu and stateMu held
 }
 
 // FileStore adapts the filesystem store to Manager's presence-aware store API.
@@ -814,12 +817,20 @@ func (m *Manager) reapplyLocked(name string, exitGeneration uint64, eligible boo
 }
 
 // Boot loads persisted state and retries failed application until success or cancellation.
-func (m *Manager) Boot(ctx context.Context, interval time.Duration) error {
+func (m *Manager) Boot(ctx context.Context, interval time.Duration) (result error) {
+	defer func() {
+		if result == nil {
+			m.mu.Lock()
+			m.readinessBoot = true
+			m.mu.Unlock()
+		}
+	}()
 	m.mu.Lock()
 	if m.stopped {
 		m.mu.Unlock()
 		return ErrBootStopped
 	}
+	m.readinessReconcile = true
 	err := m.retireFrozenMarker()
 	generation := m.committedGeneration
 	if m.bootChanged == nil {

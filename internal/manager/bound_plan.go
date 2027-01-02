@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -38,8 +39,21 @@ type retainedPlan struct {
 // CompileBoundPlan freezes a server-owned plan. Unsupported effects are refused,
 // rather than silently delegated to the legacy Apply implementation.
 func (m *Manager) CompileBoundPlan(v state.State) (BoundPlan, error) {
-	m.mu.Lock()
+	return m.CompileBoundPlanContext(context.Background(), v)
+}
+
+// CompileBoundPlanContext checks cancellation before retaining a plan.
+func (m *Manager) CompileBoundPlanContext(ctx context.Context, v state.State) (BoundPlan, error) {
+	if err := ctx.Err(); err != nil {
+		return BoundPlan{}, err
+	}
+	if err := lockContext(ctx, &m.mu); err != nil {
+		return BoundPlan{}, err
+	}
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return BoundPlan{}, err
+	}
 	if m.stopped {
 		return BoundPlan{}, ErrBoundPlanRefused
 	}
@@ -69,10 +83,14 @@ func (m *Manager) CompileBoundPlan(v state.State) (BoundPlan, error) {
 	}
 	id := hex.EncodeToString(nonce[:])
 	expiry := now.Add(120 * time.Second)
+	version := m.planVersionWithHook(m.beforeBoundPlanVersion)
+	if err := ctx.Err(); err != nil {
+		return BoundPlan{}, err
+	}
 	if m.boundPlans == nil {
 		m.boundPlans = make(map[string]retainedPlan)
 	}
-	m.boundPlans[id] = retainedPlan{e, m.planVersion(), expiry}
+	m.boundPlans[id] = retainedPlan{e, version, expiry}
 	return BoundPlan{ID: id, ExpiresAt: expiry, Scope: "frozen_node_operations_v1", DesiredRevision: e.desiredRevision, DesiredChecksum: e.desiredChecksum, ObservedRevision: e.appliedRevision, ObservedChecksum: e.appliedChecksum, Interfaces: e.devices, Effects: []string{"daemon", "link", "uapi", "firewall", "routing", "hop", "store"}, Operations: reviewedOperations(e)}, nil
 }
 

@@ -237,7 +237,12 @@ def apply_bootstrap(session_factory, document, *, crypto, dry_run=False, live=No
                                     service._bump_hops(session,existing.id,crypto)
                             elif kind == "nodes":
                                 for key, attr in (("protected", "protected"), ("provision", "provision_options")):
-                                    if key in row and getattr(existing, attr) != row[key]: setattr(existing, attr, row[key]); changed=True
+                                    if key in row:
+                                        value = row[key]
+                                        if key == "provision":
+                                            value = dict(value or {})
+                                            value.setdefault("method", (existing.provision_options or {}).get("method", "docker"))
+                                        if getattr(existing, attr) != value: setattr(existing, attr, value); changed=True
                                 ssh = row.get("ssh", {})
                                 for key, attr, secret in (("host", "ssh_host", False), ("port", "ssh_port", False),
                                                           ("user", "ssh_user", False), ("public_key", "ssh_public_key", False),

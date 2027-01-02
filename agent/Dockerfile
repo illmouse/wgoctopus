@@ -19,7 +19,7 @@ ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/wgoctopus-agent ./cmd/wgoctopus-agent
 
 FROM alpine:3.22
-RUN apk add --no-cache iptables && mkdir -p /var/run/amneziawg /var/lib/wgoctopus
+RUN apk add --no-cache iptables && mkdir -p /var/run/amneziawg && install -d -m 0700 /var/lib/wgoctopus
 COPY --from=awg /out/amneziawg-go /usr/local/bin/amneziawg-go
 COPY --from=builder /out/wgoctopus-agent /usr/local/bin/wgoctopus-agent
 ARG VERSION=dev

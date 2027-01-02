@@ -16,6 +16,8 @@ docker run -d --name wgoctopus-agent --restart unless-stopped \
   --token-file /run/secrets/wgoctopus-token
 ```
 
+Fresh Docker-managed volumes inherit the image state directory mode 0700. Existing volumes are not changed by an image upgrade. If startup reports an unsafe state directory, stop all agents and other writers first, back up the volume, and inspect its ownership and permissions on the host. For a trusted existing directory owned by root:root with mode 0755, change only that directory to 0700 while all writers remain stopped; do not recursively chmod or replace its contents. Verify the mount and ownership before changing it. For other ownership, permissions, or uncertain provenance, investigate rather than automatically changing them. Restart only after verification. Bind mounts must also be provisioned securely.
+
 Equivalent Compose service:
 
 ```yaml

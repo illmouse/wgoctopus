@@ -98,6 +98,8 @@ def is_in_use(session, image_id):
 
 def resolve_delivery_options(session, options, settings):
     options = dict(options)
+    if options.get("method") == "systemd":
+        return options
     explicit_mode = options.get("delivery_mode")
     if explicit_mode not in (None, "pull", "push"):
         raise ProvisionError("delivery_mode must be pull or push")

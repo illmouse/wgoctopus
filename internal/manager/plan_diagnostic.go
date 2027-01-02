@@ -1,6 +1,9 @@
 package manager
 
-import "github.com/illmouse/wgoctopus/internal/state"
+import (
+	"context"
+	"github.com/illmouse/wgoctopus/internal/state"
+)
 
 // PlanDiagnostic contains only descriptive, non-executable envelope fields.
 type PlanDiagnostic struct {
@@ -22,7 +25,13 @@ type DomainDiagnostic struct {
 }
 
 func (m *Manager) PreviewPlan(v state.State) (PlanDiagnostic, error) {
-	m.mu.Lock()
+	return m.PreviewPlanContext(context.Background(), v)
+}
+
+func (m *Manager) PreviewPlanContext(ctx context.Context, v state.State) (PlanDiagnostic, error) {
+	if err := lockContext(ctx, &m.mu); err != nil {
+		return PlanDiagnostic{}, err
+	}
 	defer m.mu.Unlock()
 	e, err := m.collectPlanLocked(v)
 	if err != nil {
@@ -41,6 +50,9 @@ func (m *Manager) PreviewPlan(v state.State) (PlanDiagnostic, error) {
 			}
 		}
 		result.Domains = append(result.Domains, DomainDiagnostic{Domain: d.domain, Complete: d.complete, Reasons: append([]string{}, d.reasons...), Effects: effects})
+	}
+	if err := ctx.Err(); err != nil {
+		return PlanDiagnostic{}, err
 	}
 	return result, nil
 }

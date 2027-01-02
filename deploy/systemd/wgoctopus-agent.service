@@ -1,0 +1,27 @@
+[Unit]
+Description=WGoctopus node agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Slice=system.slice
+User=root
+EnvironmentFile=/etc/wgoctopus/agent.env
+ExecStart=/usr/bin/python3 /usr/local/libexec/wgoctopus/launch-agent.py
+KillMode=control-group
+RestartPreventExitStatus=78
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=amneziawg
+RuntimeDirectoryMode=0700
+StateDirectory=wgoctopus
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/wgoctopus /run/amneziawg /usr/local/bin
+
+[Install]
+WantedBy=multi-user.target

@@ -229,7 +229,7 @@ class Step:
     fn: object
 
 
-OPTION_TYPES = {"mgmt_user": str, "image": str, "image_archive": str, "force_image": bool, "pull_server": str,
+OPTION_TYPES = {"method": str, "mgmt_user": str, "image": str, "image_archive": str, "force_image": bool, "pull_server": str,
                 "pull_host_key": str, "health_attempts": int, "health_interval": (int, float), "auto": bool,
                 "login_user": str, "harden": bool, "delivery_mode": str, "agent_image_id": str,
                 "image_digest": str, "expected_image_id": str, "agent_version": str, "bootstrap_auth_policy": str,
@@ -248,6 +248,8 @@ def validate_options(options):
             raise ProvisionError(f"unknown option: {key}")
         if not isinstance(value, types) or (types is int and isinstance(value, bool)):
             raise ProvisionError(f"invalid option type: {key}")
+    if options.get("method") not in {None, "docker", "systemd"}:
+        raise ProvisionError("method must be docker or systemd")
     if options.get("bootstrap_auth_policy") not in {None, "mixed", "keyonly"}:
         raise ProvisionError("bootstrap_auth_policy must be mixed or keyonly")
     if options.get("delivery_mode") not in {None, "pull", "push"}:
@@ -386,7 +388,13 @@ class ProvisionRunner:
                 ProvisionJob.state.in_(("queued", "running"))).limit(1))
             if active:
                 raise ProvisionError("provisioning already in progress")
-            job = ProvisionJob(node_id=node_id, state="queued", options=options or {})
+            options = dict(options or {})
+            method = options.get("method", (node.provision_options or {}).get("method", "docker"))
+            if method not in {"docker", "systemd"}:
+                raise ProvisionError("method must be docker or systemd")
+            options["method"] = method
+            node.provision_options = {**(node.provision_options or {}), "method": method}
+            job = ProvisionJob(node_id=node_id, state="queued", options=options)
             s.add(job)
             s.flush()
             s.add_all(ProvisionStep(job_id=job.id, seq=i, name=step.name, state="pending") for i, step in enumerate(self.steps))
@@ -622,7 +630,7 @@ class ProvisionRunner:
                 except SQLAlchemyError:
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    msg = redact(str(exc), ctx.secrets)
+                    msg = redact(str(exc) or f"provisioning step failed ({type(exc).__name__})", ctx.secrets)
                     if len(msg) > 1500:
                         msg = msg[:200] + " ... " + msg[-1295:]
                     log = redact("\n".join(ctx._lines), ctx.secrets)

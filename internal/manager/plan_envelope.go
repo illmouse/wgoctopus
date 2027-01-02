@@ -57,8 +57,15 @@ type managerVersion struct {
 }
 
 func (m *Manager) planVersion() managerVersion {
+	return m.planVersionWithHook(nil)
+}
+
+func (m *Manager) planVersionWithHook(hook func()) managerVersion {
 	m.stateMu.RLock()
 	defer m.stateMu.RUnlock()
+	if hook != nil {
+		hook()
+	}
 	return managerVersion{m.appliedRevision, m.checksum, m.desired.Checksum(), m.hopWasApplied}
 }
 
